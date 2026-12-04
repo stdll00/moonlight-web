@@ -174,15 +174,17 @@ describe("StreamView — the stats card's line on Auto's ceiling", () => {
         P._autoCeilingRow.call({ autoCeilingLine: line === undefined ? null : () => line });
 
     it('says nothing when nothing was learned', () => {
-        expect(row()).toBe('');
-        expect(row(null)).toBe('');
+        expect(row()).toBeNull();
+        expect(row(null)).toBeNull();
     });
 
     it('adds one row of the card when there is something to say', () => {
-        const html = row({ size: '1440p120', trial: true });
-        expect(html.match(/class="stats-row"/g)).toHaveLength(1);
-        expect(html).toContain('class="stats-label"');
-        expect(html).toContain('class="stats-value"');
+        expect(row({ size: '1440p120', trial: true })).toMatchObject({
+            className: 'stats-row',
+            label: expect.any(String),
+            value: expect.any(String),
+            valueClass: 'stats-value',
+        });
     });
 });
 

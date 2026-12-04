@@ -22,32 +22,12 @@ const STREAM_CSS = readFileSync(
     'utf8',
 );
 
-const row = (label, value) =>
-    '<div class="stats-row"><span class="stats-label">' +
-    label +
-    '</span><span class="stats-value">' +
-    value +
-    '</span></div>';
-
-/** The card's markup as _updateOverlay builds it, and where its parts are. */
-function markup() {
-    let html = '<div class="stats-body">';
-    const topStart = html.length;
-    html += row('Resolution', '1920×1080');
-    html += row('FPS', '60 fps');
-    html += row('Bitrate', '20.0 Mbps');
-    html += row('Codec', 'HEVC (Auto)');
-    html += row('Transport', 'DataChannel');
-    const topEnd = html.length;
-    html +=
-        '<div class="stats-row stats-latency-row"><span class="stats-label">Latency</span>' +
-        '<span class="stats-value stats-latency">18.2ms</span></div>';
-    const moreStart = html.length;
-    html += '<div class="stats-latency-detail">legs</div>';
-    html += row('Network loss', '0.00%');
-    html += '<div class="stats-diag">fps in/out 60/60</div>';
-    return { html, at: { topStart, topEnd, moreStart } };
-}
+const row = (label, value, className = 'stats-row') => ({
+    className,
+    label,
+    value,
+    valueClass: 'stats-value',
+});
 
 /** The card as StreamView builds it: body, breakdown, ×, graph. */
 function card() {
@@ -73,9 +53,29 @@ function screen(portraitPhone) {
     }));
 }
 
-const fill = (v, showDetail) => {
-    const { html, at } = markup();
-    StreamView.prototype._fillStatsCard.call(v, html, at, showDetail);
+const fill = (v, showDetail, fps = 60) => {
+    const topRows = [
+        row('Resolution', '1920×1080'),
+        row('FPS', fps + ' fps'),
+        row('Bitrate', '20.0 Mbps'),
+        row('Codec', 'HEVC (Auto)'),
+        row('Transport', 'DataChannel'),
+    ];
+    const latencyRow = {
+        ...row('Latency', '18.2ms', 'stats-row stats-latency-row'),
+        valueClass: 'stats-value stats-latency',
+    };
+    const detailRows = showDetail
+        ? [
+              {
+                  className: 'stats-latency-detail',
+                  rows: [row('Machine', 'PC <desk> & TV', 'stats-leg-row')],
+              },
+              row('Network loss', '0.00%'),
+              { className: 'stats-diag', value: 'fps in/out ' + fps + '/60' },
+          ]
+        : [];
+    StreamView.prototype._fillStatsCard.call(v, topRows, latencyRow, detailRows, showDetail);
 };
 
 describe('the stats card on a phone in portrait', () => {
@@ -160,11 +160,42 @@ describe('the stats card on a phone in portrait', () => {
         expect(v._overlayEl.style.maxHeight).toBe('');
     });
 
-    it('leaves the card as it was when a closed card has no breakdown to show', () => {
+    it('clears the detail wrapper on close and restores the layout on reopen', () => {
         screen(true);
         const v = card();
-        const { html, at } = markup();
-        StreamView.prototype._fillStatsCard.call(v, html.slice(0, at.moreStart), at, false);
+        fill(v, true);
+        fill(v, false);
         expect(v._statsMoreEl.innerHTML).toBe('');
+        expect(v._statsBodyEl.querySelectorAll('.stats-row')).toHaveLength(6);
+        fill(v, true);
+        expect(v._statsBodyEl.querySelectorAll('.stats-row')).toHaveLength(2);
+        expect(v._statsMoreEl.querySelector('.stats-leg-row .stats-value').textContent).toBe(
+            'PC <desk> & TV',
+        );
+        expect(v._statsMoreEl.querySelector('desk')).toBeNull();
+    });
+
+    it.each([false, true])('updates only changed text (compact screen %s)', (compact) => {
+        screen(compact);
+        const v = card();
+        fill(v, true);
+        const latency = v._statsBodyEl.querySelector('.stats-latency');
+        const leg = v._statsMoreEl.querySelector('.stats-leg-row');
+        const diag = v._statsMoreEl.querySelector('.stats-diag');
+        const reading = v._statsBodyEl.querySelector(
+            compact ? '.stats-summary .stats-value' : '.stats-row:nth-child(2) .stats-value',
+        );
+
+        const observer = new MutationObserver(() => {});
+        observer.observe(v._overlayEl, { childList: true, characterData: true, subtree: true });
+        fill(v, true, 120);
+        expect(v._statsBodyEl.querySelector('.stats-latency')).toBe(latency);
+        expect(v._statsMoreEl.querySelector('.stats-leg-row')).toBe(leg);
+        expect(reading.textContent).toContain('120 fps');
+        expect(diag.textContent).toBe('fps in/out 120/60');
+        expect(observer.takeRecords().map((record) => record.target)).toEqual([reading, diag]);
+        fill(v, true, 120);
+        expect(observer.takeRecords()).toHaveLength(0);
+        observer.disconnect();
     });
 });

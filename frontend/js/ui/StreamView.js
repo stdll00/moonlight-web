@@ -204,8 +204,78 @@ const STATS_EDGE_PX = 10;
 /** The least height of the compact card: its summary, the latency, the graph. */
 const STATS_COMPACT_MIN_PX = 160;
 
+/** @param {string} label @param {string} value */
+function statsRow(label, value, className = 'stats-row') {
+    return { className, label, value, valueClass: 'stats-value' };
+}
+
 function statsCompactHere() {
     return !!window.matchMedia && window.matchMedia(STATS_COMPACT_QUERY).matches;
+}
+
+/**
+ * @typedef {{
+ *     className: string,
+ *     label?: string,
+ *     value: string,
+ *     valueClass?: string,
+ * } | { className: string, rows: StatsRow[] }} StatsRow
+ */
+
+/**
+ * Reuse rows in display order. Each class identifies a fixed shape, so
+ * a change to a label or reading only touches that text node.
+ * @param {Element} container
+ * @param {StatsRow[]} rows
+ */
+function updateStatsRows(container, rows) {
+    let element = container.firstElementChild;
+    for (const row of rows) {
+        if (element?.className !== row.className) {
+            const replacement = document.createElement('div');
+            replacement.className = row.className;
+            if ('value' in row && row.valueClass) {
+                if (row.label !== undefined) {
+                    const label = document.createElement('span');
+                    label.className = 'stats-label';
+                    replacement.appendChild(label);
+                }
+                const value = document.createElement('span');
+                value.className = row.valueClass;
+                replacement.appendChild(value);
+            }
+            if (element) container.replaceChild(replacement, element);
+            else container.appendChild(replacement);
+            element = replacement;
+        }
+        if ('rows' in row) {
+            updateStatsRows(element, row.rows);
+        } else if (row.valueClass) {
+            const value = element.lastElementChild;
+            if (row.label !== undefined && element.firstElementChild.textContent !== row.label)
+                element.firstElementChild.textContent = row.label;
+            if (value.textContent !== row.value) value.textContent = row.value;
+        } else if (element.textContent !== row.value) {
+            element.textContent = row.value;
+        }
+        element = element.nextElementSibling;
+    }
+    while (container.childElementCount > rows.length) container.lastElementChild.remove();
+}
+
+/** @param {Element} container @param {StatsRow[]} rows */
+function updateStatsSection(container, rows) {
+    if (!rows.length) {
+        container.firstElementChild?.remove();
+        return;
+    }
+    let body = container.firstElementChild;
+    if (!body) {
+        body = document.createElement('div');
+        body.className = 'stats-body';
+        container.appendChild(body);
+    }
+    updateStatsRows(body, rows);
 }
 
 /**
@@ -474,50 +544,55 @@ let kbdBridgeTimer = null;
  * Sliding window statistics tracker.
  * Maintains a fixed-duration window of samples and provides min/max/avg.
  */
-class SlidingStats {
+export class SlidingStats {
     constructor(windowMs = 5000) {
         this._windowMs = windowMs;
         this._samples = []; // [{ time, value }]
+        this._head = 0;
     }
 
     addSample(value) {
-        this._samples.push({ time: performance.now(), value });
-        this._prune();
+        const now = performance.now();
+        this._samples.push({ time: now, value });
+        this._prune(now);
     }
 
     get count() {
         this._prune();
-        return this._samples.length;
+        return this._samples.length - this._head;
     }
 
     get min() {
         this._prune();
-        if (this._samples.length === 0) return 0;
+        if (this._head === this._samples.length) return 0;
         let m = Infinity;
-        for (const s of this._samples) {
-            if (s.value < m) m = s.value;
+        for (let i = this._head; i < this._samples.length; i++) {
+            const value = this._samples[i].value;
+            if (value < m) m = value;
         }
         return m;
     }
 
     get max() {
         this._prune();
-        if (this._samples.length === 0) return 0;
+        if (this._head === this._samples.length) return 0;
         let m = -Infinity;
-        for (const s of this._samples) {
-            if (s.value > m) m = s.value;
+        for (let i = this._head; i < this._samples.length; i++) {
+            const value = this._samples[i].value;
+            if (value > m) m = value;
         }
         return m;
     }
 
     get avg() {
         this._prune();
-        if (this._samples.length === 0) return 0;
+        const n = this._samples.length - this._head;
+        if (n === 0) return 0;
         let sum = 0;
-        for (const s of this._samples) {
-            sum += s.value;
+        for (let i = this._head; i < this._samples.length; i++) {
+            sum += this._samples[i].value;
         }
-        return sum / this._samples.length;
+        return sum / n;
     }
 
     /**
@@ -527,15 +602,31 @@ class SlidingStats {
      */
     percentile(p) {
         this._prune();
-        const n = this._samples.length;
+        const n = this._samples.length - this._head;
         if (n === 0) return 0;
-        const values = this._samples.map((s) => s.value).sort((a, b) => a - b);
+        const values = [];
+        for (let i = this._head; i < this._samples.length; i++) {
+            values.push(this._samples[i].value);
+        }
+        values.sort((a, b) => a - b);
         return values[Math.min(n - 1, Math.max(0, Math.ceil(p * n) - 1))];
     }
 
-    _prune() {
-        const cutoff = performance.now() - this._windowMs;
-        this._samples = this._samples.filter((s) => s.time > cutoff);
+    _prune(now = performance.now()) {
+        const cutoff = now - this._windowMs;
+        const samples = this._samples;
+        while (this._head < samples.length && samples[this._head].time <= cutoff) {
+            this._head++;
+        }
+        // Reclaim the expired prefix in batches so each live entry is copied
+        // at most once per batch of equally many expired entries.
+        if (this._head === samples.length) {
+            samples.length = 0;
+            this._head = 0;
+        } else if (this._head >= 64 && this._head * 2 >= samples.length) {
+            this._samples = samples.slice(this._head);
+            this._head = 0;
+        }
     }
 }
 
@@ -2678,12 +2769,7 @@ export class StreamView {
         this._overlayEl = document.createElement('div');
         this._overlayEl.id = 'stream-stats-overlay';
         this._overlayEl.className = 'stream-stats-overlay';
-        // The stats markup is rebuilt twice a second, so it gets its own child
-        // wrapper and the × button is appended once, next to it. A × living
-        // inside the rebuilt markup was a moving target on touch: handleTouchEnd
-        // clicks the element captured at touchstart, and a tick landing between
-        // touchstart and touchend had already detached that node — the click
-        // went nowhere (card stays open, × just blinks as it is re-rendered).
+        // Keep the card's controls separate from its live readings.
         this._statsBodyEl = document.createElement('div');
         this._statsBodyEl.className = 'stats-content';
         this._overlayEl.appendChild(this._statsBodyEl);
@@ -2694,10 +2780,7 @@ export class StreamView {
         this._statsMoreEl.className = 'stats-more';
         this._overlayEl.appendChild(this._statsMoreEl);
         this._overlayEl.appendChild(this._makeOverlayCloseBtn());
-        // The last minute of every value above, drawn under them when the
-        // breakdown is open. A SIBLING of the stats markup, not a child: that
-        // markup is replaced wholesale twice a second, and a canvas inside it
-        // would be destroyed — with its bitmap — on every tick.
+        // The last minute of every value above, drawn under the breakdown.
         this._statsGraph = new StatsGraph();
         this._statsGraphEl = document.createElement('canvas');
         this._statsGraphEl.className = 'stats-graph';
@@ -7320,43 +7403,13 @@ export class StreamView {
 
         const codec = this.videoCodec === 'auto' ? 'h264' : this.videoCodec;
 
-        // Build styled overlay HTML — each stat on its own line with a descriptive label
-        let html = '<div class="stats-body">';
-        const topStart = html.length;
-
-        // Resolution
-        html +=
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statResolution') +
-            '</span>' +
-            '<span class="stats-value">' +
-            this._resolutionStat() +
-            '</span>' +
-            '</div>';
-        html += this._autoCeilingRow();
-
-        // Framerate
-        html +=
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statFramerate') +
-            '</span>' +
-            '<span class="stats-value">' +
-            fps +
-            ' fps</span>' +
-            '</div>';
-
-        // Bitrate
-        html +=
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statBitrate') +
-            '</span>' +
-            '<span class="stats-value">' +
-            bitrateMbps.toFixed(1) +
-            ' Mbps</span>' +
-            '</div>';
+        const topRows = [statsRow(t('stream.statResolution'), this._resolutionStat())];
+        const auto = this._autoCeilingRow();
+        if (auto) topRows.push(auto);
+        topRows.push(
+            statsRow(t('stream.statFramerate'), fps + ' fps'),
+            statsRow(t('stream.statBitrate'), bitrateMbps.toFixed(1) + ' Mbps'),
+        );
 
         // Codec (annotated with 4:4:4 when full-chroma was negotiated, and HDR
         // when a 10-bit profile was requested). A '*' marks that the canvas
@@ -7379,15 +7432,7 @@ export class StreamView {
             else codecLabel += this._rendererHdrActive ? ' HDR*' : ' HDR';
         }
         if (this._codecAuto) codecLabel += ' (Auto)';
-        html +=
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statCodec') +
-            '</span>' +
-            '<span class="stats-value">' +
-            codecLabel +
-            '</span>' +
-            '</div>';
+        topRows.push(statsRow(t('stream.statCodec'), codecLabel));
 
         // Enhancer: show the active algo when the WebGPU renderer is up. On
         // webrtc-media (<video>, no canvas) the Enhancer can't be applied — if the
@@ -7457,33 +7502,12 @@ export class StreamView {
             this._activeRendererKind === 'video-element' &&
             this._videoEnhancementRequested
         ) {
-            // Escape angle brackets: this string is injected via innerHTML, a raw
-            // <video> would spawn a real video element (huge empty box in the overlay).
-            enhancerName = 'OFF (HDR via &lt;video&gt;)';
+            enhancerName = 'OFF (HDR via <video>)';
         }
         if (enhancerName !== null) {
-            html +=
-                '<div class="stats-row">' +
-                '<span class="stats-label">' +
-                t('stream.statEnhancer') +
-                '</span>' +
-                '<span class="stats-value">' +
-                enhancerName +
-                '</span>' +
-                '</div>';
+            topRows.push(statsRow(t('stream.statEnhancer'), enhancerName));
         }
-
-        // Transport
-        html +=
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statTransport') +
-            '</span>' +
-            '<span class="stats-value">' +
-            this._transportMode +
-            '</span>' +
-            '</div>';
-        const topEnd = html.length;
+        topRows.push(statsRow(t('stream.statTransport'), this._transportMode));
 
         // End-to-end latency: sum of independently measured legs, each averaged
         // over its own short sliding window (moonlight-qt composes its overlay
@@ -7502,7 +7526,7 @@ export class StreamView {
         // the rest of the card, and a leg with no sample in its window shows
         // "–" rather than dropping out of the list.
         let avgLatency = '--';
-        let latencyDetail = '';
+        let latencyDetail = null;
         // Kept outside the block below: the graph plots them, and the strings
         // the card shows cannot be plotted.
         let latencyTotalMs = NaN;
@@ -7597,15 +7621,7 @@ export class StreamView {
             let latencyP99 = 0;
             let haveLatency = false;
             const rows = [];
-            const legRow = (label, value) =>
-                '<div class="stats-leg-row">' +
-                '<span class="stats-label">' +
-                label +
-                '</span>' +
-                '<span class="stats-value">' +
-                value +
-                '</span>' +
-                '</div>';
+            const legRow = (label, value) => statsRow(label, value, 'stats-leg-row');
             // The rows follow the picture's own path, top to bottom: which
             // machine and encoder, then the host's stages in the order a frame
             // goes through them, the network, and the browser's stages down to
@@ -7620,15 +7636,13 @@ export class StreamView {
             {
                 const machine = shellIdentity().name;
                 if (machine) {
-                    rows.push(legRow(escapeHtml(t('stream.statMachine')), escapeHtml(machine)));
+                    rows.push(legRow(t('stream.statMachine'), machine));
                 }
             }
             // Which screen of that machine, right under it: the card the stream
             // was launched from. Absent for a guest, who chose none.
             if (this._screenLabel) {
-                rows.push(
-                    legRow(escapeHtml(t('stream.statScreen')), escapeHtml(this._screenLabel)),
-                );
+                rows.push(legRow(t('stream.statScreen'), this._screenLabel));
             }
             // Which encoder produced these stages. Named here rather than in
             // the compact block above because it explains the numbers under it
@@ -7643,11 +7657,11 @@ export class StreamView {
             // reporting "encoder: not reported" and a user reporting nothing.
             rows.push(
                 legRow(
-                    escapeHtml(t('stream.statEncoder')),
-                    escapeHtml(this._nativeEncoderLabel || t('stream.statEncoderUnknown')),
+                    t('stream.statEncoder'),
+                    this._nativeEncoderLabel || t('stream.statEncoderUnknown'),
                 ),
             );
-            if (!isMedia) rows.push(legRow('', escapeHtml(t('stream.statLegHeader'))));
+            if (!isMedia) rows.push(legRow('', t('stream.statLegHeader')));
             // The host's stages, shown but not added: the total leg right after
             // them holds their sum. These say WHICH stage moved, and they come
             // first because a frame is acquired before it goes anywhere.
@@ -7664,7 +7678,7 @@ export class StreamView {
                     if (!s || !(s.n > 0)) continue;
                     rows.push(
                         legRow(
-                            escapeHtml(t('stream.' + named[stage])),
+                            t('stream.' + named[stage]),
                             (s.avg / 1000).toFixed(2) + ' / ' + (s.p99 / 1000).toFixed(2) + 'ms',
                         ),
                     );
@@ -7685,11 +7699,11 @@ export class StreamView {
                   ? this._framePacer.stats
                   : this._pacerStats;
             const reserveRow = pacer
-                ? legRow(escapeHtml(t('stream.statLegReserve')), pacer.targetMs.toFixed(1) + 'ms')
+                ? legRow(t('stream.statLegReserve'), pacer.targetMs.toFixed(1) + 'ms')
                 : null;
             let reserveShown = false;
             for (const leg of legs) {
-                const label = escapeHtml(t('stream.' + leg.key));
+                const label = t('stream.' + leg.key);
                 let value = '–';
                 if (leg.stats.count > 0) {
                     const ms = leg.stats.avg * (leg.scale || 1);
@@ -7710,12 +7724,7 @@ export class StreamView {
             // scan-out still come after it, and no page can time them (the
             // click bench reads them at ~½ to 1 refresh). A row says so rather
             // than leaving the total to read as glass to glass.
-            rows.push(
-                legRow(
-                    escapeHtml(t('stream.statLegScreen')),
-                    escapeHtml(t('stream.statLegScreenValue')),
-                ),
-            );
+            rows.push(legRow(t('stream.statLegScreen'), t('stream.statLegScreenValue')));
             // The same way measured whole, frame by frame (stream/FrameLog.js):
             // shown, not added — it is what the sum above should read, and the
             // gap between the two is a leg nobody times. Main-thread path only.
@@ -7724,14 +7733,11 @@ export class StreamView {
             if (!isMedia && !this._useWorker) {
                 const m = this._e2eMeasuredStats;
                 rows.push(
-                    legRow(
-                        escapeHtml(t('stream.statLegSum')),
-                        haveLatency ? latency.toFixed(1) + 'ms' : '–',
-                    ),
+                    legRow(t('stream.statLegSum'), haveLatency ? latency.toFixed(1) + 'ms' : '–'),
                 );
                 rows.push(
                     legRow(
-                        escapeHtml(t('stream.statLegMeasured')),
+                        t('stream.statLegMeasured'),
                         m.count > 0
                             ? m.avg.toFixed(1) + ' / ' + m.percentile(0.99).toFixed(1) + 'ms'
                             : '–',
@@ -7742,9 +7748,7 @@ export class StreamView {
             // picture on the browser side. Shown, not added — audio and video
             // are independent paths, and the total is the picture's.
             if (this._audioJbMs >= 0 && now - this._audioJbAt < 4000) {
-                rows.push(
-                    legRow(escapeHtml(t('stream.statLegAudio')), this._audioJbMs.toFixed(0) + 'ms'),
-                );
+                rows.push(legRow(t('stream.statLegAudio'), this._audioJbMs.toFixed(0) + 'ms'));
                 // Its floor (target / minimum NetEq held), the arrival jitter
                 // and the share of sound made up — the crackle — last second.
                 const a = this._audioStats.last;
@@ -7752,7 +7756,7 @@ export class StreamView {
                     const ms = (v) => (v >= 0 ? v.toFixed(0) : '–');
                     rows.push(
                         legRow(
-                            escapeHtml(t('stream.statLegAudioDetail')),
+                            t('stream.statLegAudioDetail'),
                             ms(a.targetMs) +
                                 ' / ' +
                                 ms(a.minimumMs) +
@@ -7765,7 +7769,7 @@ export class StreamView {
                     );
                 }
             }
-            if (haveLatency) latencyDetail = rows.join('');
+            if (haveLatency) latencyDetail = rows;
             // The headline: the frame log's measure where there is one, the
             // picture's age while it is frozen, the sum otherwise (25/10/2026:
             // the sum said 78 ms while the frames came 4 s late).
@@ -7791,20 +7795,15 @@ export class StreamView {
                 latencyP99Ms = head.p99Ms;
             }
         }
-        const showDetail = this._latencyDetail && latencyDetail !== '';
-        html +=
-            '<div class="stats-row stats-latency-row">' +
-            '<span class="stats-label">' +
-            t('stream.statLatency') +
-            '</span>' +
-            '<span class="stats-value stats-latency">' +
-            avgLatency +
-            '</span>' +
-            '</div>';
-        const moreStart = html.length;
-        if (showDetail) {
-            html += '<div class="stats-latency-detail">' + latencyDetail + '</div>';
-        }
+        const showDetail = this._latencyDetail && latencyDetail !== null;
+        const latencyRow = {
+            ...statsRow(t('stream.statLatency'), avgLatency, 'stats-row stats-latency-row'),
+            valueClass: 'stats-value stats-latency',
+        };
+        /** @type {StatsRow[]} */
+        const detailRows = showDetail
+            ? [{ className: 'stats-latency-detail', rows: latencyDetail }]
+            : [];
 
         // ── Frame loss, split by who lost them (mirrors moonlight-qt) ────────
         // Two different faults that both read as "it stutters", and the fix for
@@ -7839,45 +7838,31 @@ export class StreamView {
                 { key: 'statLossJitter', pct: jitterPct },
             ];
             for (const row of lossRows) {
-                html +=
-                    '<div class="stats-row">' +
-                    '<span class="stats-label">' +
-                    escapeHtml(t('stream.' + row.key)) +
-                    '</span>' +
-                    '<span class="stats-value">' +
-                    row.pct.toFixed(2) +
-                    '%</span>' +
-                    '</div>';
+                detailRows.push(statsRow(t('stream.' + row.key), row.pct.toFixed(2) + '%'));
             }
             // How often the picture had to be put back: decoder rebuilds,
             // silences past the starvation window, ride-outs that gave up.
             // Counts, not rates — each one was a visible freeze.
             const tStats = this.webrtc?.stats;
-            html +=
-                '<div class="stats-row">' +
-                '<span class="stats-label">' +
-                escapeHtml(t('stream.statRecovery')) +
-                '</span>' +
-                '<span class="stats-value">' +
-                (this.stats.recoveries || 0) +
-                ' · ' +
-                (tStats?.stalls || 0) +
-                ' · ' +
-                (tStats?.rideOutFailed || 0) +
-                '</span>' +
-                '</div>';
+            detailRows.push(
+                statsRow(
+                    t('stream.statRecovery'),
+                    (this.stats.recoveries || 0) +
+                        ' · ' +
+                        (tStats?.stalls || 0) +
+                        ' · ' +
+                        (tStats?.rideOutFailed || 0),
+                ),
+            );
             // Times the link stopped carrying anything, in either direction,
             // and the longest of them — what a latency average cannot show.
             const fz = this._linkFreezes;
-            html +=
-                '<div class="stats-row">' +
-                '<span class="stats-label">' +
-                escapeHtml(t('stream.statFreezes')) +
-                '</span>' +
-                '<span class="stats-value">' +
-                (fz && fz.n > 0 ? fz.n + ' · ' + Math.round(fz.maxMs) + 'ms' : '0') +
-                '</span>' +
-                '</div>';
+            detailRows.push(
+                statsRow(
+                    t('stream.statFreezes'),
+                    fz && fz.n > 0 ? fz.n + ' · ' + Math.round(fz.maxMs) + 'ms' : '0',
+                ),
+            );
         }
 
         // ── Pipeline observations ───────────────────────────────────────────
@@ -7893,7 +7878,7 @@ export class StreamView {
             if (this._perfDiag) {
                 const diagLine = this._perfDiagLine(diagSnap, fps, now);
                 if (showDetail) {
-                    html += '<div class="stats-diag">' + escapeHtml(diagLine) + '</div>';
+                    detailRows.push({ className: 'stats-diag', value: diagLine });
                 }
                 if (now - this._lastDiagLogMs > 1000) {
                     this._lastDiagLogMs = now;
@@ -7902,7 +7887,7 @@ export class StreamView {
             }
         }
 
-        this._fillStatsCard(html, { topStart, topEnd, moreStart }, showDetail);
+        this._fillStatsCard(topRows, latencyRow, detailRows, showDetail);
 
         // ── The last minute, under the numbers ──────────────────────────────
         // Sampled on EVERY tick, whether or not the breakdown is open: the
@@ -8013,62 +7998,48 @@ export class StreamView {
     }
 
     /**
-     * Paint the history strip under the card, or hide it. Sized from the card's
-     * own width every tick — the card grows and shrinks with its longest row,
-     * and a bitmap that does not follow it would blur or clip.
-     *
-     * @param {boolean} show
+     * Place the headline above the optional scrollable breakdown. In compact
+     * mode, the rows above the latency become a single line of their values.
+     * @param {ReturnType<typeof statsRow>[]} topRows
+     * @param {StatsRow} latencyRow
+     * @param {StatsRow[]} detailRows
+     * @param {boolean} showDetail
      */
-    /**
-     * Put the card's markup in place: the rows down to the latency in the
-     * stats body, what the breakdown opens in its own wrapper.
-     *
-     * A phone in portrait, the breakdown open (03/12/2026): some 40 rows, the
-     * graph cut off under the screen's bottom edge. The rows above the latency
-     * become one line of their values, what the breakdown opens scrolls
-     * inside the card, which never runs past the screen, and the graph stays
-     * at the card's bottom, always in sight. Nothing is left out.
-     *
-     * @param {string} html the stats body, its closing tag not yet written
-     * @param {{topStart: number, topEnd: number, moreStart: number}} at where
-     *        the rows above the latency start and end, and where the
-     *        breakdown starts
-     * @param {boolean} showDetail whether the breakdown is open
-     */
-    _fillStatsCard(html, at, showDetail) {
+    _fillStatsCard(topRows, latencyRow, detailRows, showDetail) {
         const compact = showDetail && !!this._statsMoreEl && statsCompactHere();
-        if (!this._statsMoreEl) {
-            this._statsBodyEl.innerHTML = html + '</div>';
-        } else {
-            let head = html.slice(0, at.moreStart);
-            if (compact) {
-                const values = [
-                    ...html
-                        .slice(at.topStart, at.topEnd)
-                        .matchAll(/<span class="stats-value">(.*?)<\/span>/g),
-                ].map((m) => m[1]);
-                head =
-                    html.slice(0, at.topStart) +
-                    '<div class="stats-row stats-summary"><span class="stats-value">' +
-                    values.join(' · ') +
-                    '</span></div>' +
-                    html.slice(at.topEnd, at.moreStart);
-            }
-            const more = html.slice(at.moreStart);
-            this._statsBodyEl.innerHTML = head + '</div>';
-            this._statsMoreEl.innerHTML = more ? '<div class="stats-body">' + more + '</div>' : '';
-        }
+        const headline = compact
+            ? [
+                  {
+                      className: 'stats-row stats-summary',
+                      valueClass: 'stats-value',
+                      value: topRows.map((row) => row.value).join(' · '),
+                  },
+              ]
+            : topRows;
+        updateStatsSection(
+            this._statsBodyEl,
+            this._statsMoreEl
+                ? [...headline, latencyRow]
+                : [...headline, latencyRow, ...detailRows],
+        );
+        if (this._statsMoreEl) updateStatsSection(this._statsMoreEl, detailRows);
         this._overlayEl.classList.toggle('stats-compact', compact);
         // From where the card sits down to the screen's bottom edge: it may
         // sit under the header, or where it was dragged.
-        this._overlayEl.style.maxHeight = compact
+        const maxHeight = compact
             ? Math.max(
                   STATS_COMPACT_MIN_PX,
                   window.innerHeight - this._overlayEl.getBoundingClientRect().top - STATS_EDGE_PX,
               ) + 'px'
             : '';
+        if (this._overlayEl.style.maxHeight !== maxHeight)
+            this._overlayEl.style.maxHeight = maxHeight;
     }
 
+    /**
+     * Fit the history strip to the card's current width so it stays sharp.
+     * @param {boolean} show
+     */
     _drawStatsGraph(show) {
         const el = this._statsGraphEl;
         if (!el) return;
@@ -8331,20 +8302,13 @@ export class StreamView {
             : size;
     }
 
-    /** The stats card's line on what Auto learned from this host; '' when it
-     *  has nothing to say. */
+    /** The stats card's line on what Auto learned from this host. */
     _autoCeilingRow() {
         const line = this.autoCeilingLine ? this.autoCeilingLine() : null;
-        if (!line) return '';
-        return (
-            '<div class="stats-row">' +
-            '<span class="stats-label">' +
-            t('stream.statAuto') +
-            '</span>' +
-            '<span class="stats-value">' +
-            t(line.trial ? 'stream.statAutoTrial' : 'stream.statAutoLearned', { size: line.size }) +
-            '</span>' +
-            '</div>'
+        if (!line) return null;
+        return statsRow(
+            t('stream.statAuto'),
+            t(line.trial ? 'stream.statAutoTrial' : 'stream.statAutoLearned', { size: line.size }),
         );
     }
 
