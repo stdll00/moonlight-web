@@ -783,7 +783,7 @@ describe('GamepadManager and an on-screen controller', () => {
     });
 
     it('alone arms no 4 ms reader; beside a real pad, one is armed', () => {
-        vi.useFakeTimers();
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
         const interval = vi.spyOn(globalThis, 'setInterval');
         const gm = new GamepadManager(vi.fn());
         gm.start();
@@ -950,7 +950,9 @@ describe('GamepadManager and an on-screen controller', () => {
         });
 
         it('finds the real pad behind its moved number', () => {
-            vi.useFakeTimers();
+            vi.useFakeTimers({
+                toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+            });
             const send = vi.fn();
             const gm = new GamepadManager(send);
             gm.start();

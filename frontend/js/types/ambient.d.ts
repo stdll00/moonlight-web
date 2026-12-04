@@ -30,40 +30,6 @@
  */
 
 // -----------------------------------------------------------------------------
-// WebGPU — bitflag namespaces used by WebGpuRenderer.js.
-//
-// The `GPU*` interfaces themselves fall back to `any` (noImplicitAny is off),
-// but these constants are value-space globals and must be declared to resolve.
-// -----------------------------------------------------------------------------
-
-declare namespace GPUShaderStage {
-    const VERTEX: number;
-    const FRAGMENT: number;
-    const COMPUTE: number;
-}
-
-declare namespace GPUBufferUsage {
-    const MAP_READ: number;
-    const MAP_WRITE: number;
-    const COPY_SRC: number;
-    const COPY_DST: number;
-    const INDEX: number;
-    const VERTEX: number;
-    const UNIFORM: number;
-    const STORAGE: number;
-    const INDIRECT: number;
-    const QUERY_RESOLVE: number;
-}
-
-declare namespace GPUTextureUsage {
-    const COPY_SRC: number;
-    const COPY_DST: number;
-    const TEXTURE_BINDING: number;
-    const STORAGE_BINDING: number;
-    const RENDER_ATTACHMENT: number;
-}
-
-// -----------------------------------------------------------------------------
 // Insertable Streams for MediaStreamTrack — feature-detected before use, under
 // either name (videoSink.js / VideoElementRenderer.js / the webrtc-media path):
 // Chromium ships MediaStreamTrackGenerator, WebKit the standardized
@@ -108,8 +74,6 @@ declare function registerProcessor(
 // -----------------------------------------------------------------------------
 
 interface Navigator {
-    /** WebGPU entry point — absent outside Chromium and on insecure origins. */
-    readonly gpu?: any;
     /**
      * Keyboard Lock / getLayoutMap — Chromium only. Extends EventTarget: the
      * layout cache re-reads the map on the `layoutchange` event.
@@ -134,6 +98,10 @@ interface RTCRtpReceiver {
     setJitterBufferMinimumDelay?: (delayHint: number | null) => void;
 }
 
+interface Document {
+    readonly webkitFullscreenElement?: Element | null;
+}
+
 interface Window {
     /** Legacy constructor still required to unlock audio on older iOS Safari. */
     webkitAudioContext?: typeof AudioContext;
@@ -141,6 +109,18 @@ interface Window {
     mwLatency?: import('../stream/LatencyProbe.js').LatencyProbe | null;
     /** Every click-to-photon entry measured in this page, in order. */
     mwLatencyResults?: any[];
+    mwContentAge?: import('../stream/ContentAgeProbe.js').ContentAgeProbe | null;
+    mwContentAgeResults?: NonNullable<
+        ReturnType<import('../stream/ContentAgeProbe.js').ContentAgeProbe['stop']>
+    >[];
+    mwFrameLog?: import('../stream/FrameLog.js').FrameLog | null;
+    mwVsyncGrid?: import('../stream/VsyncGrid.js').VsyncGrid | null;
+    mwUplink?: import('../stream/InputUplink.js').InputUplink | null;
+    mwUplinkResults?: NonNullable<
+        Awaited<ReturnType<import('../stream/InputUplink.js').InputUplink['run']>>
+    >[];
+    mwAudio?: import('../stream/AudioStats.js').AudioStatsSampler | null;
+    mwCadenceStepper?: import('../stream/CadenceStepper.js').CadenceStepper | null;
     /** Set by app.js once its whole module graph ran; read by bootWatch.js. */
     mwBooted?: boolean;
 }

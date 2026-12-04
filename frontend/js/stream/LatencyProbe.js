@@ -172,7 +172,7 @@ export class LatencyProbe {
      *        media-track path). Read at every sample: it can switch mid-session.
      * @param {(stamp: number|null) => void} deps.sendClick — send a left button
      *        press + release to the host, exactly as a real click would go;
-     *        @p stamp, when not null, rides on the press (see InputUplink).
+     *        `stamp`, when not null, rides on the press (see InputUplink).
      * @param {(() => void)|null} [deps.showMark] paint the grey circle for
      *        one frame. Optional: a headless test has no DOM.
      * @param {((ms: number) => void)|null} [deps.requestFrameEvents] ask the

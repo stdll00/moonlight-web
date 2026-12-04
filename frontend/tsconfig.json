@@ -15,7 +15,7 @@
     "strictNullChecks": false,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
-    "types": []
+    "types": ["@webgpu/types", "w3c-web-hid"]
   },
   "include": ["js/**/*.js", "js/types/*.d.ts"],
   "exclude": ["js/vendor/**", "**/*.min.js", "node_modules"]

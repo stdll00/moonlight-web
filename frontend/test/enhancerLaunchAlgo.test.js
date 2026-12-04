@@ -34,7 +34,9 @@ const NOT_LISTED = ['no-such-algo', '', undefined, null, 42, 'auto', 'off'];
 const ALGO_ARG = (() => {
     const here = dirname(fileURLToPath(import.meta.url));
     const src = readFileSync(join(here, '..', 'js', 'ui', 'StreamView.js'), 'utf8');
-    const params = src.match(/export class StreamView \{\s*constructor\(([\s\S]*?)\) \{/)[1];
+    const params = src.match(
+        /^export class StreamView \{[\s\S]*?^    constructor\(([\s\S]*?)\) \{/m,
+    )[1];
     return params
         .split(',')
         .map((p) => p.split('=')[0].trim())

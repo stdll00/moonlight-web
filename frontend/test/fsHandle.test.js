@@ -86,6 +86,7 @@ describe('the CSS-fullscreen way back to the header', () => {
 
     it('shows the header at the first three-finger tap, the keyboard at the next', () => {
         vi.useFakeTimers();
+        vi.advanceTimersByTime(1);
         const v = view();
         v._enterCssFallbackFullscreen();
         threeFingerTap(v);
@@ -178,6 +179,7 @@ describe('the way back to the header in native fullscreen on a touch screen (#62
 
     it('brings the header down at the first three-finger tap', () => {
         vi.useFakeTimers();
+        vi.advanceTimersByTime(1);
         const v = view();
         v._enterTouchFullscreen();
         threeFingerTap(v);

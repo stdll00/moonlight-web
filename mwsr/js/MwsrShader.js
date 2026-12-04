@@ -588,7 +588,7 @@ function zoneRef(sx, sy) {
  *   MWSR_ZONE's; `zones`: the frame is read with the host's zones; `hdr`: the
  *   feed holds values past 1.0, the bound takes no margin and a reduction does
  *   not sharpen.
- * @returns {Float32Array}
+ * @returns {Float32Array<ArrayBuffer>}
  */
 export function mwsrUniforms(inW, inH, outW, outH, u = {}) {
     const law = mwsrLaw(inW, inH, outW, outH, { mode: u.mode, hdr: !!u.hdr });

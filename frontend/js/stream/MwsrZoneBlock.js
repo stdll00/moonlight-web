@@ -84,7 +84,7 @@ const DROP_HALF = Uint16Array.from({ length: 16 }, (_, code) => halfBits(mwsrZon
  * The zones' texels for an r16float texture of cols × rows: each zone's drop,
  * as binary16 bits, row by row.
  * @param {Uint8Array} codes
- * @returns {Uint16Array}
+ * @returns {Uint16Array<ArrayBuffer>}
  */
 export function mwsrZoneTexels(codes) {
     const out = new Uint16Array(codes.length);

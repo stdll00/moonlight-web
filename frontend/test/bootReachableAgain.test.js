@@ -15,7 +15,7 @@
  * "Reload the page", beside "Not connected".
  */
 
-/* global Response */
+/* global Response, jsdom */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -88,7 +88,6 @@ vi.mock('../../bootstrap/v1/tunnel.js', async (original) => {
 
 let visibility;
 let onLine;
-let reloads;
 
 function setVisibility(value) {
     visibility = value;
@@ -154,7 +153,6 @@ beforeEach(async () => {
     fetched = [];
     hostId = idOf(++pages);
     instances = [];
-    reloads = 0;
     sessionStorage.clear();
     document.body.innerHTML =
         '<div id="instance-menu" hidden></div>' +
@@ -164,11 +162,6 @@ beforeEach(async () => {
     delete document.body.dataset.state;
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(console, 'info').mockImplementation(() => {});
-    const error = console.error;
-    vi.spyOn(console, 'error').mockImplementation((...a) => {
-        if (String(a[0]).includes('Not implemented: navigation')) reloads++;
-        else error(...a);
-    });
 
     vi.resetModules();
     const { RealTunnel } = await import('../../bootstrap/v1/tunnel.js');
@@ -339,8 +332,19 @@ describe('"Reload the page"', () => {
         expect(text('stage')).toBe('Not connected');
         const reload = document.getElementById('reload');
         expect(reload.hidden).toBe(false);
-        reload.click();
-        expect(reloads).toBe(1);
+        // jsdom reports the navigation attempt on its virtual console.
+        const onNavigation = vi.fn();
+        jsdom.virtualConsole.on('jsdomError', onNavigation);
+        try {
+            reload.click();
+            expect(onNavigation).toHaveBeenCalledExactlyOnceWith(
+                expect.objectContaining({
+                    message: expect.stringContaining('Not implemented: navigation'),
+                }),
+            );
+        } finally {
+            jsdom.virtualConsole.off('jsdomError', onNavigation);
+        }
     });
 
     it('is not offered for an address that names no machine', async () => {

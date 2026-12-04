@@ -8,6 +8,7 @@
  * of it shows next time; shown again, it starts over; a page that had not failed
  * is left alone.
  */
+/* global jsdom */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('../../bootstrap/v1/tunnel.js', async (original) => ({
@@ -20,6 +21,9 @@ vi.mock('../../bootstrap/v1/tunnel.js', async (original) => ({
 let visibility = 'visible';
 /** Each start is navigated away by a reload, which jsdom reports and skips. */
 let reloads = 0;
+const countReload = (error) => {
+    if (error.message.includes('Not implemented: navigation')) reloads++;
+};
 
 function setVisibility(value) {
     visibility = value;
@@ -47,14 +51,11 @@ beforeEach(() => {
         '<p id="note"></p><div id="instance-menu" hidden></div>' +
         '<button id="forget" hidden></button>';
     delete document.body.dataset.state;
-    const error = console.error;
-    vi.spyOn(console, 'error').mockImplementation((...a) => {
-        if (String(a[0]).includes('Not implemented: navigation')) reloads++;
-        else error(...a);
-    });
+    jsdom.virtualConsole.on('jsdomError', countReload);
 });
 
 afterEach(() => {
+    jsdom.virtualConsole.off('jsdomError', countReload);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     delete document.visibilityState;

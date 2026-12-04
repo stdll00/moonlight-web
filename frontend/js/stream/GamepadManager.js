@@ -153,6 +153,7 @@ export function isTvRemotePad(gp) {
 }
 
 /** Standard-mapping direction pad buttons, as the arrows they stand for. */
+/** @type {Record<number, 'up'|'down'|'left'|'right'>} */
 const REMOTE_DIRS = { 12: 'up', 13: 'down', 14: 'left', 15: 'right' };
 /**
  * A remote's arrow held this long repeats, then this often — the typematic a
@@ -201,6 +202,8 @@ export class GamepadManager {
      * @param {{ profile?: 'auto'|'x360'|'ds4',
      *           onIgnored?: (gp: Gamepad) => void,
      *           onMapped?: (gp: Gamepad, res: object) => void,
+     *           onRemoteKey?: (dir: 'up'|'down'|'left'|'right', down: boolean, repeat: boolean) => void,
+     *           onMenuChord?: () => void,
      *           onVirtualYield?: () => void,
      *           single?: boolean, preferredKey?: string|null,
      *           probe?: {notePadRead: (gapMs: number) => void, notePadSend: () => void}|null,

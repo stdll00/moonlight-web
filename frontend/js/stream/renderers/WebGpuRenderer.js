@@ -1140,7 +1140,21 @@ export class WebGpuRenderer extends VideoRenderer {
          * (mwsrQuadProbe.js, once, when the renderer is made), else 'native'.
          * Kept through a recovered device: never changed under a running stream.
          */
+        /** @type {'native'|'emulate'} */
         this._mwsrQuad = 'native';
+        /** @type {GPUTextureFormat} */
+        this._format;
+        /** @type {'rgba8unorm'|'rgba16float'} */
+        this._interFormat;
+        /** @type {PredefinedColorSpace} */
+        this._importColorSpace;
+        /** Whether pass 0 reads back a decoded HDR frame. */
+        this._hdrYuv = false;
+        /** @type {Map<GPURenderPipeline|GPUComputePipeline, string>} The pipelines the device refused. */
+        this._refused = new Map();
+        this._drawCount = 0;
+        /** @type {Set<string>} */
+        this._drawErrors = new Set();
         /** `quality`: the pass after the kernel, built with it; null where it cannot run. */
         this._mwsrSharpenPipeline = null;
         /** What its uniform block holds, and whether the last draw ran it. */
@@ -1297,10 +1311,6 @@ export class WebGpuRenderer extends VideoRenderer {
         r._lostFrames = 0;
         r._framesOnDevice = 0;
         r._failed = false;
-        // The pipelines the device refused, and why (see _watchPipeline).
-        r._refused = new Map();
-        r._drawCount = 0;
-        r._drawErrors = new Set();
         r._adapter = adapter;
         r._device = device;
         r._ready = false;
@@ -1695,7 +1705,7 @@ export class WebGpuRenderer extends VideoRenderer {
             size: { width: inW, height: inH },
             format: this._interFormat,
             usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-            viewFormats: this._srgbViews ? [this._interFormat + '-srgb'] : [],
+            viewFormats: this._srgbViews ? ['rgba8unorm-srgb'] : [],
         });
         this._dbTexView = this._dbTex.createView();
         this._dbAcc = device.createBuffer({
@@ -1726,7 +1736,7 @@ export class WebGpuRenderer extends VideoRenderer {
             });
         this._mwsrBindGroupDb = mk(this._dbTexView);
         this._mwsrBindGroupDbSrgb = this._srgbViews
-            ? mk(this._dbTex.createView({ format: this._interFormat + '-srgb' }))
+            ? mk(this._dbTex.createView({ format: 'rgba8unorm-srgb' }))
             : this._mwsrBindGroupDb;
         this._dbUniKey = '';
     }
@@ -2358,11 +2368,11 @@ export class WebGpuRenderer extends VideoRenderer {
                 GPUTextureUsage.TEXTURE_BINDING |
                 GPUTextureUsage.COPY_DST,
             // The `-srgb` view mwsr's reduction reads through (SDR).
-            viewFormats: this._srgbViews ? [this._interFormat + '-srgb'] : [],
+            viewFormats: this._srgbViews ? ['rgba8unorm-srgb'] : [],
         });
         this._inputTexView = this._inputTex.createView();
         this._inputTexViewSrgb = this._srgbViews
-            ? this._inputTex.createView({ format: this._interFormat + '-srgb' })
+            ? this._inputTex.createView({ format: 'rgba8unorm-srgb' })
             : null;
         this._inW = inW;
         this._inH = inH;
@@ -2680,6 +2690,7 @@ export class WebGpuRenderer extends VideoRenderer {
             0,
             new Uint32Array([this._split.view, this._split.gridLeft ? 1 : 0, cw, 0]),
         );
+        /** @param {GPUTextureView} view @returns {GPURenderPassDescriptor} */
         const target = (view) => ({
             colorAttachments: [
                 {
@@ -2980,10 +2991,11 @@ export class WebGpuRenderer extends VideoRenderer {
      */
     async _copyFrameThroughReadback(frame) {
         let converts = false;
+        /** @type {VideoFrameCopyToOptions} */
         const asked = {
             get format() {
                 converts = true;
-                return 'RGBA';
+                return /** @type {const} */ ('RGBA');
             },
         };
         const size = frame.allocationSize(asked);
@@ -3041,7 +3053,7 @@ export class WebGpuRenderer extends VideoRenderer {
      * onSubmittedWorkDone succeed, so _noteFrame counts the frame as drawn
      * (WebKit, iOS 26.5, 04/11/2026). Nothing else happens here: most of the
      * pipelines built are not for this frame's pass. See _setPipeline.
-     * @template T
+     * @template {GPURenderPipeline|GPUComputePipeline} T
      * @param {function(): T} create
      * @returns {T}
      */
@@ -3071,8 +3083,9 @@ export class WebGpuRenderer extends VideoRenderer {
      * Set a frame's pass on its pipeline. If the device refused that pipeline
      * (_watchPipeline), the renderer gives up, for the page to move the picture
      * (Bruno, 04/11/2026: to the pass's WebGL2 twin rather than stay black).
-     * @param {GPURenderPassEncoder|GPUComputePassEncoder} pass
-     * @param {GPURenderPipeline|GPUComputePipeline} pipeline
+     * @template {GPURenderPipeline|GPUComputePipeline} T
+     * @param {{setPipeline(pipeline: T): void}} pass
+     * @param {T} pipeline
      */
     _setPipeline(pass, pipeline) {
         const refused = this._refused.get(pipeline);
@@ -3437,10 +3450,13 @@ export class WebGpuRenderer extends VideoRenderer {
                 // reads and draws through the sRGB views when the canvas has
                 // them, or reads the linear light the HDR pass 0 wrote; the
                 // kernel works in gamma, on the plain views.
-                const reg = mwsrRegime(inW, inH, cw, ch, {
-                    srgb: this._srgbViews,
-                    linear: useYuv && this._p0Linear,
-                });
+                const reg =
+                    /** @type {{mode: 'up'|'down', taps: number, rDown: number, linearLight: number}} */ (
+                        mwsrRegime(inW, inH, cw, ch, {
+                            srgb: this._srgbViews,
+                            linear: useYuv && this._p0Linear,
+                        })
+                    );
                 const srgb = reg.mode === 'down' && this._srgbViews;
                 // The gaze zone's weight for this draw, 0 without a zone: it
                 // moves in steps of 1/64, so the block is rewritten rarely.

@@ -115,7 +115,7 @@ export class RendererFallback {
      *   submitMs  the draw's synchronous work, ms (PipelineDiag renderSubmitMs)
      *   arrivalMs average interval between incoming frames = the frame budget
      *   now       performance.now(), passed in so the policy stays pure
-     * @returns {{action: 'switch'|'keep'|'revert', kind: string, fromMs: number,
+     * @returns {{action: 'switch'|'keep'|'revert', kind: 'canvas2d'|'webgl', fromMs: number,
      *            toMs?: number, budgetMs: number}|null}
      *   switch — move to `kind` and measure it; keep — the trial paid off,
      *   remember `kind`; revert — it did not, move back to `kind`.

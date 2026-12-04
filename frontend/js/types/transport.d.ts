@@ -28,12 +28,23 @@ export type StreamTransport = (WebRtcDataChannel | WebRtcMedia) & {
     onVideo?:
         | ((frame: Uint8Array, isKeyframe: boolean, backendTs: number, frameId: number) => void)
         | null;
+    /** The part of a frame that has arrived so far, for slice decoding. */
+    onVideoPart?: ((frameId: number, offset: number, bytes: Uint8Array) => void) | null;
+    /** Whether the transport is keeping the decoder's reference through packet loss. */
+    rideOutLoss?: WebRtcDataChannel['rideOutLoss'];
+    /** Reset the fragment watchdog when the browser resumes. */
+    noteResumed?: WebRtcDataChannel['noteResumed'];
     /** A frame was dropped during reassembly — reference is no longer valid. */
     onFrameLoss?: ((frameId: number, wasKeyframe: boolean) => void) | null;
     /** The transport sent an IDR request (throttled) — feeds congestion stats. */
     onIdrRequested?: ((reason: string) => void) | null;
 
     // ── Both transports ──────────────────────────────────────────────────────
+    /** Packet-loss counters are available only on the DataChannel transport. */
+    stats: (WebRtcDataChannel['stats'] | WebRtcMedia['stats']) & {
+        stalls?: number;
+        rideOutFailed?: number;
+    };
     // Delivered as an exit notice on the input DataChannel, sent by the relay
     // (DataChannelRelay / MediaTrackRelay) just before it closes the channel.
     /** Session taken over by another device. */

@@ -65,7 +65,7 @@ function card() {
 }
 
 function screen(portraitPhone) {
-    vi.spyOn(window, 'matchMedia').mockImplementation((q) => ({
+    vi.stubGlobal('matchMedia', (q) => ({
         matches: portraitPhone && q.includes('max-width: 600px') && q.includes('portrait'),
         media: q,
         addEventListener() {},
@@ -87,6 +87,7 @@ describe('the stats card on a phone in portrait', () => {
 
     afterEach(() => {
         vi.restoreAllMocks();
+        vi.unstubAllGlobals();
         for (const el of document.querySelectorAll('.stream-stats-overlay')) el.remove();
     });
 

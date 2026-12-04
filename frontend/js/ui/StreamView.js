@@ -588,6 +588,18 @@ export function mwsrSplitLabel(view) {
 export const IOS_ERROR_BEFORE_HIDDEN_MS = 300;
 
 export class StreamView {
+    static _lockRefusedToastShown = false;
+
+    /** @type {((msg: {hdr: boolean, displayHdr: boolean, hdrCapable: boolean, frameWidth: number, frameHeight: number}) => void) | null} */
+    onHostDisplayFormat = null;
+
+    /** @type {{t: number, dx: number}[] | undefined} */
+    _edgeTurnSamples;
+
+    /** @type {{t: number, dy: number}[] | undefined} */
+    _edgeTurnSamplesY;
+
+    /** @param {string|boolean} [videoWorker] The mode or a legacy boolean setting. */
     constructor(
         container,
         signalingUrl,
@@ -4061,7 +4073,8 @@ export class StreamView {
     _checkOpaqueHdrFrame(frame) {
         if (!this._hdrYuv || this._opaqueHdrChecked) return false;
         this._opaqueHdrChecked = true;
-        const transfer = frame.colorSpace && frame.colorSpace.transfer;
+        // The browser's HDR transfer names are newer than TypeScript's DOM types.
+        const transfer = /** @type {HdrVideoColorSpaceInit|null} */ (frame.colorSpace)?.transfer;
         if (frame.format || (transfer !== 'pq' && transfer !== 'hlg')) return false;
         return this._relaunchWithoutReadback();
     }
@@ -4319,6 +4332,7 @@ export class StreamView {
      */
     _frameQp(annexB) {
         const codec = this.nalParser.codec;
+        if (codec !== 'h264' && codec !== 'hevc') return null;
         if (!this._sliceQp || this._sliceQp.codec !== codec) {
             this._sliceQp = new SliceQpReader(codec);
         }
@@ -4336,7 +4350,7 @@ export class StreamView {
      * timestamp: the H.264/HEVC path derives that timestamp from backendTs but
      * nudges it to stay monotonic, and AV1 makes it up (frameCount * 16667).
      */
-    /** @param {{arrived?: number, bytes?: number, key?: boolean}} [frame] for the frame log */
+    /** @param {{arrived?: number, bytes?: number, key?: boolean, hostTs?: number}} [frame] for the frame log */
     _trackChunkSubmit(timestamp, backendTs, frame = null) {
         if (this._chunkSubmitTimes.size > 240) this._chunkSubmitTimes.clear();
         this._chunkSubmitTimes.set(timestamp, {
@@ -7507,6 +7521,7 @@ export class StreamView {
             // in place of the two GameStream legs (capture→encode as reported by
             // the host, then our own submit→send): on the native path both of
             // those contain the encode, and their sum counted it twice.
+            /** @type {{key: string, stats: Pick<SlidingStats, 'count'|'avg'|'percentile'>, counts?: boolean, scale?: number, stage?: string}[]} */
             const legs = hostStages
                 ? [{ key: 'statStageTotal', stats: this._hostTotalStats }]
                 : [
@@ -7837,7 +7852,7 @@ export class StreamView {
             // How often the picture had to be put back: decoder rebuilds,
             // silences past the starvation window, ride-outs that gave up.
             // Counts, not rates — each one was a visible freeze.
-            const tStats = (this.webrtc && this.webrtc.stats) || {};
+            const tStats = this.webrtc?.stats;
             html +=
                 '<div class="stats-row">' +
                 '<span class="stats-label">' +
@@ -7846,9 +7861,9 @@ export class StreamView {
                 '<span class="stats-value">' +
                 (this.stats.recoveries || 0) +
                 ' · ' +
-                (tStats.stalls || 0) +
+                (tStats?.stalls || 0) +
                 ' · ' +
-                (tStats.rideOutFailed || 0) +
+                (tStats?.rideOutFailed || 0) +
                 '</span>' +
                 '</div>';
             // Times the link stopped carrying anything, in either direction,
@@ -9176,6 +9191,7 @@ export class StreamView {
      * checking it is the caller's job, since only the caller knows whether the
      * notice is worth computing at all. `note` is an optional second paragraph,
      * for the part of the advice that depends on what the host answered.
+     * @param {{title: string, body: string, note?: string, muteKey: string}} notice
      */
     _showNoticePopin({ title, body, note, muteKey }) {
         if (this._stallPopinOverlay) return;
