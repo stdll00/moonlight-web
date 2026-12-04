@@ -73,6 +73,30 @@ import {
 import { touchPadSettings } from '../stream/TouchPadState.js';
 import { wheelSourceSupport } from '../stream/WheelSource.js';
 import { TouchPadLayoutEditor } from './TouchPadLayoutEditor.js';
+import { applyViewMode, mountViewModeSwitch, readViewMode, writeViewMode } from './viewMode.js';
+import { showFeedbackDialog } from './FeedbackDialog.js';
+
+/**
+ * What Simple hides on this page: the rows most people never touch. Each
+ * entry finds an element of the row, and climbs to the row itself.
+ */
+const SETTINGS_ADVANCED_ROWS = [
+    { sel: '#settings-stream-bitrate', up: '.settings-field' },
+    { sel: '#settings-video-enhancement', up: '.settings-field' },
+    { sel: '#settings-video-codec', up: '.settings-field' },
+    { sel: '#settings-quit-app-on-stop', up: '.settings-field' },
+    { sel: '#settings-hide-fs-handle', up: '.settings-field' },
+    { sel: '#settings-tearing', up: '.settings-field' },
+    { sel: '#settings-chroma-444', up: '.settings-field' },
+    { sel: '#settings-mouse-sensitivity', up: '.settings-field' },
+    { sel: '#settings-invert-wheel', up: '.settings-field' },
+    { sel: '#settings-sensitivity', up: '.settings-field' },
+    { sel: '#settings-section-native-host' },
+    { sel: '#settings-fullscreen-all-keys', up: '.settings-field' },
+    { sel: '#settings-touch-pad-edit', up: '.settings-field' },
+    { sel: '#settings-touch-pad-vibrate', up: '.settings-field' },
+    { sel: '#settings-touch-pad-outside', up: '.settings-field' },
+];
 import * as RemoteNav from './RemoteNav.js';
 import {
     HID_KINDS,
@@ -92,18 +116,19 @@ import { autoFps, measuredFps } from '../util/RefreshRate.js';
 import { ASPECT_VALUES, SCREEN_ASPECTS } from '../util/AspectRatio.js';
 import {
     AUTO_MAX_HEIGHT,
+    BALANCED_MIN_HEIGHT,
     CUSTOM_SIZE_MAX,
     CUSTOM_SIZE_MIN,
     FIXED_HEIGHTS,
-    MOBILE_AUTO_BOX,
     TV_AUTO_MAX_HEIGHT,
+    autoBox,
     bitrateReference,
-    capAutoHeight,
     clampCustomSize,
     devicePixelSize,
     fitPixelBudget,
     autoMaxHeightFor,
     isAutoMode,
+    pictureLines,
     presetBox,
     presetFixedHeight,
     readResolutionChoice,
@@ -150,6 +175,8 @@ import {
     namedMicrophones,
     saveMicDevice,
 } from '../audio/MicUplink.js';
+
+import { openKeyMappingDialog } from './KeyMappingDialog.js';
 
 const STORAGE_KEY = 'mw-streaming-settings';
 
@@ -235,6 +262,8 @@ export class SettingsView {
     constructor(container, onClose) {
         this.container = container;
         this.onClose = onClose || (() => {});
+        // Feedback: what GET /api/feedback answered, or null for no section.
+        this._feedback = null;
 
         this._videoCodec = CODEC_AUTO;
         this._gamingMode = true;
@@ -281,6 +310,13 @@ export class SettingsView {
         // Invert the notched wheel (off by default). Per device, where a page
         // can tell the wheel from a trackpad: see stream/WheelSource.js.
         this._invertWheel = false;
+        // Keyboard: Cmd ↔ Ctrl between a Mac and a PC, and every key to the
+        // host in fullscreen. Both off by default, per browser.
+        this._cmdCtrlSwap = false;
+        this._fullscreenAllKeys = false;
+        // The host's settings.json, not this browser's: "keyboard_mapping"
+        // shows the experimental Keyboard Mapping button (util/KeyMapping.js).
+        this._keyboardMapping = false;
         this._touchPad = touchPadSettings();
         // Mobile only: direct touch-screen input (absolute) instead of the
         // relative trackpad model. Off by default.
@@ -371,6 +407,8 @@ export class SettingsView {
     }
 
     async start() {
+        // Asked beside the rest, never in its way.
+        const feedback = this._loadFeedback();
         await this._loadState();
         this._codecSupport = await this._checkCodecSupport();
         await this._loadPyrowaveHost();
@@ -383,6 +421,7 @@ export class SettingsView {
         this._canLogout = await this._checkSession();
         await this._loadStatsConsent();
         await this._loadUpdateState();
+        await feedback;
         this.render();
         this.bindEvents();
         this._startAudioFocusPoll();
@@ -721,6 +760,8 @@ export class SettingsView {
             this._debugBuild = isDebugBuild(data);
             // What the host can do, not a preference: always the server's.
             this._audioSourceSupported = data.audio_source_focused_supported === true;
+            // Keyboard mapping, experimental: the host's file alone turns it on.
+            this._keyboardMapping = data.keyboard_mapping === true;
             // The administrator's ceilings: what the controls below may offer.
             setStreamLimits(data);
             // Where the host sees this browser, as a launch reads it: the
@@ -806,6 +847,8 @@ export class SettingsView {
                 ? data.mouse_sensitivity
                 : 1;
         this._invertWheel = data.invert_wheel === true;
+        this._cmdCtrlSwap = data.cmd_ctrl_swap === true;
+        this._fullscreenAllKeys = data.fullscreen_all_keys === true;
         this._touchScreen = data.touch_screen === true;
         this._touchPad = touchPadSettings(data);
         // Allow tearing (default on): resolveTearing() owns the default, the
@@ -1197,6 +1240,8 @@ export class SettingsView {
             video_enhancement_algo: this._videoEnhancementAlgo,
             // Per-device only (server ignores these unknown fields).
             invert_wheel: this._invertWheel,
+            cmd_ctrl_swap: this._cmdCtrlSwap,
+            fullscreen_all_keys: this._fullscreenAllKeys,
             hide_fs_handle: this._hideFsHandle,
             touch_pad_mode: this._touchPad.mode,
             touch_pad_scale: this._touchPad.scale,
@@ -1777,6 +1822,12 @@ export class SettingsView {
             const touchScreen =
                 this.container.querySelector('#settings-touch-screen')?.checked ??
                 this._touchScreen;
+            const cmdCtrlSwap =
+                this.container.querySelector('#settings-cmd-ctrl-swap')?.checked ??
+                this._cmdCtrlSwap;
+            const fullscreenAllKeys =
+                this.container.querySelector('#settings-fullscreen-all-keys')?.checked ??
+                this._fullscreenAllKeys;
             const tearing =
                 this.container.querySelector('#settings-tearing')?.checked ?? this._tearing;
             const videoWorker =
@@ -1814,6 +1865,8 @@ export class SettingsView {
             this._touchSensitivity = sensitivity;
             this._mouseSensitivity = mouseSensitivity;
             this._invertWheel = invertWheel;
+            this._cmdCtrlSwap = cmdCtrlSwap;
+            this._fullscreenAllKeys = fullscreenAllKeys;
             this._touchScreen = touchScreen;
             this._tearing = tearing;
             this._videoWorker = videoWorker;
@@ -1860,6 +1913,8 @@ export class SettingsView {
         this._touchSensitivity = 2.2;
         this._mouseSensitivity = 1;
         this._invertWheel = false;
+        this._cmdCtrlSwap = false;
+        this._fullscreenAllKeys = false;
         this._touchScreen = false;
         this._touchPad = touchPadSettings();
         this._tearing = SUPPORTS_CANVAS_TEARING;
@@ -2105,10 +2160,9 @@ export class SettingsView {
         const device = devicePixelSize();
         const sizeText = device ? device.width + '×' + device.height : '?';
         if (mode === 'auto-perf' || mode === 'auto-balanced') return t('settings.resolutionDesc');
-        if (mode === 'auto')
-            return t(IS_TV ? 'settings.resolutionAutoDescTv' : 'settings.resolutionAutoDesc', {
-                size: sizeText,
-            });
+        // Quality's Auto says what the other presets say: its ceiling is the
+        // preset note's "1440p max", not this screen's size (04/12/2026).
+        if (mode === 'auto' && IS_TV) return t('settings.resolutionAutoDescTv', { size: sizeText });
         if (mode === 'device') return t('settings.resolutionDeviceDesc', { size: sizeText });
         if (mode === 'custom') {
             const most = customSizeMax(CUSTOM_SIZE_MAX);
@@ -2133,7 +2187,7 @@ export class SettingsView {
             );
         if (p === 'balanced') {
             const box = presetBox('auto-balanced', this._here());
-            const size = box ? box.width + '×' + box.height : '1080p';
+            const size = (box ? box.height : BALANCED_MIN_HEIGHT) + 'p';
             return t('settings.presetBalancedDesc', { size });
         }
         return t('settings.presetQualityDesc');
@@ -2161,26 +2215,27 @@ export class SettingsView {
             : t('settings.presetNote', { name });
     }
 
-    /** "1920×1080 max": the most the preset's resolution streams here. */
+    /** "1080p max": the most lines the preset's resolution streams here, of
+     *  a 16:9 host — the host's width is its own, so the lines are what
+     *  compare from one preset to the next (04/12/2026). */
     _presetSizeNote() {
         const mode = this._streamResolution;
         const here = this._here();
-        let size = '';
+        let lines = 0;
         if (mode === 'auto-perf' || mode === 'auto-balanced') {
             const box = presetBox(mode, here);
-            size = box
-                ? box.width + '×' + box.height
-                : presetFixedHeight(mode, IS_TV, here.lan) + 'p';
+            lines = box ? box.height : presetFixedHeight(mode, IS_TV, here.lan);
         } else if (mode === 'auto') {
-            const ceiling = IS_TV
-                ? TV_AUTO_MAX_HEIGHT
-                : here.maxHeight > 0
-                  ? here.maxHeight
-                  : AUTO_MAX_HEIGHT;
-            const box = capAutoHeight(here.touch ? MOBILE_AUTO_BOX : here.screen, ceiling);
-            size = box ? box.width + '×' + box.height : ceiling + 'p';
+            const box = autoBox(here.screen, here.touch, IS_TV, here.maxHeight);
+            lines = box
+                ? pictureLines(box)
+                : IS_TV
+                  ? TV_AUTO_MAX_HEIGHT
+                  : here.maxHeight > 0
+                    ? here.maxHeight
+                    : AUTO_MAX_HEIGHT;
         }
-        return size ? t('settings.presetNoteMax', { value: size }) : '';
+        return lines ? t('settings.presetNoteMax', { value: lines + 'p' }) : '';
     }
 
     /** "60 fps max" when the pixel budget holds Auto's rate under this
@@ -2939,6 +2994,9 @@ export class SettingsView {
                         : ''
                 }
 
+                <!-- ── Keyboard ────────────────────────────────────────────── -->
+                ${this._renderKeyboardSection()}
+
                 <!-- ── Controllers ─────────────────────────────────────────── -->
                 <!-- Per browser: a layout belongs to the pad in this hand, not
                      to the machine, so nothing here is saved to the server. -->
@@ -2966,6 +3024,7 @@ export class SettingsView {
 
                 <!-- ── Buy me a coffee ─────────────────────────────────────── -->
                 ${this._renderSupportSection()}
+                ${this._renderFeedbackSection()}
 
                 <!-- ── Reset ───────────────────────────────────────────────── -->
                 <div class="settings-section">
@@ -3028,6 +3087,70 @@ export class SettingsView {
                 mouseLabel.textContent = parseFloat(mouseSlider.value).toFixed(2);
             });
         }
+
+        this._mountViewModeSwitch();
+        this._applyViewMode();
+    }
+
+    /** The Simple | Advanced buttons in the header, showing the page's mode. */
+    _mountViewModeSwitch() {
+        const header = this.container.querySelector('.settings-header');
+        const old = header && header.querySelector('.view-mode-switch');
+        if (old) old.remove();
+        mountViewModeSwitch(header, readViewMode('settings'), (mode) => {
+            writeViewMode('settings', mode);
+            this._applyViewMode();
+        });
+    }
+
+    /** Simple or Advanced, as this browser last chose for this page. */
+    _applyViewMode() {
+        applyViewMode(
+            this.container.querySelector('.settings-view'),
+            readViewMode('settings'),
+            SETTINGS_ADVANCED_ROWS,
+        );
+    }
+
+    /**
+     * Feedback: the same section as Admin's, only where this server can send
+     * it. The server answers its route to the host's own browser alone, so a
+     * page opened from another machine has no section.
+     */
+    _renderFeedbackSection() {
+        if (!this._feedback) return '';
+        return `
+                <div class="settings-section" id="settings-section-feedback">
+                    <h3 class="settings-section-title">${t('feedback.title')}</h3>
+                    <div class="settings-field">
+                        <p class="setting-desc">${t('feedback.desc')}</p>
+                        <button class="btn btn-secondary" id="btn-send-feedback">
+                            ${t('feedback.open')}
+                        </button>
+                    </div>
+                </div>`;
+    }
+
+    // The dialog keeps what was typed to itself: nothing of it is logged here.
+    _openFeedback() {
+        const f = this._feedback;
+        if (!f) return;
+        showFeedbackDialog({
+            maxMessage: Number.isInteger(f.max_message) && f.max_message > 0 ? f.max_message : 1600,
+            attachment: f.attachment || null,
+            send: (body) => BackendClient.sendFeedback(body),
+            onSent: () => Toast.success(t('feedback.sent')),
+        });
+    }
+
+    /** What GET /api/feedback answers; any failure leaves the section out. */
+    async _loadFeedback() {
+        try {
+            const f = await BackendClient.getFeedbackStatus();
+            this._feedback = f && f.available === true ? f : null;
+        } catch {
+            this._feedback = null;
+        }
     }
 
     /**
@@ -3044,6 +3167,55 @@ export class SettingsView {
             isMac: /Mac/.test(navigator.platform),
             remote: RemoteNav.isActive(),
         };
+    }
+
+    /**
+     * The Keyboard section: Cmd ↔ Ctrl between a Mac and a PC, and every key
+     * to the host in fullscreen. Only where a keyboard and a mouse drive the
+     * stream (not a phone, not a TV). The fullscreen switch only where the
+     * browser can take the system keys (Keyboard Lock: Chrome, Edge).
+     */
+    _renderKeyboardSection() {
+        if (IS_TV || !supportsGamingMode()) return '';
+        const nav = /** @type {any} */ (navigator);
+        const keyboardLock = !!(nav.keyboard && typeof nav.keyboard.lock === 'function');
+        const allKeys = keyboardLock
+            ? `
+                    <div class="settings-field">
+                        <label class="settings-checkbox-label">
+                            <input type="checkbox" id="settings-fullscreen-all-keys"
+                                ${this._fullscreenAllKeys ? 'checked' : ''} />
+                            <span class="settings-checkbox-text">
+                                <strong>${t('settings.fullscreenAllKeys')}</strong>
+                            </span>
+                        </label>
+                        <span class="setting-desc">${t('settings.fullscreenAllKeysDesc')}</span>
+                    </div>`
+            : '';
+        // Experimental, and only where the host's settings.json asks for it.
+        const mapping = this._keyboardMapping
+            ? `
+                    <div class="settings-field">
+                        <button type="button" class="btn btn-secondary" id="btn-keyboard-mapping">
+                            ${t('settings.keyboardMapping')}
+                        </button>
+                        <span class="setting-desc">${t('settings.keyboardMappingDesc')}</span>
+                    </div>`
+            : '';
+        return `
+                <div class="settings-section settings-section-keyboard">
+                    <h3 class="settings-section-title">${t('settings.keyboard')}</h3>
+                    <div class="settings-field">
+                        <label class="settings-checkbox-label">
+                            <input type="checkbox" id="settings-cmd-ctrl-swap"
+                                ${this._cmdCtrlSwap ? 'checked' : ''} />
+                            <span class="settings-checkbox-text">
+                                <strong>${t('settings.cmdCtrlSwap')}</strong>
+                            </span>
+                        </label>
+                        <span class="setting-desc">${t('settings.cmdCtrlSwapDesc')}</span>
+                    </div>${allKeys}${mapping}
+                </div>`;
     }
 
     /**
@@ -3190,6 +3362,9 @@ export class SettingsView {
     }
 
     bindEvents() {
+        const feedbackBtn = this.container.querySelector('#btn-send-feedback');
+        if (feedbackBtn) feedbackBtn.addEventListener('click', () => this._openFeedback());
+
         // Update: the section's body is repainted as the run goes, so the
         // button is reached through its section rather than bound itself.
         const updateSection = this.container.querySelector('#settings-section-update');
@@ -3456,6 +3631,14 @@ export class SettingsView {
 
         const invertWheelCheck = this.container.querySelector('#settings-invert-wheel');
         if (invertWheelCheck) invertWheelCheck.addEventListener('change', () => this._autoSave());
+
+        for (const id of ['#settings-cmd-ctrl-swap', '#settings-fullscreen-all-keys']) {
+            const check = this.container.querySelector(id);
+            if (check) check.addEventListener('change', () => this._autoSave());
+        }
+        this.container
+            .querySelector('#btn-keyboard-mapping')
+            ?.addEventListener('click', () => openKeyMappingDialog());
 
         const workerCheck = this.container.querySelector('#settings-video-worker');
         if (workerCheck) workerCheck.addEventListener('change', () => this._autoSave());
