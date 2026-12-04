@@ -251,6 +251,22 @@ describe('Mp4Muxer — toAvcc', () => {
         const out = toAvcc(annexB(HEVC_VPS), false, CODEC_HEVC, true);
         expect(Array.from(out.slice(0, 4))).toEqual([0, 0, 0, 1]);
     });
+
+    it('keeps HEVC delta slices in length-prefixed chunks', () => {
+        const delta = [0x02, 0x01, 0xaf];
+        expect(toAvcc(annexB(delta), true, CODEC_HEVC)).toEqual(
+            Uint8Array.of(0, 0, 0, delta.length, ...delta),
+        );
+    });
+
+    it('starts HEVC key chunks with their first IRAP and keeps the following data', () => {
+        const sei = [0x4e, 0x01, 0x80];
+        const irap = [0x28, 0x01, 0xaf, 0x80];
+        const suffixSei = [0x50, 0x01, 0x80];
+        expect(toAvcc(annexB(HEVC_VPS, sei, irap, suffixSei), true, CODEC_HEVC)).toEqual(
+            Uint8Array.of(0, 0, 0, irap.length, ...irap, 0, 0, 0, suffixSei.length, ...suffixSei),
+        );
+    });
 });
 
 // Real parameter sets, from one frame of ffmpeg's testsrc encoded by libx264 /

@@ -827,9 +827,9 @@ export const HEVC_ANNEXB_CODEC_STRINGS = [
  *      Used when a codec description (avcC/hvcC) is provided.
  *
  * When stripParams is true AND useAnnexB is false, SPS/PPS (H.264) or
- * VPS/SPS/PPS + pre-IRAP NALs (HEVC) are stripped — the decoder already
- * has them via the description.  The pre-IRAP strip is CRITICAL for
- * Chrome/Edge which validate that the first NAL in AVCC data is an IRAP.
+ * VPS/SPS/PPS (HEVC) are stripped — the decoder already has them via the
+ * description. On HEVC keyframes, Chrome/Edge also require the IRAP to
+ * come first in the length-prefixed chunk.
  */
 export function toAvcc(annexB, stripParams = false, codec = null, useAnnexB = false) {
     // These views live only until their payloads are written to the output.
@@ -854,12 +854,11 @@ export function toAvcc(annexB, stripParams = false, codec = null, useAnnexB = fa
                 // Strip VPS/SPS/PPS (always safe — they're in the description)
                 if (hevcType === HEVC_VPS || hevcType === HEVC_SPS || hevcType === HEVC_PPS)
                     continue;
-                // Strip non-IRAP NALs before the first IRAP (types 16-21).
-                // Chrome/Edge check the first NAL in AVCC data: if it's not
-                // an IRAP, decode() synchronously rejects the chunk.
-                if (!hevcFoundIrap) {
-                    const isIrap = hevcType >= 16 && hevcType <= 21;
-                    if (!isIrap) continue;
+                // A delta frame has no IRAP, so keep its NALs. Discard the
+                // prefix only once an IRAP is actually present.
+                if (!hevcFoundIrap && hevcType >= 16 && hevcType <= 21) {
+                    kept.length = 0;
+                    total = 0;
                     hevcFoundIrap = true;
                 }
             }
@@ -891,7 +890,7 @@ export function toAvcc(annexB, stripParams = false, codec = null, useAnnexB = fa
     let off = 0;
     for (const n of kept) {
         const l = n.length;
-        if (useAnnexB && codec === CODEC_HEVC) {
+        if (useAnnexB) {
             // Annex B: 4-byte start codes
             out[off + 3] = 1; // bytes 0-2 already zero
         } else {

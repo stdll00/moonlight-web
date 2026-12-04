@@ -4,6 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StreamView } from '../js/ui/StreamView.js';
+import { NalParser } from '../js/util/Mp4Muxer.js';
 
 /**
  * MWSR's zones from the native host (plan B, docs/design/upscaler-mwsr-b.md
@@ -118,5 +119,66 @@ describe("StreamView — mwsr's zones ride with their frame", () => {
         v.decoderConfigured = true;
         P.flushPendingFrames.call(v);
         expect(v._renderer.noteFrameZones).toHaveBeenCalledWith(1000000, ZONES);
+    });
+
+    it('drops deltas preceding the first queued keyframe', () => {
+        const v = decodingView({ decoderConfigured: false });
+        v.decodeFrame(DELTA, false, 1000);
+        v.decodeFrame(DELTA, true, 1016);
+        v.decodeFrame(DELTA, false, 1032);
+        v.decoderConfigured = true;
+        P.flushPendingFrames.call(v);
+        expect(v.decoder.decode.mock.calls.map(([chunk]) => chunk.timestamp)).toEqual([
+            1016000, 1032000,
+        ]);
+        expect(v.stats.dropped).toBe(1);
+    });
+
+    it('feeds Annex B with SPS/PPS when the fallback config omits the description', async () => {
+        vi.stubGlobal('VideoDecoder', {
+            isConfigSupported: async (cfg) => ({ supported: !cfg.description }),
+        });
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const keyframe = Uint8Array.of(
+            0,
+            0,
+            0,
+            1,
+            0x67,
+            0x64,
+            0,
+            0x2a,
+            0xac,
+            0xb2,
+            0,
+            0,
+            0,
+            1,
+            0x68,
+            0xee,
+            0x3c,
+            0x80,
+            0,
+            0,
+            0,
+            1,
+            0x65,
+            0x88,
+            0x84,
+            0x00,
+        );
+        const v = decodingView({
+            decoderConfigured: false,
+            nalParser: new NalParser(),
+            flushPendingFrames: P.flushPendingFrames,
+            _proactiveIdrScheduled: true,
+        });
+        v.decoder.configure = vi.fn();
+        v.nalParser.feed(keyframe);
+        v.decodeFrame(keyframe, true, 1000);
+        P.configureDecoder.call(v);
+        await vi.waitFor(() => expect(v.decoder.decode).toHaveBeenCalledTimes(1));
+        expect(v.decoder.configure.mock.calls[0][0].description).toBeUndefined();
+        expect(v.decoder.decode.mock.calls[0][0].data).toEqual(keyframe);
     });
 });

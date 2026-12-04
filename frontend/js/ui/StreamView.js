@@ -3569,7 +3569,8 @@ export class StreamView {
             return;
         }
 
-        const applyConfig = (cfg, noDescription = false, hw = true) => {
+        const applyConfig = (cfg, hw = true) => {
+            const noDescription = !cfg.description;
             // `hw` is what the probe in tryCodecs found out: a hardware decoder
             // is asked for only when isConfigSupported said one exists.
             const _doConfigure = (config, hwAccel) => {
@@ -3655,7 +3656,7 @@ export class StreamView {
             }
 
             const cfg = configs[index];
-            const noDescription = cfg._noDescription === true;
+
             const next = () => tryCodecs(configs, index + 1, onExhausted);
             // Probe what _doConfigure will actually configure, preference
             // included. configure() does not throw for a preference the browser
@@ -3682,7 +3683,7 @@ export class StreamView {
                                     ', trying next',
                             );
                             next();
-                        } else if (!applyConfig(cfg, noDescription, false)) next();
+                        } else if (!applyConfig(cfg, false)) next();
                     })
                     .catch((err) => {
                         console.error(
@@ -3697,7 +3698,7 @@ export class StreamView {
             VideoDecoder.isConfigSupported({ ...cfg, hardwareAcceleration: 'prefer-hardware' })
                 .then((hwResult) => {
                     if (hwResult.supported) {
-                        if (!applyConfig(cfg, noDescription, true)) next();
+                        if (!applyConfig(cfg, true)) next();
                         return;
                     }
                     console.warn(
@@ -3707,7 +3708,7 @@ export class StreamView {
                     );
                     return VideoDecoder.isConfigSupported(cfg).then((result) => {
                         if (result.supported) {
-                            if (!applyConfig(cfg, noDescription, false)) next();
+                            if (!applyConfig(cfg, false)) next();
                         } else {
                             console.warn(
                                 '[StreamView] Config NOT supported: codec=' +
@@ -3803,12 +3804,12 @@ export class StreamView {
         if (codecType === CODEC_HEVC) {
             const annexBCfgs = [];
             const hev1Primary = codec.replace(/^hvc1/, 'hev1');
-            annexBCfgs.push({ codec: hev1Primary, ...shared, ...vColor, _noDescription: true });
-            annexBCfgs.push({ codec: hev1Primary, ...shared, _noDescription: true });
+            annexBCfgs.push({ codec: hev1Primary, ...shared, ...vColor });
+            annexBCfgs.push({ codec: hev1Primary, ...shared });
             for (const fb of annexbStrings) {
                 if (fb === hev1Primary) continue;
-                annexBCfgs.push({ codec: fb, ...shared, ...vColor, _noDescription: true });
-                annexBCfgs.push({ codec: fb, ...shared, _noDescription: true });
+                annexBCfgs.push({ codec: fb, ...shared, ...vColor });
+                annexBCfgs.push({ codec: fb, ...shared });
             }
 
             tryCodecs(annexBCfgs, 0, () => {
@@ -3945,7 +3946,8 @@ export class StreamView {
                             this.decoder.configure(cfg);
                             this.decoderConfigured = true;
                             this.decoderConfiguring = false;
-                            this._noDescription = false;
+                            this._noDescription = !cfg.description;
+                            this._activeDecoderCfg = cfg;
                             console.log('[StreamView] Phase B OK: ' + cfg.codec);
                             this.flushPendingFrames();
                         } catch (e) {
@@ -4213,20 +4215,13 @@ export class StreamView {
     }
 
     flushPendingFrames() {
-        // After decoder configure, a keyframe MUST be the first frame fed.
-        // Delta frames can arrive before the keyframe (SCTP unordered delivery
-        // over high-latency links, e.g. remote UPnP). Feeding a delta first
-        // produces green/garbage output — the green-image bug.
-        if (this.pendingFrames.length > 1 && !this.pendingFrames[0].isKeyframe) {
-            const keyIdx = this.pendingFrames.findIndex((e) => e.isKeyframe);
-            if (keyIdx > 0) {
-                // Delta arrived before the keyframe (SCTP reordering): move the
-                // keyframe to the front so the decoder is fed it first.
-                const [keyframe] = this.pendingFrames.splice(keyIdx, 1);
-                this.pendingFrames.unshift(keyframe);
-            }
+        // A fresh decoder needs a keyframe. Leading deltas depend on an older one.
+        this._referenceValid = false;
+        while (this.pendingFrames.length > 0 && !this.pendingFrames[0].isKeyframe) {
+            this.pendingFrames.shift();
+            this.stats.dropped++;
         }
-        while (this.pendingFrames.length > 0) {
+        while (this.decoderConfigured && this.pendingFrames.length > 0) {
             const entry = this.pendingFrames.shift();
             this.decodeFrame(
                 entry.data,
@@ -4321,7 +4316,7 @@ export class StreamView {
         // Convert Annex B (start codes) to the expected output format.
         //   _noDescription=true  → Annex B (start codes), all NALs kept
         //   _noDescription=false → AVCC (length prefixes), VPS/SPS/PPS stripped
-        const useAnnexB = this._noDescription && this.nalParser.codec === CODEC_HEVC;
+        const useAnnexB = this._noDescription;
         const avccData = toAvcc(data, this.decoderConfigured, this.nalParser.codec, useAnnexB);
 
         // Debug: catch empty AVCC data (all NALs stripped, including the IRAP)
@@ -6312,18 +6307,39 @@ export class StreamView {
                 const report = await peer.getStats();
                 /** @type {RTCInboundRtpStreamStats|null} */
                 let inbound = null;
-                /** @type {RTCIceCandidatePairStats|null} */
-                let candidatePair = null;
                 report.forEach((s) => {
                     if (s.type === 'inbound-rtp' && s.kind === 'video') inbound = s;
-                    else if (
-                        s.type === 'candidate-pair' &&
-                        (s.nominated || s.selected || s.state === 'succeeded')
-                    ) {
-                        candidatePair = s;
-                    }
                 });
                 if (!inbound) return;
+
+                // ICE connectivity checks can succeed on several paths. The
+                // video transport identifies the pair actually carrying it.
+                const pairId = report.get(inbound.transportId)?.selectedCandidatePairId;
+                let candidatePair = pairId ? report.get(pairId) : null;
+                if (!pairId) {
+                    // Older reports may only mark the pair itself. Fall back
+                    // to nomination when exactly one eligible pair is known.
+                    let nominatedPair = null;
+                    let nominations = 0;
+                    for (const s of report.values()) {
+                        if (s.type !== 'candidate-pair') continue;
+                        if (
+                            inbound.transportId &&
+                            s.transportId &&
+                            s.transportId !== inbound.transportId
+                        )
+                            continue;
+                        if (s.selected === true) {
+                            candidatePair = s;
+                            break;
+                        }
+                        if (s.nominated && s.state === 'succeeded') {
+                            nominatedPair = s;
+                            nominations++;
+                        }
+                    }
+                    if (!candidatePair && nominations === 1) candidatePair = nominatedPair;
+                }
 
                 const now = performance.now();
                 // Resolution

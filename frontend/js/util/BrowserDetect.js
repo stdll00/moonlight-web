@@ -46,7 +46,11 @@ export function detectPlatform() {
     // until the pointer size started asking for phones only.
     const isIpad =
         /ipad/i.test(ua) ||
-        (!isIphone && /mac/i.test(ua) && 'ontouchend' in document && navigator.maxTouchPoints > 1);
+        (!isIphone &&
+            /mac/i.test(ua) &&
+            typeof document !== 'undefined' &&
+            'ontouchend' in document &&
+            navigator.maxTouchPoints > 1);
 
     // Android tablet: "Android" + no "Mobile" in UA
     const isAndroidTablet = /android/.test(low) && !/mobile/.test(low);
@@ -79,7 +83,7 @@ export function detectPlatform() {
 
     // Touchscreen laptop (Surface, Chromebook, etc.) — detected as desktop
     const isTouchDevice =
-        'ontouchstart' in window ||
+        (typeof window !== 'undefined' && 'ontouchstart' in window) ||
         (typeof navigator.maxTouchPoints !== 'undefined' && navigator.maxTouchPoints > 0);
 
     return {
@@ -272,7 +276,10 @@ export const IS_IOS = (() => {
     const ua = navigator.userAgent || '';
     return (
         /iphone|ipad|ipod/i.test(ua) ||
-        (/mac/i.test(ua) && 'ontouchend' in document && navigator.maxTouchPoints > 1)
+        (/mac/i.test(ua) &&
+            typeof document !== 'undefined' &&
+            'ontouchend' in document &&
+            navigator.maxTouchPoints > 1)
     );
 })();
 
@@ -1190,7 +1197,8 @@ export async function hevcClientDecodes() {
 
 /** True when the app runs as an installed PWA (no browser chrome). */
 export const IS_STANDALONE =
-    window.navigator.standalone === true ||
-    (window.matchMedia &&
-        (window.matchMedia('(display-mode: standalone)').matches ||
-            window.matchMedia('(display-mode: fullscreen)').matches));
+    typeof window !== 'undefined' &&
+    (window.navigator.standalone === true ||
+        (window.matchMedia &&
+            (window.matchMedia('(display-mode: standalone)').matches ||
+                window.matchMedia('(display-mode: fullscreen)').matches)));

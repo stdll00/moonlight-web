@@ -453,7 +453,8 @@ function configureDecoder() {
         return;
     }
 
-    const applyConfig = (cfg, noDescription = false, hw = true) => {
+    const applyConfig = (cfg, hw = true) => {
+        const noDescription = !cfg.description;
         // `hw` is what the probe in tryCodecs found out — see there.
         const _doConfigure = (config, hwAccel) => {
             const cfgToUse = hwAccel
@@ -501,7 +502,7 @@ function configureDecoder() {
             return;
         }
         const cfg = configs[index];
-        const noDescription = cfg._noDescription === true;
+
         const next = () => tryCodecs(configs, index + 1, onExhausted);
         // The preference is probed too, not just the codec: configure() does
         // not throw for a prefer-hardware the browser cannot honour, the
@@ -512,7 +513,7 @@ function configureDecoder() {
         VideoDecoder.isConfigSupported({ ...cfg, hardwareAcceleration: 'prefer-hardware' })
             .then((hwResult) => {
                 if (hwResult.supported) {
-                    if (!applyConfig(cfg, noDescription, true)) next();
+                    if (!applyConfig(cfg, true)) next();
                     return;
                 }
                 console.warn(
@@ -522,7 +523,7 @@ function configureDecoder() {
                 );
                 return VideoDecoder.isConfigSupported(cfg).then((result) => {
                     if (result.supported) {
-                        if (!applyConfig(cfg, noDescription, false)) next();
+                        if (!applyConfig(cfg, false)) next();
                     } else next();
                 });
             })
@@ -569,12 +570,12 @@ function configureDecoder() {
     if (codecType === CODEC_HEVC) {
         const annexBCfgs = [];
         const hev1Primary = codec.replace(/^hvc1/, 'hev1');
-        annexBCfgs.push({ codec: hev1Primary, ...shared, ...vColor, _noDescription: true });
-        annexBCfgs.push({ codec: hev1Primary, ...shared, _noDescription: true });
+        annexBCfgs.push({ codec: hev1Primary, ...shared, ...vColor });
+        annexBCfgs.push({ codec: hev1Primary, ...shared });
         for (const fb of HEVC_ANNEXB_CODEC_STRINGS) {
             if (fb === hev1Primary) continue;
-            annexBCfgs.push({ codec: fb, ...shared, ...vColor, _noDescription: true });
-            annexBCfgs.push({ codec: fb, ...shared, _noDescription: true });
+            annexBCfgs.push({ codec: fb, ...shared, ...vColor });
+            annexBCfgs.push({ codec: fb, ...shared });
         }
         tryCodecs(annexBCfgs, 0, () => tryHevcAvccConfigs(codec, desc, fallbacks, shared, vColor));
         return;
@@ -661,7 +662,8 @@ function tryHevcAvccConfigs(codec, desc, fallbacks, shared, vColor) {
                         S.decoder.configure(cfg);
                         S.decoderConfigured = true;
                         S.decoderConfiguring = false;
-                        S._noDescription = false;
+                        S._noDescription = !cfg.description;
+                        S._activeDecoderCfg = cfg;
                         flushPendingFrames();
                     } catch (e) {
                         S.decoderConfiguring = false;
@@ -684,15 +686,13 @@ function handleHevcFallback() {
 }
 
 function flushPendingFrames() {
-    // After configure, a keyframe MUST be fed first (delta-first → green output).
-    if (S.pendingFrames.length > 1 && !S.pendingFrames[0].isKeyframe) {
-        const keyIdx = S.pendingFrames.findIndex((e) => e.isKeyframe);
-        if (keyIdx > 0) {
-            const [keyframe] = S.pendingFrames.splice(keyIdx, 1);
-            S.pendingFrames.unshift(keyframe);
-        }
+    // A fresh decoder needs a keyframe. Leading deltas depend on an older one.
+    S._referenceValid = false;
+    while (S.pendingFrames.length > 0 && !S.pendingFrames[0].isKeyframe) {
+        S.pendingFrames.shift();
+        S.stats.dropped++;
     }
-    while (S.pendingFrames.length > 0) {
+    while (S.decoderConfigured && S.pendingFrames.length > 0) {
         const entry = S.pendingFrames.shift();
         decodeFrame(entry.data, entry.isKeyframe, entry.backendTs, entry.arrivalAbs, entry.zones);
     }
@@ -769,7 +769,7 @@ function decodeFrame(data, isKeyframe, backendTs, arrivalAbs, zones = null) {
     S.frameCount++;
 
     const type = isKeyframe ? 'key' : 'delta';
-    const useAnnexB = S._noDescription && S.nalParser.codec === CODEC_HEVC;
+    const useAnnexB = S._noDescription;
     const avccData = toAvcc(data, S.decoderConfigured, S.nalParser.codec, useAnnexB);
 
     // A keyframe behind a saturated queue recovers nothing: it would wait its
