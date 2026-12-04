@@ -61,6 +61,15 @@ describe('Mp4Muxer — splitNals', () => {
         expect(nals[0][0]).toBe(0x67);
         expect(nals[1][0]).toBe(0x68);
     });
+
+    it('borrows payloads only when requested, respecting the input view offset', () => {
+        const frame = Uint8Array.of(255, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 255).subarray(1, -1);
+        const owned = splitNals(frame);
+        const borrowed = splitNals(frame, false);
+        frame.fill(0);
+        expect(owned.map((nal) => nal[0])).toEqual([0x67, 0x68]);
+        expect(borrowed.map((nal) => nal[0])).toEqual([0, 0]);
+    });
 });
 
 describe('Mp4Muxer — codec detection', () => {

@@ -247,9 +247,11 @@ export function removeEmulationPrevention(buffer) {
 /**
  * Split an Annex B byte stream into individual NAL units (without start codes).
  * Handles both 3-byte (00 00 01) and 4-byte (00 00 00 01) start codes.
+ * Copy by default so retained parameter sets do not keep the frame alive.
  */
-export function splitNals(annexB) {
+export function splitNals(annexB, copy = true) {
     const nals = [];
+    const useViews = !copy && typeof annexB.subarray === 'function';
     let i = 0;
     const len = annexB.length;
     while (i < len - 3) {
@@ -271,7 +273,7 @@ export function splitNals(annexB) {
                         }
                     }
                 }
-                nals.push(annexB.slice(start, end));
+                nals.push(useViews ? annexB.subarray(start, end) : annexB.slice(start, end));
                 i = end;
                 continue;
             }
@@ -830,7 +832,8 @@ export const HEVC_ANNEXB_CODEC_STRINGS = [
  * Chrome/Edge which validate that the first NAL in AVCC data is an IRAP.
  */
 export function toAvcc(annexB, stripParams = false, codec = null, useAnnexB = false) {
-    const nals = splitNals(annexB);
+    // These views live only until their payloads are written to the output.
+    const nals = splitNals(annexB, false);
     // Two-pass build: select the NALs to keep, then copy them into one
     // preallocated buffer with set() (memcpy). This runs per frame on the
     // decode path — appending byte-by-byte to a dynamic Array costs
