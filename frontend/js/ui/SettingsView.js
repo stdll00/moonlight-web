@@ -259,9 +259,10 @@ export function launchEnhancerAlgo(saved, debugBuild) {
 }
 
 export class SettingsView {
-    constructor(container, onClose) {
+    constructor(container, onClose, { inStream = false } = {}) {
         this.container = container;
         this.onClose = onClose || (() => {});
+        this._inStream = inStream;
         // Feedback: what GET /api/feedback answered, or null for no section.
         this._feedback = null;
 
@@ -408,7 +409,7 @@ export class SettingsView {
 
     async start() {
         // Asked beside the rest, never in its way.
-        const feedback = this._loadFeedback();
+        const feedback = this._inStream ? null : this._loadFeedback();
         await this._loadState();
         this._codecSupport = await this._checkCodecSupport();
         await this._loadPyrowaveHost();
@@ -418,13 +419,17 @@ export class SettingsView {
         this._hdrCapability = await hdrClientCapability();
         // Whether a 4:4:4 stream (HEVC RExt / H.264 High 4:4:4) decodes here.
         this._chroma444Capability = await chroma444ClientCapability();
-        this._canLogout = await this._checkSession();
-        await this._loadStatsConsent();
-        await this._loadUpdateState();
+        if (!this._inStream) {
+            this._canLogout = await this._checkSession();
+            await this._loadStatsConsent();
+            await this._loadUpdateState();
+        }
         await feedback;
+        if (this._destroyed) return;
         this.render();
         this.bindEvents();
         this._startAudioFocusPoll();
+        if (this._inStream) return;
         this._unsubUpdate = hostUpdate.subscribe((view) => {
             this._updateRun = view;
             this._paintUpdateSection();
@@ -459,7 +464,12 @@ export class SettingsView {
             this._updateInfo = null; // said as "could not check"
         }
         this._updateLoaded = true;
-        if (this._updateInfo && !this._updateInfo.checked_at && this._updateWarmupTries < 3) {
+        if (
+            !this._destroyed &&
+            this._updateInfo &&
+            !this._updateInfo.checked_at &&
+            this._updateWarmupTries < 3
+        ) {
             this._updateWarmupTries++;
             this._updateRetryTimer = setTimeout(async () => {
                 this._updateRetryTimer = null;
@@ -1301,7 +1311,7 @@ export class SettingsView {
     async _checkCodecSupport() {
         const support = { h264: false, hevc: false, av1: false };
 
-        if (typeof VideoDecoder?.isConfigSupported !== 'function') {
+        if (typeof globalThis.VideoDecoder?.isConfigSupported !== 'function') {
             console.warn(
                 '[Settings] VideoDecoder.isConfigSupported not available — ' +
                     'assuming all codecs supported',
@@ -1440,16 +1450,16 @@ export class SettingsView {
 
     destroy() {
         this._destroyed = true;
-        if (this._saveTimer) {
-            clearTimeout(this._saveTimer);
-            this._saveTimer = null;
-        }
+        if (this._saveTimer) this._autoSave(true);
         if (this._updateRetryTimer) {
             clearTimeout(this._updateRetryTimer);
             this._updateRetryTimer = null;
         }
         if (this._unsubUpdate) this._unsubUpdate();
         this._unsubUpdate = null;
+        this._padDialog?.close();
+        this._keyboardMappingDialog?.remove();
+        this._touchPadEditor?.close();
         this._stopPadWatch();
         if (this._audioFocusTimer) {
             clearInterval(this._audioFocusTimer);
@@ -1694,12 +1704,14 @@ export class SettingsView {
         }
         list.innerHTML = html;
         list.querySelectorAll('.settings-pad-test').forEach((b) =>
-            b.addEventListener('click', () =>
-                new GamepadRemapDialog({
+            b.addEventListener('click', () => {
+                this._padDialog?.close();
+                this._padDialog = new GamepadRemapDialog({
                     padKey: /** @type {HTMLElement} */ (b).dataset.key,
                     mode: 'auto',
-                }).open(),
-            ),
+                });
+                this._padDialog.open();
+            }),
         );
         list.querySelectorAll('.settings-pad-reset').forEach((b) =>
             b.addEventListener('click', () =>
@@ -1772,12 +1784,13 @@ export class SettingsView {
 
     // --- Auto-save ---
 
-    _autoSave() {
+    _autoSave(immediate = false) {
         if (this._saveTimer) {
             clearTimeout(this._saveTimer);
+            this._saveTimer = null;
         }
 
-        this._saveTimer = setTimeout(async () => {
+        const save = async () => {
             this._saveTimer = null;
 
             // When MediaTrack transport is forced, only H.264 is available.
@@ -1879,7 +1892,9 @@ export class SettingsView {
             await this._saveToStorage();
 
             Toast.success(t('settings.saved'));
-        }, 300);
+        };
+        if (immediate) void save();
+        else this._saveTimer = setTimeout(save, 300);
     }
 
     /** Reset all streaming preferences to their default values. */
@@ -2657,6 +2672,7 @@ export class SettingsView {
                     <button class="view-close-btn" id="btn-settings-close"
                             title="${this.esc(t('common.close'))}">&times;</button>
                 </div>
+                ${this._inStream ? `<p class="setting-desc stream-settings-note">${escapeHtml(t('stream.settingsNextStream'))}</p>` : ''}
 
                 <!-- ── Video ─────────────────────────────────────────────── -->
                 <div class="settings-section">
@@ -2961,6 +2977,10 @@ export class SettingsView {
                 ${this._renderNativeHostSection()}
 
                 <!-- ── Language ────────────────────────────────────────────── -->
+                ${
+                    this._inStream
+                        ? ''
+                        : `
                 <div class="settings-section">
                     <h3 class="settings-section-title">${t('settings.language')}</h3>
                     <div class="settings-field">
@@ -2973,6 +2993,8 @@ export class SettingsView {
                         <span class="setting-desc">${t('settings.languageDesc')}</span>
                     </div>
                 </div>
+                `
+                }
 
                 ${
                     IS_TOUCH_DEVICE
@@ -3017,14 +3039,14 @@ export class SettingsView {
                      through this machine, and Admin is a door most users never
                      open. The switch is still the owner's alone — shown to all,
                      operable from the machine itself. -->
-                ${this._renderPrivacySection()}
+                ${this._inStream ? '' : this._renderPrivacySection()}
 
                 <!-- ── Update ──────────────────────────────────────────────── -->
-                ${this._renderUpdateSection()}
+                ${this._inStream ? '' : this._renderUpdateSection()}
 
                 <!-- ── Buy me a coffee ─────────────────────────────────────── -->
-                ${this._renderSupportSection()}
-                ${this._renderFeedbackSection()}
+                ${this._inStream ? '' : this._renderSupportSection()}
+                ${this._inStream ? '' : this._renderFeedbackSection()}
 
                 <!-- ── Reset ───────────────────────────────────────────────── -->
                 <div class="settings-section">
@@ -3636,9 +3658,9 @@ export class SettingsView {
             const check = this.container.querySelector(id);
             if (check) check.addEventListener('change', () => this._autoSave());
         }
-        this.container
-            .querySelector('#btn-keyboard-mapping')
-            ?.addEventListener('click', () => openKeyMappingDialog());
+        this.container.querySelector('#btn-keyboard-mapping')?.addEventListener('click', () => {
+            this._keyboardMappingDialog = openKeyMappingDialog();
+        });
 
         const workerCheck = this.container.querySelector('#settings-video-worker');
         if (workerCheck) workerCheck.addEventListener('change', () => this._autoSave());

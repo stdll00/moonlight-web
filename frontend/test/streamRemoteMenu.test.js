@@ -76,6 +76,7 @@ function view(overrides = {}) {
         _closeOverlayEl: P._closeOverlayEl,
         _holdPads: P._holdPads,
         _releasePads: P._releasePads,
+        _focusKeyField: P._focusKeyField,
         // The menu's "Mouse".
         _remotePointerOn: false,
         _remotePointer: null,
@@ -151,6 +152,61 @@ describe('a TV remote in a stream', () => {
         expect(v.pad.paused).toBe(true);
         v.handleKeyUp(ok());
         expect(v.sent).toEqual([]);
+    });
+
+    it('shows controls help from the TV menu and keeps input local until closed', () => {
+        const root = document.body.appendChild(document.createElement('div'));
+        const v = view({
+            _rootEl: root,
+            _disarmPointerCapture: vi.fn(),
+            _hideShortcutsSlide: vi.fn(),
+            _touchPadAvailable: () => false,
+            _controlsHelpOptions: P._controlsHelpOptions,
+            _openControlsHelp: P._openControlsHelp,
+            _closeStreamPanel: P._closeStreamPanel,
+        });
+        v._openRemoteMenu();
+        act('help');
+
+        expect(menuEl()).toBeNull();
+        expect(root.inert).toBe(true);
+        expect(v.pad.paused).toBe(true);
+        expect(document.querySelector('.stream-panel .shortcuts-slide-grid')).toBeTruthy();
+        expect(document.querySelector('.stream-panel [data-open-settings]')).toBeTruthy();
+        v.handleKeyDown(ev('KeyA', 'a'));
+        v.handleKeyUp(ev('KeyA', 'a'));
+        expect(v.sent).toEqual([]);
+
+        document.querySelector('.stream-panel [data-close-panel]').click();
+        expect(document.querySelector('.stream-panel')).toBeNull();
+        expect(root.inert).toBe(false);
+        expect(v.pad.paused).toBe(false);
+    });
+
+    it('returns keyboard input to the stream when toolbar help closes', () => {
+        const root = document.body.appendChild(document.createElement('div'));
+        root.innerHTML = '<button class="stream-help-btn">?</button><div tabindex="-1"></div>';
+        const opener = root.querySelector('button');
+        const inputEl = root.querySelector('div');
+        const v = view({
+            _rootEl: root,
+            inputEl,
+            _disarmPointerCapture: vi.fn(),
+            _hideShortcutsSlide: vi.fn(),
+            _touchPadAvailable: () => false,
+            _controlsHelpOptions: P._controlsHelpOptions,
+            _closeStreamPanel: P._closeStreamPanel,
+        });
+
+        opener.focus();
+        P._openControlsHelp.call(v);
+        document.querySelector('.stream-panel [data-close-panel]').click();
+
+        expect(document.activeElement).toBe(inputEl);
+        const key = ev('KeyW', 'w', { target: document.activeElement, keyCode: 87 });
+        v.handleKeyDown(key);
+        v.handleKeyUp(key);
+        expect(v.sent.map((m) => m.type)).toEqual(['keydown', 'keyup']);
     });
 
     it("does not let the held OK's repeats press the menu's first button", () => {

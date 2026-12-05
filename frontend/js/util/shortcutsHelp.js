@@ -18,14 +18,9 @@
 /**
  * The in-stream controls cheat-sheet, in one place.
  *
- * Two surfaces show it and neither can be the source of truth for the other:
- * the slide that flashes over the stream at startup (it auto-hides after 5s,
- * which is why the settings page carries the same thing), and the last section
- * of the settings page, which is where you go when the slide was too quick.
- *
- * Both show exactly one of the two lists, chosen the same way — a device with
- * touch gets the gestures, everything else gets the key combos — so that what
- * the settings page teaches is what the stream actually obeys.
+ * The startup slide, the help opened during a stream, and the settings page
+ * share these rows so they teach the same controls. The help panel can also
+ * show keyboard shortcuts alongside the controls for touch or a remote.
  */
 import { t } from '../i18n/i18n.js';
 import { escapeHtml } from './escapeHtml.js';
@@ -55,6 +50,7 @@ export function keyboardShortcutRows(isMac) {
         [t('stream.scMute'), ...mods, 'S'],
         [t('stream.scMic'), ...mods, 'P'],
         [t('stream.scStats'), ...mods, 'I'],
+        [t('stream.controlsHelp'), ...mods, 'H'],
         [t('stream.scDesktopPrev'), ...mods, '←'],
         [t('stream.scDesktopNext'), ...mods, '→'],
     ];
@@ -122,7 +118,7 @@ export function shortcutsTitle({ touch, touchScreen, remote = false }) {
 }
 
 /**
- * The `<div class="shortcuts-slide-grid">` both surfaces render.
+ * Render one group of controls as a `<div class="shortcuts-slide-grid">`.
  *
  * @param {object} opts
  * @param {boolean} opts.touch      device has touch → gestures instead of keys

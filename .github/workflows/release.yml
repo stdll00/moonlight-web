@@ -137,7 +137,14 @@ jobs:
           # dotted variant (0.3.0.gb7c-stg → 0.3.0.gb7c.stg). Identical on a tag
           # build. Sorts after the 0.3.0 it was cut from and before 0.3.1, as
           # the commit does.
-          echo "pkg_version=${v//-/.}" >> "$GITHUB_OUTPUT"
+          pkg_version="${v//-/.}"
+          # Linux DEV updates must sort by build order, even when the hash
+          # goes backwards. The run ID spans dispatch and reusable CI runs.
+          # The r prefix also sorts after existing .g<sha>.dev packages.
+          if [[ "$GITHUB_REF" != refs/tags/v* && "$CHANNEL" == dev ]]; then
+            pkg_version="${tag#v}.r${GITHUB_RUN_ID}.a${GITHUB_RUN_ATTEMPT}.g$(git rev-parse --short=8 HEAD).dev"
+          fi
+          echo "pkg_version=$pkg_version" >> "$GITHUB_OUTPUT"
           echo "Version: $v" >> "$GITHUB_STEP_SUMMARY"
 
       # PROD on a v* tag — the build users install — and on channel=staging,

@@ -154,6 +154,62 @@ body.streaming-active::after {
     display: none;
 }
 
+.stream-help-btn {
+    flex: 0 0 auto;
+    margin-inline-end: 8px;
+}
+
+.stream-help-fs-btn {
+    display: none;
+    position: absolute;
+    top: max(8px, env(safe-area-inset-top));
+    right: max(8px, env(safe-area-inset-right));
+    z-index: 10001;
+    margin: 0;
+}
+
+:fullscreen .stream-overlay:not(.stream-fs-bar) > .stream-help-fs-btn,
+.stream-css-fs:not(.stream-fs-bar) > .stream-help-fs-btn {
+    display: inline-flex;
+}
+
+.stream-panel-box {
+    width: min(540px, 100%);
+    max-height: min(90vh, 100%);
+    overscroll-behavior: contain;
+}
+
+.stream-panel-box:not(.stream-panel-settings) h2 {
+    margin: 0 0 var(--space-4);
+}
+
+.stream-panel-box .shortcuts-slide-grid + h3 {
+    margin-top: var(--space-4);
+}
+
+.stream-panel-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: var(--space-2);
+    margin-top: var(--space-4);
+}
+
+.stream-panel-settings {
+    width: min(740px, 100%);
+    scroll-padding-top: 72px;
+}
+
+.stream-panel-settings .settings-header {
+    top: 0;
+    background: var(--surface-1);
+}
+
+.stream-settings-note {
+    margin-block: var(--space-3);
+}
+
 .stream-status {
     display: flex;
     align-items: center;

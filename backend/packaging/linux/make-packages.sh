@@ -403,14 +403,14 @@ MoonlightWeb is installed and running as a system service (headless mode).
   Allow a new device:            moonlightweb --new-pin
   Publish it on the internet:    moonlightweb --enable-internet
 
-On your LAN there is nothing else to configure — open https://<this-machine-ip>
-from any browser. This host cannot stream itself: no display to capture and no
-GPU to encode with; add your streaming hosts by IP instead.
+On your LAN, open the HTTPS URL shown by the status command above.
+This host cannot stream itself: no display to capture and no GPU to encode
+with. Add your streaming hosts by IP instead.
 
 BANNER
         else
             echo "warning: could not enable the moonlightweb service — start it with" >&2
-            echo "         sudo systemctl enable --now moonlightweb" >&2
+            echo "         sudo systemctl enable --now moonlightweb.service" >&2
         fi
     fi
 fi
@@ -489,7 +489,6 @@ if [ "$EDITION" = dev ]; then
            -e "s|^\( *\)MEDIA_RANGE=.*|\1MEDIA_RANGE=48574-48597|" \
            -e "s|^\( *\)REPO_KEYS=.*|\1REPO_KEYS=|" \
            -e "s|moonlightweb --|$NAME --|g" \
-           -e "s|enable --now moonlightweb\$|enable --now $NAME|" \
            -e "s|the moonlightweb service|the $NAME service|" \
            -e "s|^MoonlightWeb is installed|$APP is installed|" \
            "$ROOT/postinst.sh" "$ROOT/prerm.sh"

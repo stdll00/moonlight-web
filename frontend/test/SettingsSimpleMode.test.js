@@ -93,6 +93,37 @@ describe('SettingsView: Simple and Advanced', () => {
         expect(sw.nextElementSibling.id).toBe('btn-settings-close');
     });
 
+    it('keeps stream preferences and saves the last change while closing the in-stream panel', () => {
+        view = new SettingsView(view.container, () => view.destroy(), { inStream: true });
+        mount();
+        expect(q('#settings-language')).toBeNull();
+        expect(q('#settings-section-update')).toBeNull();
+        expect(q('.stream-settings-note')).not.toBeNull();
+
+        const save = vi.spyOn(view, '_saveToStorage').mockResolvedValue();
+        const checkbox = q('#settings-show-perf-stats');
+        checkbox.checked = true;
+        checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+        expect(save).not.toHaveBeenCalled();
+        q('#btn-settings-close').click();
+        expect(save).toHaveBeenCalledOnce();
+        expect(view._showPerformanceStats).toBe(true);
+    });
+
+    it('saves a pending preference change when the regular settings page closes', () => {
+        view = new SettingsView(view.container, () => view.destroy());
+        mount();
+        const save = vi.spyOn(view, '_saveToStorage').mockResolvedValue();
+        const checkbox = q('#settings-show-perf-stats');
+        checkbox.checked = true;
+        checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+
+        expect(save).not.toHaveBeenCalled();
+        q('#btn-settings-close').click();
+        expect(save).toHaveBeenCalledOnce();
+        expect(view._showPerformanceStats).toBe(true);
+    });
+
     it('hides the advanced rows in Simple', () => {
         mount();
         for (const sel of [

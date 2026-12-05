@@ -2598,6 +2598,9 @@ export class StreamView {
                                    )}</button>`
                         : ''
                 }
+                <button type="button" class="btn btn-secondary stream-help-btn" aria-haspopup="dialog"
+                        aria-label="${escapeHtml(t('stream.controlsHelp'))}"
+                        title="${escapeHtml(t('stream.controlsHelp'))}">?</button>
                 <button class="btn stream-quit-btn" id="btn-stream-quit">${
                     this._playerMode
                         ? t('player.leave')
@@ -2606,12 +2609,15 @@ export class StreamView {
                           : t('stream.stopStreaming')
                 }</button>
             </div>
+            <button type="button" class="btn btn-secondary stream-help-btn stream-help-fs-btn"
+                    aria-haspopup="dialog" aria-label="${escapeHtml(t('stream.controlsHelp'))}"
+                    title="${escapeHtml(t('stream.controlsHelp'))}">?</button>
             <div class="stream-canvas-area">
                 <canvas id="stream-canvas" class="stream-canvas"></canvas>
                 <video id="stream-video" class="stream-video" autoplay muted playsinline poster="${BLANK_POSTER}"></video>
                 <audio id="stream-audio" autoplay playsinline></audio>
                 <div id="stream-latency-mark" class="stream-latency-mark" hidden></div>
-                <div id="stream-input-layer" class="stream-input-layer"></div>
+                <div id="stream-input-layer" class="stream-input-layer" tabindex="-1"></div>
                 <img id="stream-client-cursor" class="stream-client-cursor" alt="" hidden>
                 <div class="stream-click-hint" id="stream-hint">
                     ${t('stream.clickToCapture')}
@@ -2779,6 +2785,9 @@ export class StreamView {
 
         /** @type {HTMLElement} */ (el.querySelector('#btn-stream-quit')).onclick = () =>
             this._handleManualQuit();
+        for (const btn of el.querySelectorAll('.stream-help-btn')) {
+            btn.addEventListener('click', () => this._openControlsHelp());
+        }
 
         // ── Share menu (owner only) ────────────────────────────────────────
         // Not mounted here: the Share button — like the keyboard and Wolf
@@ -11530,7 +11539,7 @@ export class StreamView {
         if (!el || typeof el.closest !== 'function') return false;
         return !!el.closest(
             'input, textarea, select, [contenteditable="true"], ' +
-                '.share-popin-overlay, .share-board-overlay, .gamepad-remap-overlay',
+                '.share-popin-overlay, .share-board-overlay, .gamepad-remap-overlay, .stream-help-btn',
         );
     }
 
@@ -11952,6 +11961,14 @@ export class StreamView {
     handleKeyDown(e) {
         // Ignore all keyboard input while the stream is being shut down
         if (this._quitting) return;
+        if (this._streamPanel) {
+            // A settings rerender can leave focus on the body.
+            if (e.key === 'Escape' && e.target === document.body && !e.defaultPrevented) {
+                e.preventDefault();
+                this._closeStreamPanel();
+            }
+            return;
+        }
         // Any keystroke is a user gesture: flush a host-clipboard write that
         // was denied for lack of transient activation (Safari/Firefox).
         if (this._pendingClipboardWrite) this._flushPendingClipboard();
@@ -12229,6 +12246,12 @@ export class StreamView {
             if (chk('i', 'KeyI')) {
                 e.preventDefault();
                 if (!e.repeat) this._toggleStatsFromMenu();
+                return;
+            }
+
+            if (chk('h', 'KeyH')) {
+                e.preventDefault();
+                if (!e.repeat) this._openControlsHelp();
                 return;
             }
 
@@ -12533,6 +12556,7 @@ export class StreamView {
         // Ahead of the dialog exclusion: the OK that opened the remote's menu
         // comes back up on the menu's button, and its hold must end there.
         if (this._okHold && this._remoteOkUp(e)) return;
+        if (this._streamPanel) return;
         // A colour key's release: its press never went to the host.
         if (RemoteNav.isRemoteBackKey(e)) {
             e.preventDefault();
@@ -13448,7 +13472,7 @@ export class StreamView {
     handlePaste(e) {
         // Mobile soft-keyboard textarea: its input-diff listener already
         // turns the paste into a 'textinput' message — don't double-handle.
-        if (e.target === this._kbdCapture) return;
+        if (this._streamPanel || e.target === this._kbdCapture) return;
         const pending = this._pendingPasteKey;
         if (!pending) return; // not initiated by a swallowed Ctrl/Cmd+V
         e.preventDefault();
@@ -14021,28 +14045,118 @@ export class StreamView {
     // Keyboard shortcuts slide (startup overlay, 5s auto-hide)
     // =========================================================================
 
-    /**
-     * Build the shortcuts-slide content: the key combos, or — on a device with
-     * touch, which has no physical keyboard to press them on — the gestures.
-     *
-     * The rows themselves live in util/shortcutsHelp.js, because the settings
-     * page shows the same list: this slide auto-hides after 5s, and that is
-     * where you go when it went by too fast.
-     */
-    _buildShortcutsSlideContent() {
-        const touch = IS_TOUCH_DEVICE;
-        const opts = {
-            touch,
+    _controlsHelpOptions() {
+        return {
+            touch: IS_TOUCH_DEVICE,
             touchScreen: this._touchScreen,
             touchPad: this._touchPadAvailable(),
             isMac: /Mac/.test(navigator.platform),
             remote: RemoteNav.isActive(),
         };
+    }
+
+    _buildShortcutsSlideContent() {
+        const opts = this._controlsHelpOptions();
         this._shortcutsSlide.innerHTML =
             '<div class="shortcuts-slide-title">' +
             escapeHtml(shortcutsTitle(opts)) +
             '</div>' +
             shortcutsGridHtml(opts);
+    }
+
+    _openControlsHelp() {
+        if (this._streamPanel || !this._rootEl || this._quitting || this._manualQuitting) return;
+        this._closeRemoteMenu();
+        this._hideShortcutsSlide();
+        if (this._kbdVisible) this._hideVirtualKeyboard();
+        this._disarmPointerCapture();
+        if (this.inputEl && document.pointerLockElement === this.inputEl)
+            document.exitPointerLock();
+        this._releaseAllPhysKeys();
+        if (this._remotePointer) this._remotePointer.releaseAll();
+        this._holdPads('stream-panel');
+
+        const opts = this._controlsHelpOptions();
+        const title = escapeHtml(t('stream.controlsHelp'));
+        const keyboard = { touch: false, isMac: opts.isMac };
+        const panel = document.createElement('div');
+        panel.className = 'share-popin-overlay stream-panel';
+        panel.innerHTML = `
+            <div class="share-popin stream-panel-box" role="dialog" aria-modal="true" aria-label="${title}">
+                <h2>${title}</h2>
+                <h3>${escapeHtml(shortcutsTitle(opts))}</h3>
+                ${shortcutsGridHtml(opts)}
+                ${opts.touch || opts.remote ? `<h3>${escapeHtml(shortcutsTitle(keyboard))}</h3>${shortcutsGridHtml(keyboard)}` : ''}
+                <div class="stream-panel-actions">
+                    ${this._playerMode ? '' : `<button type="button" class="btn btn-secondary" data-open-settings>${escapeHtml(t('settings.title'))}</button>`}
+                    <button type="button" class="btn" data-close-panel data-nav-initial>${escapeHtml(t('common.close'))}</button>
+                </div>
+            </div>`;
+        panel.addEventListener('keydown', (e) => {
+            if (e.key !== 'Escape' || e.defaultPrevented) return;
+            e.preventDefault();
+            e.stopPropagation();
+            this._closeStreamPanel();
+        });
+        panel
+            .querySelector('[data-close-panel]')
+            .addEventListener('click', () => this._closeStreamPanel());
+        panel
+            .querySelector('[data-open-settings]')
+            ?.addEventListener('click', () => this._openStreamSettings());
+        this._streamPanel = panel;
+        this._rootEl.inert = true;
+        // Outside the capture surface, so touch scroll and form controls work.
+        document.body.appendChild(panel);
+        /** @type {HTMLElement} */ (panel.querySelector('[data-close-panel]')).focus();
+    }
+
+    async _openStreamSettings() {
+        const panel = this._streamPanel;
+        if (!panel?.querySelector('[data-open-settings]') || this._playerMode) return;
+        const box = panel.querySelector('.stream-panel-box');
+        box.classList.add('stream-panel-settings');
+        box.setAttribute('aria-label', t('settings.title'));
+        box.innerHTML = `<div class="stream-panel-actions">
+            <span role="status">${escapeHtml(t('common.loading'))}</span>
+            <button type="button" class="btn" data-close-panel>${escapeHtml(t('common.close'))}</button>
+        </div>`;
+        const close = /** @type {HTMLButtonElement} */ (box.querySelector('[data-close-panel]'));
+        close.addEventListener('click', () => this._closeStreamPanel());
+        close.focus();
+        try {
+            const { SettingsView } = await import('./SettingsView.js');
+            if (this._streamPanel !== panel) return;
+            const settings = new SettingsView(box, () => this._closeStreamPanel(), {
+                inStream: true,
+            });
+            this._streamSettings = settings;
+            await settings.start();
+            if (this._streamPanel === panel) {
+                /** @type {HTMLElement|null} */ (box.querySelector('#btn-settings-close'))?.focus();
+            }
+        } catch (err) {
+            console.warn('[StreamView] Failed to open settings:', err);
+            if (this._streamPanel === panel) {
+                this._closeStreamPanel();
+                Toast.error(t('stream.settingsLoadFailed'));
+            }
+        }
+    }
+
+    _closeStreamPanel(restoreFocus = true) {
+        if (!this._streamPanel) return;
+        this._streamSettings?.destroy();
+        this._streamSettings = null;
+        this._streamPanel.remove();
+        this._streamPanel = null;
+        if (this._rootEl) this._rootEl.inert = false;
+        this._remoteMenuClosedAt = performance.now();
+        this._releasePads('stream-panel');
+        if (restoreFocus && !this._quitting && !this._manualQuitting) {
+            this.inputEl?.focus({ preventScroll: true });
+            this._focusKeyField();
+        }
     }
 
     /**
@@ -14707,18 +14821,19 @@ export class StreamView {
     }
 
     /**
-     * Open the remote's menu: Resume, Statistics, Stop. Whatever was held is
+     * Open the remote's menu. Whatever was held is
      * let go on the host first, and the pads stop reaching it, so a menu over
      * a game does not leave a key or a trigger down underneath.
      */
     _openRemoteMenu() {
-        if (this._quitting || this._manualQuitting) return;
+        if (this._quitting || this._manualQuitting || this._streamPanel) return;
         if (!this._remoteMenu) {
             this._remoteMenu = new StreamRemoteMenu({
                 container: this._rootEl || document.body,
                 statsOn: () => !!(this._showPerfStats && !this._statsClosed),
                 onResume: () => this._closeRemoteMenu(),
                 onStats: () => this._toggleStatsFromMenu(),
+                onHelp: () => this._openControlsHelp(),
                 pointerOn: () => this._remotePointerOn,
                 onPointer: () => this._toggleRemotePointer(),
                 onStop: () => {
@@ -15325,6 +15440,7 @@ export class StreamView {
     }
 
     destroy() {
+        this._closeStreamPanel(false);
         if (this._ultraPlayer) {
             this._ultraPlayer.destroy();
             this._ultraPlayer = null;
