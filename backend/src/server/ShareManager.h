@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "server/StreamOwner.h"
+
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
@@ -65,10 +67,17 @@ public:
     static constexpr bool kSessionSharingEnabled = true;
 
     /// Player slots map 1:1 onto stream worker slots: 0 and 1 belong to the
-    /// owner (primary + standby), 2..5 to the players.
+    /// owner (primary + standby), 2..8 to the guests — invited players and
+    /// devices that joined the stream (issue #68): 8 on a stream with its
+    /// owner, about what one GeForce encodes at once.
     static constexpr int kFirstSlot = 2;
-    static constexpr int kSlotCount = 4;
+    static constexpr int kSlotCount = 7;
     static constexpr int kLastSlot = kFirstSlot + kSlotCount - 1;
+    /// The board's invitation rows: slots 2..5, as before. The seats above
+    /// them are for devices that join the stream only, and the board lists
+    /// one only while a device holds it.
+    static constexpr int kInviteSlotCount = 4;
+    static constexpr int kLastInviteSlot = kFirstSlot + kInviteSlotCount - 1;
 
     /// Default lifetime of an activation, and the choices the board offers.
     /// 0 means unlimited: only an owner action ends it. Anything not on this
@@ -76,15 +85,10 @@ public:
     static constexpr qint64 kTtlSecs = 8 * 3600;
     static bool isValidTtl(qint64 secs);
 
-    /// The height of the picture a native host's guests watch, chosen by the
-    /// owner on the board: one for every guest, since they share one feed
-    /// (plan « flux commun des invités »). Auto (kFeedAuto) or 720, 1080 or
-    /// 1440 — never above the host's own display, which the engine sees to (it
-    /// never upscales). Auto, the default (issue #67, I67-défaut A), follows
-    /// the guests' screens (SharedFeed).
+    /// The height of the picture a native host's guests watch: Auto, one for
+    /// every guest since they share one feed, following their screens
+    /// (SharedFeed) and never above the host's own display.
     static constexpr int kFeedAuto = 0;
-    static constexpr int kFeedHeight = kFeedAuto;
-    static bool isValidFeedHeight(int height);
 
     /// Between two relaunches of one guest's ladder (issue #67, step 2): the
     /// page waits longer than this between its own steps, so only a page that
@@ -118,7 +122,9 @@ public:
         OwnerStop,   ///< owner stopped the stream / the app went away
         Expired,     ///< the eight hours ran out
         PinAbuse,    ///< too many wrong PINs on this activation
-        GuestLeft    ///< a guest who joined by a booth's stream PIN left
+        GuestLeft,   ///< a device that joined the stream left
+        StreamEnded, ///< the stream a device joined ended for everyone
+        IdleTimeout  ///< nobody used the stream for the idle time
     };
     Q_ENUM(EndReason)
 
@@ -189,6 +195,13 @@ public:
     ~ShareManager() override;
 
     static bool isPlayerSlot(int slot) { return slot >= kFirstSlot && slot <= kLastSlot; }
+    static bool isInviteSlot(int slot) { return slot >= kFirstSlot && slot <= kLastInviteSlot; }
+    /// Whether the board lists @p row: an invitation row always, a seat above
+    /// them only while a joined device holds it.
+    static bool onBoard(const SlotStatus& row) { return isInviteSlot(row.slot) || row.booth; }
+    /// Whether @p slot is one of the board's rows at this moment, for the
+    /// owner's routes to answer about (a joined seat, to be refused).
+    bool boardRow(int slot) { return isInviteSlot(slot) || (isPlayerSlot(slot) && isBooth(slot)); }
 
     // ── Owner side ──────────────────────────────────────────────────────────
 
@@ -200,18 +213,23 @@ public:
     /// the owner is streaming right now, or the one they picked when opening the
     /// row cold. A player is only ever routed there, never to whatever other host
     /// happens to be up when they join. @p ttlSecs must be one of the offered
-    /// lifetimes (0 = unlimited). Returns false for a slot outside the player
-    /// range, an empty @p hostUuid (nothing to bind to), or an unlisted lifetime.
+    /// lifetimes (0 = unlimited). Returns false for a slot outside the
+    /// invitation rows or held by a joined device, an empty @p hostUuid
+    /// (nothing to bind to), or an unlisted lifetime.
     bool activate(int slot, const QString& hostUuid, int appId, qint64 ttlSecs, QString& outToken,
                   QString& outPin, SlotStatus& outStatus);
 
-    // ── A booth's stream PIN (issue #68) ─────────────────────────────────────
+    // ── Several devices on one stream (multi_session_enabled, issue #68) ─────
+    //
+    // A signed-in device that joins someone else's stream holds a seat of its
+    // own here. The names say "booth": the stream PIN of 0.5.0 opened them.
 
-    /// The lowest player slot with nothing shared on it, -1 when every one is
-    /// taken. A booth join takes a free slot; it never replaces an invitation.
+    /// The highest player slot with nothing shared on it, -1 when every one is
+    /// taken. A join takes a free slot, the seats above the invitation rows
+    /// first; it never replaces an invitation.
     int freeSlot();
 
-    /// Open @p slot for a device that just proved a booth's stream PIN: bound to
+    /// Open @p slot for a signed-in device that just joined the stream: bound to
     /// that device at once, with no PIN of its own, at @p perms, named @p label
     /// (the joining machine's name). Hands back the link token (the guest
     /// page's address) and the mw_player cookie. Never written to share.json:
@@ -222,19 +240,29 @@ public:
                        const QString& label, const QString& userAgent, QString& outToken,
                        QString& outCookie);
 
-    /// Whether @p slot's live activation was opened by a booth's stream PIN.
+    /// Whether @p slot's live activation is a joined device's seat.
     bool isBooth(int slot);
+    /// When the device of @p slot's joined seat last joined it, unix seconds:
+    /// its start is under way for a while after (MultiSessionEnd). 0 when the
+    /// slot holds no joined seat.
+    qint64 joinedAt(int slot);
 
-    /// Who holds a booth seat: an opaque, stable digest of the joining session
+    /// Who holds a joined seat: an opaque, stable digest of the joining session
     /// (never its token), set once with markHolder(). One session holds at most
     /// one seat per host: boothSeatOf() finds it, so a second join hands the
     /// same seat back instead of filling the room.
     void markHolder(int slot, const QString& holder);
     int boothSeatOf(const QString& hostUuid, const QString& holder);
+    /// The owner of the stream a live seat is for, for the multi-session gate
+    /// (MultiSessionGate::streamOwnerOf): the creator of an invitation, or the
+    /// owner of the stream a device joined. Kept in memory with the activation
+    /// and gone with it; Unknown when none was kept (a restart).
+    void setSeatOwner(int slot, const StreamOwner& owner);
+    StreamOwner seatOwner(int slot);
     /// The same seat handed back to its holder: its link token, and a fresh
     /// cookie in place of the one it had (the browser that joined again keeps
-    /// one device's seat, never two). False when @p slot holds no booth seat or
-    /// the token is no longer known (a restart, which ends booth seats anyway).
+    /// one device's seat, never two). False when @p slot holds no joined seat or
+    /// the token is no longer known (a restart, which ends joined seats anyway).
     bool reissueBound(int slot, QString& outToken, QString& outCookie);
 
     /// The raw link token and PIN of a live activation, so the owner reopening
@@ -262,19 +290,16 @@ public:
     /// time than it already had.
     ///
     /// On a slot with nothing shared there is no deadline to cap, so this just
-    /// records the lifetime START will use. False for an unlisted lifetime.
+    /// records the lifetime START will use. False for an unlisted lifetime,
+    /// and for a joined device's seat, which lives as long as its stream.
     bool setTtl(int slot, qint64 ttlSecs);
 
     /// Rename a player row. An empty name restores the default "Player N".
     /// False for a slot outside the player range.
     bool setName(int slot, const QString& name);
 
-    /// The guests' picture height: kFeedAuto until the owner picks a rung.
-    int feedHeight() const { return m_FeedHeight; }
-    /// Pick it, for every guest at once — those already watching included:
-    /// feedHeightChanged() rebuilds their feed at the new size. False for a
-    /// height not offered.
-    bool setFeedHeight(int height);
+    /// The guests' picture height: always Auto (kFeedAuto).
+    int feedHeight() const { return kFeedAuto; }
 
     /// The address a guest link of @p hostUuid carries, as the owner picked it
     /// on that host's board: "auto" until they do (LinkAddresses for the forms).
@@ -289,10 +314,12 @@ public:
     bool deactivate(int slot, EndReason reason);
 
     /// Revoke every slot at once (owner pressed Stop, or the host app is gone).
+    /// A device that joined goes with StreamEnded, whatever @p reason says.
     void deactivateAll(EndReason reason);
 
     /// Revoke the slots whose invitation leads to @p hostUuid, and only those:
-    /// a host's app ending says nothing about another host's guests.
+    /// a host's app ending says nothing about another host's guests. A device
+    /// that joined goes with StreamEnded, whatever @p reason says.
     void deactivateForHost(const QString& hostUuid, EndReason reason);
 
     /// The opening a live slot carries right now (SlotStatus::opening), empty
@@ -401,11 +428,7 @@ signals:
     /// keys held under the old policy are released on the way.
     void permissionsChanged(int slot, bool gamepad, bool keyboardMouse, bool hid);
 
-    /// The owner picked another height for the guests' picture.
-    void feedHeightChanged(int height);
-
-    /// The stream of a guest who joined by a booth's stream PIN went down: the
-    /// PIN of the stream they joined changes (issue #68).
+    /// The stream of a joined device went down (issue #68).
     void boothGuestStreamEnded(int slot);
 
 private:
@@ -452,6 +475,12 @@ private:
         bool booth = false;
         QString label;
         QString holder; ///< booth only: who joined (markHolder), a digest
+        /// The owner of the stream this seat is for (setSeatOwner). Runtime
+        /// only, never saved.
+        StreamOwner seatOwner;
+        /// Booth only: when its device last joined (activateBound,
+        /// reissueBound), unix seconds. Runtime only, like the seat.
+        qint64 joinedAtSecs = 0;
 
         bool live() const { return !tokenHash.isEmpty(); }
         qint64 expiresAt() const { return expiresAtSecs; }
@@ -506,7 +535,6 @@ private:
     static QString sanitizeName(const QString& name);
 
     QHash<int, Slot> m_Slots;
-    int m_FeedHeight = kFeedHeight;
     /// joinIdentity → the time of that joiner's last ladder step. Not saved:
     /// a restart ends every stream anyway.
     QHash<QString, qint64> m_LadderSteps;

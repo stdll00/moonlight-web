@@ -49,13 +49,6 @@ const POLL_MS = 5000;
 /** The lifetimes the backend accepts, in the order the slider walks them. */
 const TTL_CHOICES = [3600, 4 * 3600, 8 * 3600, 24 * 3600, 48 * 3600, 0];
 
-/**
- * The guests' picture heights the backend accepts (ShareManager::feedHeight):
- * 0 is Auto, the default, which follows the guests' screens (issue #67).
- */
-const FEED_AUTO = 0;
-const FEED_HEIGHTS = [FEED_AUTO, 720, 1080, 1440];
-
 const ROW_ICON = {
     off: Icons.userPlus,
     shared: Icons.link,
@@ -146,16 +139,6 @@ export class ShareBoard {
         this._remoteReachable = true;
         /** Last refusal worth showing the owner; cleared by the next success. */
         this._error = '';
-        /**
-         * The guests' picture height. Only the owner's to pick on a host whose
-         * guests all watch one picture (a native host: `_ownerHeight`), where
-         * it is one choice for the whole board rather than a row's own. Auto
-         * (FEED_AUTO) until the owner picks a rung.
-         */
-        this._feedHeight = FEED_AUTO;
-        this._ownerHeight = false;
-        /** Those guests share one stream of it: a change resizes it live. */
-        this._sharedFeed = false;
         /**
          * The networks this host's links can carry (`auto`, then the LAN,
          * Tailscale, other cards: LinkAddresses on the backend), and the
@@ -269,11 +252,6 @@ export class ShareBoard {
         const data = await BackendClient.getShareStatus(this.ctx.hostUuid);
         this.slots = Array.isArray(data.slots) ? data.slots : [];
         this._remoteReachable = data.remote_reachable !== false;
-        if (FEED_HEIGHTS.includes(Number(data.feed_height))) {
-            this._feedHeight = Number(data.feed_height);
-        }
-        this._ownerHeight = data.owner_height === true;
-        this._sharedFeed = data.shared_feed === true;
         this._linkAddresses = Array.isArray(data.link_addresses) ? data.link_addresses : [];
         this._linkAddress = typeof data.link_address === 'string' ? data.link_address : 'auto';
         this._linkAddressMissing = data.link_address_missing === true;
@@ -289,9 +267,11 @@ export class ShareBoard {
                 this._secrets.delete(s.slot);
             }
         }
+        // A device that joined the stream (issue #68) has no link here, and
+        // the server refuses to hand one out.
         await Promise.all(
             this.slots
-                .filter((s) => s.state !== 'off' && !this._secrets.has(s.slot))
+                .filter((s) => s.state !== 'off' && !s.joined && !this._secrets.has(s.slot))
                 .map((s) => this._fetchSecrets(s.slot)),
         );
         for (const s of this.slots) {
@@ -310,15 +290,13 @@ export class ShareBoard {
         return JSON.stringify([
             this.appId,
             this._remoteReachable,
-            this._feedHeight,
-            this._ownerHeight,
-            this._sharedFeed,
             this._linkAddress,
             this._linkAddressMissing,
             this._linkAddresses.map((a) => `${a.id}=${a.address || ''}`),
             this.slots.map((s) => [
                 s.slot,
                 s.state,
+                s.joined === true,
                 s.name,
                 s.permissions?.gamepad,
                 s.permissions?.keyboardMouse,
@@ -423,7 +401,6 @@ export class ShareBoard {
                         aria-label="${escapeHtml(t('common.close'))}">✕</button>
             </div>
             ${this._appPickerHtml()}
-            ${this._feedHtml()}
             ${this._linkAddressHtml()}
             ${
                 this._error
@@ -439,7 +416,6 @@ export class ShareBoard {
             .querySelector('.share-board-close')
             .addEventListener('click', () => this.close());
         this._wireAppPicker();
-        this._wireFeed();
         this._wireLinkAddress();
         this.slots.forEach((s) => this._wirePlayerRow(s));
     }
@@ -473,42 +449,6 @@ export class ShareBoard {
                 )}</label>
                 <select class="share-app-select" id="share-app-select">${options}</select>
                 <p class="share-board-note">${escapeHtml(t('sharing.appHint'))}</p>
-            </div>
-        `;
-    }
-
-    /**
-     * The guests' picture height, on a host whose guests all watch one picture.
-     * One choice for the board, not a row's: a row of its own would mean two
-     * heights, and the guests' one stream cannot be both. It moves at any time
-     * — a stream already running is resized, and its guests follow.
-     */
-    _feedHtml() {
-        if (!this._ownerHeight) return '';
-        const buttons = FEED_HEIGHTS.map(
-            (h) =>
-                `<button class="btn share-feed-btn ${h === this._feedHeight ? 'is-selected' : ''}"
-                         type="button" data-height="${h}"
-                         aria-pressed="${h === this._feedHeight}">${
-                             h === FEED_AUTO ? escapeHtml(t('sharing.feedAuto')) : `${h}p`
-                         }</button>`,
-        ).join('');
-        // Auto says what it follows, and what changing it costs those
-        // watching; a rung keeps the line it always had.
-        const hint =
-            this._feedHeight === FEED_AUTO
-                ? 'sharing.feedHintAuto'
-                : this._sharedFeed
-                  ? 'sharing.feedHintShared'
-                  : 'sharing.feedHint';
-        return `
-            <div class="share-board-feed">
-                <span class="share-field-label" id="share-feed-label">${escapeHtml(
-                    t('sharing.feedLabel'),
-                )}</span>
-                <div class="share-feed-choice" role="group"
-                     aria-labelledby="share-feed-label">${buttons}</div>
-                <p class="share-board-note">${escapeHtml(t(hint))}</p>
             </div>
         `;
     }
@@ -583,6 +523,7 @@ export class ShareBoard {
     }
 
     _playerRowHtml(row, index) {
+        if (row.joined) return this._joinedRowHtml(row, index);
         const slot = row.slot;
         const busy = this._busySlots.has(slot);
         const state = row.state || 'off';
@@ -636,6 +577,33 @@ export class ShareBoard {
                 </span>
             </div>
             ${this._detailHtml(row)}
+          </div>
+        `;
+    }
+
+    /**
+     * A device that joined the stream itself (multi_session_enabled, issue
+     * #68): listed, and managed by nobody from here, so no inputs, no button
+     * and no link.
+     */
+    _joinedRowHtml(row, index) {
+        const name = row.name || t('sharing.playerN', { n: index + 1 });
+        const level = row.access_level || 'viewer';
+        return `
+          <div class="share-player share-player-joined" data-state="joined" data-slot="${row.slot}"
+               ${row.streaming ? 'data-streaming="1"' : ''}>
+            <div class="share-brow" data-state="joined" data-slot="${row.slot}"
+                 ${row.streaming ? 'data-streaming="1"' : ''}>
+                <span class="status-icon ready">${Icons.monitor}</span>
+                <span class="share-brow-state">${escapeHtml(t('sharing.state.joined'))}</span>
+                <span class="share-brow-id">
+                    <span class="share-name-text">${escapeHtml(name)}</span>
+                    <span class="share-brow-hint">${escapeHtml(this._hintFor(row))}</span>
+                </span>
+                <span class="share-access-badge" data-level="${escapeHtml(level)}">${escapeHtml(
+                    t(`sharing.access.${level}`),
+                )}</span>
+            </div>
           </div>
         `;
     }
@@ -883,30 +851,6 @@ export class ShareBoard {
         });
     }
 
-    _wireFeed() {
-        this.board.querySelectorAll('.share-feed-btn').forEach((b) => {
-            b.addEventListener('click', async () => {
-                const height = Number(/** @type {HTMLElement} */ (b).dataset.height);
-                if (height === this._feedHeight) return;
-                const was = this._feedHeight;
-                // Shown at once: a round trip before the button moves reads as a
-                // click that did not register.
-                this._feedHeight = height;
-                this._paint();
-                try {
-                    const data = await this._write(() => BackendClient.shareFeedHeight(height));
-                    if (FEED_HEIGHTS.includes(Number(data?.feed_height))) {
-                        this._feedHeight = Number(data.feed_height);
-                    }
-                } catch (err) {
-                    console.warn('[ShareBoard] picture height refused:', err);
-                    this._feedHeight = was;
-                }
-                this._paint();
-            });
-        });
-    }
-
     _wireLinkAddress() {
         const select = /** @type {HTMLSelectElement | null} */ (
             this.board.querySelector('.share-address-select')
@@ -925,7 +869,7 @@ export class ShareBoard {
                 if (typeof data?.link_address === 'string') this._linkAddress = data.link_address;
                 // A live row keeps its token and PIN: only the address in front
                 // of them moved, so its link is read again.
-                const live = this.slots.filter((s) => s.state !== 'off');
+                const live = this.slots.filter((s) => s.state !== 'off' && !s.joined);
                 live.forEach((s) => this._secrets.delete(s.slot));
                 await this._write(() => Promise.all(live.map((s) => this._fetchSecrets(s.slot))));
             } catch (err) {
@@ -938,6 +882,8 @@ export class ShareBoard {
     }
 
     _wirePlayerRow(row) {
+        // A joined device's row has nothing to wire.
+        if (row.joined) return;
         const slot = row.slot;
         const el = /** @type {HTMLElement} */ (
             this.board.querySelector(`.share-brow[data-slot="${slot}"]`)

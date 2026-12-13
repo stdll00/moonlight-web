@@ -20,7 +20,7 @@
  *
  * Server administration functions (localhost only):
  *   - Internet Access consent (legacy instances keep their DNS sub-domain and
- *     its propagation check until the announced shutdown, February 2027)
+ *     its propagation check until the announced shutdown, January 2027)
  *   - HTTPS port configuration
  *   - Transport mode
  *   - Access PIN display with copy-to-clipboard
@@ -50,6 +50,7 @@ function internetInfoLine(root, test) {
     return box ? [...box.querySelectorAll(':scope > p')].find(test) || null : null;
 }
 import { titleVersionHtml } from './titleVersion.js';
+import { linkReach, linkReachWarns, LINK_REACH_TEXT } from '../util/LinkReach.js';
 
 export class AdminView {
     // Backend statusJson "phase" values that mean activation is still running.
@@ -76,11 +77,11 @@ export class AdminView {
     static TCP443_STUCK_NOTICE =
         'A TCP 443 port forward to this PC could not be removed: remove it in your box.';
 
-    // Shown while the list of router ports in settings.json
+    // Shown while the list of router ports in server.json
     // (router_ports_allowed) is refused: nothing is asked of the box until it is
     // mended. A fixed text, in English only; the rule it breaks is in the log.
     static PORT_LIST_REFUSED_NOTICE =
-        'The router port list in settings.json (router_ports_allowed) is refused, so nothing is asked of your box: the server log says why.';
+        'The router port list in server.json (router_ports_allowed) is refused, so nothing is asked of your box: the server log says why.';
 
     // Mirrors AuthManager::MIN_ADMIN_PASSWORD_LEN — checked here only to fail
     // fast; the backend refuses anything shorter regardless.
@@ -94,6 +95,16 @@ export class AdminView {
         // the value asked for, null when nothing waits for Apply. Held by this
         // view only, so leaving or reloading the page drops it.
         this._sharedPortsAsk = null;
+        // How far the shared ports reach from outside, as the server judged it
+        // (network/SharedPortsCheck): '' while they are not in use, or for a
+        // view that is not the admin's; whether a question is under way; how
+        // many seconds until the page may ask again; and the timer that reads
+        // the server again meanwhile.
+        this._sharedPortsReach = '';
+        this._sharedPortsChecking = false;
+        this._sharedPortsNextS = 0;
+        this._sharedPortsReachTimer = null;
+        this._sharedPortsReachReads = 0;
 
         // True when the backend grants this browser admin access: it runs on the
         // host machine (loopback peer OR a host-key session over the public
@@ -148,7 +159,8 @@ export class AdminView {
         this._availableTransports = [];
         this._upnpAvailable = false;
         this._behindAnotherNat = false; // the router's own address is not the public one
-        // Off in settings.json: the router is never asked, which is not the
+        this._routerAddressKind = 'unknown'; // a word for it (LinkReach.js), never the address
+        // Off in server.json: the router is never asked, which is not the
         // same thing as a router that did not answer.
         this._upnpEnabled = true;
         this._customDomain = false;
@@ -356,6 +368,7 @@ export class AdminView {
             // the streams).
             this._sharedPorts = admin.ice_udp_mux !== false;
             this._sharedPortsRestartPending = admin.restart_pending === true;
+            this._takeSharedPortsReach(admin);
             // Two values, not one: what was chosen (often nothing) and what the
             // PC is called. The field shows the first and offers the second as
             // its placeholder, so an empty box reads as "this machine's own
@@ -426,6 +439,10 @@ export class AdminView {
             // CGNAT or another router in front: shown as a notice, and never a
             // reason to untick the box below (last_error is).
             this._behindAnotherNat = status.behind_another_nat === true;
+            this._routerAddressKind =
+                typeof status.router_address_kind === 'string'
+                    ? status.router_address_kind
+                    : 'unknown';
             this._upnpEnabled = status.upnp_enabled !== false;
             this._customDomain = status.custom_domain === true;
             this._mediaPortFirst = status.media_port_first || this._mediaPortFirst;
@@ -676,6 +693,7 @@ export class AdminView {
         this._stopSessionsPolling();
         this._stopPhasePolling();
         this._stopRendezvousPolling();
+        this._stopSharedPortsReachTimer();
     }
 
     // --- Sessions Polling ---
@@ -789,7 +807,7 @@ export class AdminView {
         return prefix;
     }
 
-    // "One shared port for streams" (settings.json ice_udp_mux), read-only for
+    // "One shared port for streams" (server.json ice_udp_mux), read-only for
     // a view that may not write it. It is applied by a restart of the server,
     // so ticking it only asks, just under the box: Apply writes it, Cancel puts
     // the box back. TCP 443 has no box: the server asks for it when a browser
@@ -822,7 +840,88 @@ export class AdminView {
                                 ? `<p class="settings-hint" id="shared-ports-waiting">${t('admin.sharedPortsRestartWaiting')}</p>`
                                 : ''
                         }
+                        ${this._renderSharedPortsReach()}
                     </div>`;
+    }
+
+    // How far the shared ports reach from outside, under the box, while they
+    // are in use and the box is not being changed: one line, and a button that
+    // asks the server again, once a minute at most. On the LAN only there is
+    // nothing to ask.
+    _renderSharedPortsReach() {
+        if (!this._sharedPortsReach || this._sharedPortsAsk !== null) return '';
+        const texts = {
+            unknown: 'admin.sharedPortsReachUnknown',
+            reliable: 'admin.sharedPortsReachReliable',
+            risky: 'admin.sharedPortsReachRisky',
+            unreachable: 'admin.sharedPortsReachUnreachable',
+            lan_only: 'admin.sharedPortsReachLanOnly',
+        };
+        const checking = this._sharedPortsChecking;
+        const line = checking
+            ? t('admin.sharedPortsReachChecking')
+            : t(texts[this._sharedPortsReach] || texts.unknown);
+        const lanOnly = this._sharedPortsReach === 'lan_only';
+        const waiting = checking || this._sharedPortsNextS > 0 || !this._isLocalhost();
+        return `
+                        <div class="settings-field" id="shared-ports-reach">
+                            <p class="settings-hint">${line}</p>
+                            ${
+                                lanOnly
+                                    ? ''
+                                    : `<button type="button" class="btn btn-secondary btn-small" id="btn-shared-ports-check" ${waiting ? 'disabled' : ''}>${t(checking ? 'admin.sharedPortsReachChecking' : 'admin.sharedPortsCheckAgain')}</button>`
+                            }
+                        </div>`;
+    }
+
+    // What the server says of the shared ports' reach (GET /api/admin/settings
+    // or the answer to "Check again"). While a question is under way, or none
+    // was asked yet (it is, a little after the server starts), the page reads
+    // again a few times; after one, the button wakes when a minute has passed.
+    _takeSharedPortsReach(reply) {
+        this._sharedPortsReach =
+            typeof reply?.shared_ports_reach === 'string' ? reply.shared_ports_reach : '';
+        this._sharedPortsChecking = reply?.shared_ports_reach_checking === true;
+        this._sharedPortsNextS = Number.isInteger(reply?.shared_ports_reach_next_s)
+            ? Math.max(0, reply.shared_ports_reach_next_s)
+            : 0;
+        this._followSharedPortsReach();
+    }
+
+    _followSharedPortsReach() {
+        this._stopSharedPortsReachTimer();
+        if (!this._sharedPortsReach) return;
+        const pending = this._sharedPortsChecking || this._sharedPortsReach === 'unknown';
+        if (pending && this._sharedPortsReachReads < 10) {
+            ++this._sharedPortsReachReads;
+            this._sharedPortsReachTimer = setTimeout(() => this._readSharedPortsReach(), 3000);
+        } else if (!pending && this._sharedPortsNextS > 0) {
+            this._sharedPortsReachTimer = setTimeout(
+                () => {
+                    this._sharedPortsNextS = 0;
+                    this._refreshRouterPortBoxes();
+                },
+                this._sharedPortsNextS * 1000 + 500,
+            );
+        }
+        if (!pending) this._sharedPortsReachReads = 0;
+    }
+
+    async _readSharedPortsReach() {
+        this._sharedPortsReachTimer = null;
+        try {
+            this._takeSharedPortsReach(await BackendClient.getAdminSettings());
+            this._refreshRouterPortBoxes();
+        } catch (err) {
+            console.error('[Admin] Failed to read how far the shared ports reach:', err);
+        }
+    }
+
+    _stopSharedPortsReachTimer() {
+        if (this._sharedPortsReachTimer) {
+            clearTimeout(this._sharedPortsReachTimer);
+            this._sharedPortsReachTimer = null;
+        }
     }
 
     // Draws the router port boxes again, and only them: whatever else the
@@ -836,10 +935,55 @@ export class AdminView {
         }
         zone.outerHTML = this._renderRouterPortBoxes();
         this._bindRouterPortBoxes();
+        // A new verdict on the shared ports can change what is said under the link.
+        const note = this.container.querySelector('#rendezvous-note');
+        if (note) note.outerHTML = this._renderRendezvousNote();
         this._applyViewMode();
     }
 
+    // The line under the link (LINKALERT): whether the line to the rendezvous
+    // is up, and, when what the page knows says the link may not work from
+    // outside or from this home network, one more line saying so. The "from
+    // anywhere" sentence is not said then (LinkReach.js). The line needs the
+    // shared ports' verdict, which only the admin on this machine gets.
+    _renderRendezvousNote() {
+        const state = linkReach(this._sharedPortsReach, this._routerAddressKind);
+        const warns = linkReachWarns(state);
+        const status = this._rendezvousError
+            ? `<span class="text-danger">${t('admin.rendezvousHalted', {
+                  reason: this.esc(this._rendezvousError),
+              })}</span>`
+            : !this._rendezvousOnline
+              ? t('admin.rendezvousOffline')
+              : t(warns ? 'admin.rendezvousLeads' : 'admin.rendezvousReady');
+        return `
+                                <div id="rendezvous-note">
+                                    <p class="admin-url-note">${status}</p>
+                                    ${
+                                        warns
+                                            ? `<p class="admin-url-note" id="link-reach" data-state="${state}">${t(LINK_REACH_TEXT[state])}</p>`
+                                            : ''
+                                    }
+                                </div>`;
+    }
+
     _bindRouterPortBoxes() {
+        const checkAgain = this.container.querySelector('#btn-shared-ports-check');
+        if (checkAgain) {
+            checkAgain.addEventListener('click', async () => {
+                checkAgain.disabled = true;
+                try {
+                    this._takeSharedPortsReach(await BackendClient.checkSharedPorts());
+                } catch (err) {
+                    // Too soon, or the shared ports went: what the server says
+                    // then is read again
+                    console.error('[Admin] Failed to check the shared ports:', err);
+                    await this._readSharedPortsReach();
+                    return;
+                }
+                this._refreshRouterPortBoxes();
+            });
+        }
         const sharedChk = this.container.querySelector('#chk-shared-ports');
         if (sharedChk) {
             // Ticking only asks: nothing is written before Apply.
@@ -912,7 +1056,7 @@ export class AdminView {
 
     /**
      * The warning above everything else when remembered devices stay signed in
-     * longer than the default (remember_me_days in settings.json, issue #60):
+     * longer than the default (remember_me_days in server.json, issue #60):
      * a device lost or stolen keeps its access that long. Only the button
      * closes it, and only for the value it was shown with: change the value,
      * and it is back. Built from whole numbers and translations alone.
@@ -1026,7 +1170,7 @@ export class AdminView {
         // it is selected here. The server omits it from available_transports
         // outside debug builds; when it does appear, the label says what it
         // needs rather than letting the choice look unconditional.
-        // A mode already in settings.json that the server no longer offers (wss
+        // A mode already in server.json that the server no longer offers (wss
         // outside a debug build, or a hand-written value) is listed anyway:
         // dropping it would leave the select showing "auto" while the saved
         // setting says otherwise, and the next save would silently change it.
@@ -1061,7 +1205,7 @@ export class AdminView {
         // It used to appear alongside the rendezvous link on a legacy instance,
         // on the reasoning that the sunset notice below promised a replacement
         // and this was it. Wrong call: two live addresses for one machine is an
-        // invitation to hand out the one that dies in February 2027 — and it is
+        // invitation to hand out the one that stops renewing in January 2027 — and it is
         // the one that puts a home IP address in public DNS and the machine's
         // existence in Certificate Transparency. Once the replacement is here,
         // it IS the address; the notice below explains what happened to the old
@@ -1210,15 +1354,7 @@ export class AdminView {
                                     <button class="btn btn-secondary" id="btn-copy-rdv"
                                             type="button">${t('common.copy')}</button>
                                 </div>
-                                <p class="admin-url-note">${
-                                    this._rendezvousError
-                                        ? `<span class="text-danger">${t('admin.rendezvousHalted', {
-                                              reason: this.esc(this._rendezvousError),
-                                          })}</span>`
-                                        : !this._rendezvousOnline
-                                          ? t('admin.rendezvousOffline')
-                                          : t('admin.rendezvousReady')
-                                }</p>
+                                ${this._renderRendezvousNote()}
                                 ${this._renderHostCode()}
                     `
                             : ''
@@ -1290,7 +1426,7 @@ export class AdminView {
                             : ''
                     }
 
-                    <!-- The list of router ports in settings.json is refused
+                    <!-- The list of router ports in server.json is refused
                          (PORT_LIST_REFUSED_NOTICE): a yes from the server, the
                          words this page's own. -->
                     ${

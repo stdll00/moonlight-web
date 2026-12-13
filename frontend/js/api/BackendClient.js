@@ -79,7 +79,15 @@ const RIDE_OUT_LOSS = true;
 import {
     LAUNCH_LABEL,
     QUIT_TICKET_LABEL,
+    base64ToBytes,
+    bytesToBase64,
+    clearPinRebind,
+    commitPairing,
+    hostKeyProven,
+    isLoopbackPage,
     loadOrCreateIdentity,
+    makePendingIdentity,
+    pinRebindAsked,
     quitProofFields,
     quitTicketFields,
     rememberHostIdentity,
@@ -91,6 +99,16 @@ import {
     startProofFields,
     stopProofFields,
 } from '../util/pairingCrypto.js';
+import {
+    PIN_PROTOCOL,
+    associatedData,
+    finishA,
+    lineChannel,
+    pinScalar,
+    sameBytes,
+    shareA,
+    tlsChannelOfDigest,
+} from '../util/spake2.js';
 import {
     CANVAS_TEARING_IS_REAL,
     decoderRidesOutGaps,
@@ -125,6 +143,34 @@ const TRANSLATED_ERROR_CODES = Object.freeze({
 
 /** How long the challenge of a launch or a Stop is waited for. */
 const LAUNCH_PROOF_TIMEOUT_MS = 10000;
+
+/**
+ * A PIN proof (MW-PIN-v1) that did not prove: shaped like the server's
+ * refusals, and said to the visitor as a connection that failed, or as @p words.
+ */
+function pinProofError(code, words = 'login.connectionError') {
+    return Object.assign(new Error(t(words)), {
+        statusCode: 0,
+        responseBody: { error: code },
+    });
+}
+
+/** Bytes of a base64 field the server sent, or null for anything that is not one. */
+function decodeBase64(text) {
+    if (typeof text !== 'string' || text === '') return null;
+    try {
+        return base64ToBytes(text);
+    } catch {
+        return null;
+    }
+}
+
+/** Bytes of a base64url field, unpadded, or null for anything that is not one. */
+function decodeBase64Url(text) {
+    if (typeof text !== 'string' || !/^[A-Za-z0-9_-]+$/.test(text)) return null;
+    const padded = text.replace(/-/g, '+').replace(/_/g, '/');
+    return decodeBase64(padded + '='.repeat((4 - (padded.length % 4)) % 4));
+}
 
 export class BackendClient {
     /**
@@ -761,10 +807,8 @@ export class BackendClient {
     // share; no admin key involved.
 
     /**
-     * The rows of the sharing board, and the guests' picture height for the
-     * host it was opened on (`feed_height`, with `owner_height` when that host
-     * is one whose guests get the owner's height, `shared_feed` when they share
-     * one stream of it). Without a host, the one being streamed.
+     * The rows of the sharing board for the host it was opened on. Without a
+     * host, the one being streamed.
      * @param {string} [hostUuid]
      */
     static async getShareStatus(hostUuid) {
@@ -773,14 +817,6 @@ export class BackendClient {
                 ? `/api/share/status?host=${encodeURIComponent(hostUuid)}`
                 : '/api/share/status',
         );
-    }
-    /**
-     * The guests' picture height — 720, 1080 or 1440 — for every guest at once.
-     * A shared stream already running is resized; its guests follow.
-     * @param {number} height
-     */
-    static async shareFeedHeight(height) {
-        return this.post('/api/share/feed', { height });
     }
     /**
      * The address a host's guest links carry: `auto`, `lan`, `tailscale` or
@@ -803,6 +839,10 @@ export class BackendClient {
      * @param {{host_uuid?: string, app_id?: number, ttl_secs?: number}} [target]
      */
     static async shareActivate(slot, target) {
+        console.log(
+            "[Share] Whatever opens on this PC's main screen shows on a stream of it, " +
+                'to everyone watching',
+        );
         return this._sharePostProven('activate', slot, target);
     }
     /**
@@ -852,66 +892,35 @@ export class BackendClient {
         return this.post(`/api/share/slots/${slot}/deactivate`);
     }
 
-    // A booth's stream PIN (booth_stream_pin, issue #68). Every request is
-    // signed by this browser's pairing key over the host's single-use
-    // challenge, for that one action on that one host's stream — through the
-    // tunnel too. The booth's own machine has no key and signs nothing.
+    // Several devices on one stream (multi_session_enabled, issue #68): a join
+    // is signed by this browser's pairing key over the host's single-use
+    // challenge, for that one join of that one host's stream — through the
+    // tunnel too. The server's own machine has no key and signs nothing.
 
     /**
-     * The PIN of the stream this browser started on @p hostUuid, or a new one.
-     * → {pin, generation, changed_by_failures}
-     * @param {string} hostUuid
-     * @param {'read'|'new'} [action]
-     */
-    static async boothPin(hostUuid, action = 'read') {
-        return this._boothPostProven(
-            action === 'new' ? 'booth_pin_new' : 'booth_pin_read',
-            hostUuid,
-            '/api/booth/pin',
-            { host_uuid: hostUuid, action },
-        );
-    }
-    /**
-     * Join the stream another device is watching on @p hostUuid with its PIN.
+     * Join the stream another device is watching on @p hostUuid, with the
+     * server's PIN when it asks for one (multiSessionPinRequired).
      * → {status, slot, url} — the guest page to open; the cookie is set.
      * @param {string} hostUuid
      * @param {number|undefined} appId
-     * @param {string} pin
+     * @param {string} [pin]
      */
-    static async boothJoin(hostUuid, appId, pin) {
-        const body = { host_uuid: hostUuid, pin };
+    static async joinStream(hostUuid, appId, pin) {
+        const body = {};
         if (appId > 0) body.app_id = appId;
-        return this._boothPostProven('booth_join', hostUuid, '/api/booth/join', body);
-    }
-    /**
-     * What a start that takes another device's stream over with its PIN adds
-     * to its body, for that one start: the PIN, and this browser's proof for
-     * that one take-over on that one host. → {booth_pin, owner_proof?}
-     * @param {string} hostUuid
-     * @param {string} pin
-     */
-    static async boothTakeoverFields(hostUuid, pin) {
-        const fields = { booth_pin: pin };
+        if (pin) body.pin = pin;
         const challenge = await this.post('/api/share/owner-proof', {});
         if (challenge?.nonce) {
+            // The proof's action keeps its historical name (OwnerProof).
             const sig = await signBoothProof(
                 challenge.host_id,
                 challenge.nonce,
-                'booth_takeover',
+                'booth_join',
                 hostUuid,
             );
-            if (sig) fields.owner_proof = { nonce: challenge.nonce, sig };
+            if (sig) body.owner_proof = { nonce: challenge.nonce, sig };
         }
-        return fields;
-    }
-    static async _boothPostProven(action, hostUuid, path, body) {
-        const payload = { ...body };
-        const challenge = await this.post('/api/share/owner-proof', {});
-        if (challenge?.nonce) {
-            const sig = await signBoothProof(challenge.host_id, challenge.nonce, action, hostUuid);
-            if (sig) payload.owner_proof = { nonce: challenge.nonce, sig };
-        }
-        return this.post(path, payload);
+        return this.post(`/api/hosts/${encodeURIComponent(hostUuid)}/join`, body);
     }
 
     // Player side: no session cookie, no admin key — the mw_player cookie the
@@ -1003,23 +1012,148 @@ export class BackendClient {
 
     // ── Auth API ───────────────────────────────────────────────────────────
 
+    /**
+     * Keep what a proved pairing bound (pairingCrypto.commitPairing): the key
+     * pair made for it, and the host's key, once the host says it bound that
+     * key. A host key other than the one this browser holds is kept only when
+     * @p hostKeyProof proves it. What became of the record rides on the answer
+     * as `mwBind` ({ stored, hostKeyChanged, reason }) for the page to say; the
+     * log says it with a reason, never a key or an id.
+     *
+     * @param {{ hostKeyProof?: 'pin-v1' | 'loopback' | 'tofu' }} [options]
+     */
+    static async _keepPairing(pending, resp, options = {}) {
+        const { hostKeyProof = 'tofu' } = options;
+        if (!pending || !resp || typeof resp !== 'object') return;
+        const outcome =
+            resp.pairing_key === 'bound' && resp.host_public_key && resp.host_id
+                ? await commitPairing(pending, resp.host_public_key, resp.host_id, {
+                      hostKeyProof,
+                  })
+                : { stored: false, hostKeyChanged: false, reason: 'not_bound' };
+        if (outcome.stored) {
+            console.log(
+                `[MW-BIND] pairing record replaced (host key changed: ${outcome.hostKeyChanged ? 'yes' : 'no'})`,
+            );
+        } else {
+            console.warn(`[MW-BIND] pairing record kept (${outcome.reason})`);
+        }
+        resp.mwBind = outcome;
+    }
+
+    /**
+     * MW-PIN-v1 (docs/design/tls-key-proof.md §3): SPAKE2 with the host, this
+     * browser's new key as A's identity and the host's key as B's, so the
+     * transcript's identities authenticate both keys. Null only when the host
+     * answers the first round 404 (no such route there); from then on any
+     * failure ends the pairing, with nothing kept and no other route tried.
+     * The host key kept is the one this transcript holds, never another the
+     * answer names. @p leaveOldSession: the PIN screen a refused identity
+     * opened (pairingCrypto.askPinRebind); the session this browser held is
+     * ended once the host has answered the first round as it should, and not
+     * before: an offer's word ends nothing, nor does a host that cannot prove.
+     */
+    static async _pinProof(pending, pin, machineName, remember, { leaveOldSession = false } = {}) {
+        const w = await pinScalar(pin);
+        const a = shareA(w);
+        if (!a) throw pinProofError('pin_proof_failed');
+        let start;
+        try {
+            start = await this.post('/api/auth/pin/start', {
+                protocol: PIN_PROTOCOL,
+                public_key: pending.publicKeyBase64,
+                pa: bytesToBase64(a.element),
+            });
+        } catch (e) {
+            if (e?.statusCode === 404) return null;
+            throw e;
+        }
+        const hostKey = start?.host_public_key;
+        const hostId = start?.host_id;
+        const hostSpki = decodeBase64(hostKey);
+        const pB = decodeBase64(start?.pb);
+        if (!start?.exchange || !hostSpki || !hostId || !pB) {
+            throw pinProofError('pin_proof_failed');
+        }
+        // The channel as the host binds it: a page cannot read the TLS key it
+        // was served, so it takes the one the host names; on the line, the
+        // host's own key.
+        const tlsKey = start.tls_key ? decodeBase64Url(start.tls_key) : null;
+        if (start.tls_key && !tlsKey) throw pinProofError('pin_proof_failed');
+        const channel = tlsKey ? tlsChannelOfDigest(tlsKey) : await lineChannel(hostSpki);
+        const keys = await finishA(
+            w,
+            a,
+            pB,
+            pending.publicKeySpki,
+            hostSpki,
+            associatedData(channel),
+        );
+        if (!keys) throw pinProofError('pin_proof_failed');
+        // The second round sets a session of its own; the old one goes first,
+        // its cookie being the one this request still carries.
+        if (leaveOldSession) await this.post('/api/auth/logout').catch(() => {});
+        const resp = await this.post('/api/auth/pin/finish', {
+            exchange: start.exchange,
+            confirm: bytesToBase64(keys.confirmA),
+            machine_name: machineName,
+            remember: remember !== false,
+        });
+        // The host's confirmation: it knew the PIN, under the key of this
+        // transcript. Anything else, and the session it opened is let go.
+        const named =
+            resp?.pairing_key !== 'bound' ||
+            (resp.host_public_key === hostKey && resp.host_id === hostId);
+        if (!sameBytes(decodeBase64(resp?.confirm), keys.confirmB) || !named) {
+            await this.post('/api/auth/logout').catch(() => {});
+            throw pinProofError('pin_proof_failed');
+        }
+        const proved = { ...resp, host_public_key: hostKey, host_id: hostId };
+        await this._keepPairing(pending, proved, { hostKeyProof: 'pin-v1' });
+        resp.mwBind = proved.mwBind;
+        if (proved.mwBind?.stored) clearPinRebind();
+        return resp;
+    }
+
     /** @param {boolean} remember Keep the session across browser restarts (the
      *  default). False asks the server for a session-scoped cookie and a short
      *  server-side lifetime — for a machine the visitor does not own. */
     static async validatePin(pin, machineName, remember = true) {
-        const identity = await loadOrCreateIdentity();
+        const pending = await makePendingIdentity();
+        // A host that proved its key here, or a refused identity that opened
+        // this screen: the PIN is proved, or sent nowhere. A host that proved
+        // PINs to this browser and answers it can no more is not given one
+        // (a proxy that ends TLS never proved one here, and keeps the PIN). Not
+        // on this machine's own loopback page, whose host has no PIN to prove.
+        const rebind = pinRebindAsked();
+        const provedOnly = !isLoopbackPage() && (rebind || (await hostKeyProven()));
+        // The PIN proved rather than sent (MW-PIN-v1), wherever the host offers
+        // it: the host's key comes back authenticated by the exchange itself.
+        // Only a host that has no such route (404) is given the PIN.
+        if (pending && globalThis.crypto?.subtle) {
+            const proved = await this._pinProof(pending, pin, machineName, remember, {
+                leaveOldSession: rebind,
+            });
+            if (proved) {
+                this._hadSession = true;
+                return proved;
+            }
+        }
+        if (provedOnly) {
+            console.warn('[MW-BIND] This host cannot prove the PIN here — the PIN was not sent');
+            throw pinProofError('pin_proof_unavailable', 'login.proofUnavailable');
+        }
         const resp = await this.post('/api/auth/validate', {
             pin,
             machine_name: machineName,
             remember: remember !== false,
             // MW-BIND-v1: pairing with a PIN is the moment this browser's key is
-            // registered. It is the only path allowed from the internet — the
-            // silent one below is restricted to peers that never crossed it.
-            public_key: identity?.publicKeyBase64 || undefined,
+            // registered, a key of its own for this pairing. It is the only path
+            // allowed from the internet — the silent one below is restricted to
+            // peers that never crossed it.
+            public_key: pending?.publicKeyBase64 || undefined,
         });
-        if (resp?.host_public_key) {
-            await rememberHostIdentity(resp.host_public_key, resp.host_id);
-        }
+        await this._keepPairing(pending, resp);
         // Credentials accepted is a session held, and the application carries on
         // from here without asking /api/auth/status again.
         this._hadSession = true;
@@ -1092,8 +1226,11 @@ export class BackendClient {
         this.adminLocked = status.admin_locked === true;
         // share_in_booth_mode (issue #40): the booth still offers Share.
         this.boothShare = this.adminLocked && status.booth_share === true;
-        // booth_stream_pin (issue #68): a stream's PIN in place of Share.
-        this.boothPinMode = this.adminLocked && status.booth_pin === true;
+        // multi_session_enabled (issue #68): a device that opens an app someone
+        // else streams joins their stream, with the server's PIN when it asks.
+        this.multiSession = status.multi_session === true;
+        this.multiSessionPinRequired =
+            this.multiSession && status.multi_session_pin_required === true;
         return status;
     }
     /** End this browser's own session and clear its cookie. Works from anywhere
@@ -1114,14 +1251,16 @@ export class BackendClient {
      */
     static async redeemHostKey(key, { direct = false } = {}) {
         const body = { key };
-        if (direct) {
-            const identity = await loadOrCreateIdentity();
-            if (identity?.publicKeyBase64) body.public_key = identity.publicKeyBase64;
-        }
+        const pending = direct ? await makePendingIdentity() : null;
+        if (pending?.publicKeyBase64) body.public_key = pending.publicKeyBase64;
         const resp = await this.post('/api/auth/host-key', body);
         this._hadSession = true;
-        if (direct && resp?.host_public_key) {
-            await rememberHostIdentity(resp.host_public_key, resp.host_id);
+        // A loopback page is this machine's own; its direct key may renew the
+        // host identity.
+        if (direct) {
+            await this._keepPairing(pending, resp, {
+                hostKeyProof: isLoopbackPage() ? 'loopback' : 'tofu',
+            });
         }
         return resp;
     }
@@ -1137,15 +1276,13 @@ export class BackendClient {
      * list is no longer sent.
      */
     static async redeemHomeScreenKey(key, machineName) {
-        const identity = await loadOrCreateIdentity();
+        const pending = await makePendingIdentity();
         const resp = await this.post('/api/auth/home-screen', {
             key,
             machine_name: machineName,
-            public_key: identity?.publicKeyBase64 || undefined,
+            public_key: pending?.publicKeyBase64 || undefined,
         });
-        if (resp?.host_public_key) {
-            await rememberHostIdentity(resp.host_public_key, resp.host_id);
-        }
+        await this._keepPairing(pending, resp);
         this._hadSession = true;
         return resp;
     }
@@ -1206,16 +1343,14 @@ export class BackendClient {
 
     /** Validate a certificate token (alternative to PIN). Sends the raw token content. */
     static async validateCertificate(certificateContent, machineName, remember = true) {
-        const identity = await loadOrCreateIdentity();
+        const pending = await makePendingIdentity();
         const resp = await this.post('/api/auth/validate', {
             certificate: certificateContent,
             machine_name: machineName,
             remember: remember !== false,
-            public_key: identity?.publicKeyBase64 || undefined,
+            public_key: pending?.publicKeyBase64 || undefined,
         });
-        if (resp?.host_public_key) {
-            await rememberHostIdentity(resp.host_public_key, resp.host_id);
-        }
+        await this._keepPairing(pending, resp);
         // Credentials accepted is a session held, and the application carries on
         // from here without asking /api/auth/status again.
         this._hadSession = true;
@@ -1328,6 +1463,14 @@ export class BackendClient {
     }
     static async saveAdminSettings(settings) {
         return this.post('/api/admin/settings', settings);
+    }
+    /**
+     * "Check again" under "One shared port for streams": the server asks once
+     * more how far the shared ports reach (once a minute at most; a 429
+     * until then). Answers with the same fields as getAdminSettings().
+     */
+    static async checkSharedPorts() {
+        return this.post('/api/admin/shared-ports/check');
     }
 
     // ── Connection history (Admin → Active Sessions) ─────────────────────────

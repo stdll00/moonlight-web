@@ -117,6 +117,21 @@ void run_app_settings_tests()
     CHECK_EQ(s.httpPort(1), quint16(80));
     s.setHttpsPort(443);
     CHECK_EQ(s.httpsPort(1), quint16(443));
+
+    // The ports the listeners took are written, a fallback included; a port
+    // from the command line is for its run only, and so is its fallback.
+    s.keepListenerPorts(8080, false, 8443, false);
+    CHECK_EQ(s.httpPort(1), quint16(8080));
+    CHECK_EQ(s.httpsPort(1), quint16(8443));
+    s.keepListenerPorts(48080, true, 48443, true);
+    CHECK_EQ(s.httpPort(1), quint16(8080));
+    CHECK_EQ(s.httpsPort(1), quint16(8443));
+    s.keepListenerPorts(80, true, 443, false); // each port on its own
+    CHECK_EQ(s.httpPort(1), quint16(8080));
+    CHECK_EQ(s.httpsPort(1), quint16(443));
+    s.keepListenerPorts(80, false, 0, false); // no HTTPS listener: its port stays
+    CHECK_EQ(s.httpPort(1), quint16(80));
+    CHECK_EQ(s.httpsPort(1), quint16(443));
     s.setStreamBitrate(30000);
     CHECK_EQ(s.streamBitrate(), 30000);
     s.setStreamHeight(1440);
@@ -465,7 +480,7 @@ void run_app_settings_tests()
     // Re-granted: a portal that asked again wins over what was remembered.
     s.setPortalRestoreToken("portal-token-2");
     CHECK_EQ(s.portalRestoreToken(), QString("portal-token-2"));
-    // Writing the same value again is a no-op, not a rewrite of settings.json:
+    // Writing the same value again is a no-op, not a rewrite of server.json:
     // every session on the portal route would otherwise touch the file for a
     // token that did not change. Proved by re-writing the very same object by
     // hand in COMPACT form — writeAll() always indents, so a file that gained
@@ -558,7 +573,7 @@ void run_app_settings_tests()
     s.setDomain("nodot");
     CHECK_EQ(s.domain(), QString());
     // The name a pre-0.3 install registered is excluded by name: it is left in
-    // settings.json on every upgraded machine, and it is not the user's.
+    // server.json on every upgraded machine, and it is not the user's.
     s.setDomain("abcd1234.example.test");
     CHECK_EQ(s.domain(), QString());
     s.setDomain("MW_DOMAIN");
@@ -590,7 +605,7 @@ void run_app_settings_tests()
     CHECK(s.sessionMetricsAllowed());
     CHECK(s.updateRelayAllowed());
 
-    // The switch and a hand-edited settings.json are the same control, and
+    // The switch and a hand-edited server.json are the same control, and
     // each key still silences its own census alone.
     {
         QJsonObject obj = s.readAll();
@@ -807,63 +822,124 @@ void run_app_settings_tests()
         s.seedDocumentedDefaults();
     }
 
-    // A booth's stream PIN (issue #68): off unless a real true, joiners as
-    // viewers unless one of the four levels is named, and the idle escape at
-    // 15 minutes unless a whole number from 0 to 240 is.
+    // Several devices on one stream (issue #68): off unless a real true, no PIN
+    // unless six digits, everyone at full unless one of the four levels is
+    // named (anything else: viewer), and the idle timeout at 30 minutes
+    // unless a whole number from 0 to 1440 is.
     {
         QJsonObject obj = s.readAll();
-        CHECK(obj.contains("booth_stream_pin"));
-        CHECK(obj.contains("booth_join_level"));
-        CHECK(obj.contains("booth_takeover_idle_minutes"));
-        CHECK(!s.boothStreamPin());
-        CHECK(s.boothJoinLevel() == QStringLiteral("viewer"));
-        CHECK_EQ(s.boothTakeoverIdleMinutes(), 15);
+        CHECK(obj.contains("multi_session_enabled"));
+        CHECK(obj.contains("multi_session_pin"));
+        CHECK(obj.contains("multi_session_level"));
+        CHECK(obj.contains("session_idle_timeout_minutes"));
+        CHECK(!s.multiSessionEnabled());
+        CHECK(s.multiSessionPin().isEmpty());
+        CHECK(s.multiSessionLevel() == QStringLiteral("full"));
+        CHECK_EQ(s.sessionIdleTimeoutMinutes(), 30);
 
-        obj["booth_stream_pin"] = true;
+        obj["multi_session_enabled"] = true;
         s.writeAll(obj);
-        CHECK(s.boothStreamPin());
+        CHECK(s.multiSessionEnabled());
         s.seedDocumentedDefaults(); // a seed never undoes the owner's word
-        CHECK(s.boothStreamPin());
-        obj["booth_stream_pin"] = "true";
+        CHECK(s.multiSessionEnabled());
+        for (const QJsonValue notTrue : {QJsonValue(QStringLiteral("true")), QJsonValue(1)}) {
+            obj["multi_session_enabled"] = notTrue;
+            s.writeAll(obj);
+            CHECK(!s.multiSessionEnabled());
+        }
+
+        obj["multi_session_pin"] = QStringLiteral("048213");
         s.writeAll(obj);
-        CHECK(!s.boothStreamPin());
-        obj["booth_stream_pin"] = 1;
-        s.writeAll(obj);
-        CHECK(!s.boothStreamPin());
+        CHECK(s.multiSessionPin() == QStringLiteral("048213"));
+        for (const QJsonValue bad :
+             {QJsonValue(QStringLiteral("48213")), QJsonValue(QStringLiteral("0482130")),
+              QJsonValue(QStringLiteral("04821a")), QJsonValue(QStringLiteral("048 213")),
+              QJsonValue(48213), QJsonValue(true)}) {
+            obj["multi_session_pin"] = bad;
+            s.writeAll(obj);
+            CHECK(s.multiSessionPin().isEmpty());
+        }
+        CHECK(AppSettings::isMultiSessionPin(QStringLiteral("000000")));
+        CHECK(!AppSettings::isMultiSessionPin(QString()));
 
         for (const char* level : {"viewer", "gamer", "desktop", "full"}) {
-            obj["booth_join_level"] = QString::fromLatin1(level);
+            obj["multi_session_level"] = QString::fromLatin1(level);
             s.writeAll(obj);
-            CHECK(s.boothJoinLevel() == QString::fromLatin1(level));
+            CHECK(s.multiSessionLevel() == QString::fromLatin1(level));
         }
         for (const QJsonValue bad :
              {QJsonValue(QStringLiteral("Full")), QJsonValue(QStringLiteral("admin")),
               QJsonValue(QString()), QJsonValue(3), QJsonValue(true)}) {
-            obj["booth_join_level"] = bad;
+            obj["multi_session_level"] = bad;
             s.writeAll(obj);
-            CHECK(s.boothJoinLevel() == QStringLiteral("viewer"));
+            CHECK(s.multiSessionLevel() == QStringLiteral("viewer"));
         }
 
-        for (const int m : {0, 1, 15, 240}) {
-            obj["booth_takeover_idle_minutes"] = m;
+        for (const int m : {0, 1, 30, 1440}) {
+            obj["session_idle_timeout_minutes"] = m;
             s.writeAll(obj);
-            CHECK_EQ(s.boothTakeoverIdleMinutes(), m);
+            CHECK_EQ(s.sessionIdleTimeoutMinutes(), m);
         }
-        for (const QJsonValue bad : {QJsonValue(-1), QJsonValue(241), QJsonValue(2.5),
+        for (const QJsonValue bad : {QJsonValue(-1), QJsonValue(1441), QJsonValue(2.5),
                                      QJsonValue(QStringLiteral("0")), QJsonValue(false)}) {
-            obj["booth_takeover_idle_minutes"] = bad;
+            obj["session_idle_timeout_minutes"] = bad;
             s.writeAll(obj);
-            CHECK_EQ(s.boothTakeoverIdleMinutes(), 15);
+            CHECK_EQ(s.sessionIdleTimeoutMinutes(), 30);
         }
 
-        obj.remove("booth_stream_pin");
-        obj.remove("booth_join_level");
-        obj.remove("booth_takeover_idle_minutes");
+        obj.remove("multi_session_enabled");
+        obj.remove("multi_session_pin");
+        obj.remove("multi_session_level");
+        obj.remove("session_idle_timeout_minutes");
         s.writeAll(obj);
-        CHECK(!s.boothStreamPin());
-        CHECK(s.boothJoinLevel() == QStringLiteral("viewer"));
-        CHECK_EQ(s.boothTakeoverIdleMinutes(), 15);
+        CHECK(!s.multiSessionEnabled());
+        CHECK(s.multiSessionPin().isEmpty());
+        CHECK(s.multiSessionLevel() == QStringLiteral("full"));
+        CHECK_EQ(s.sessionIdleTimeoutMinutes(), 30);
         s.seedDocumentedDefaults();
+    }
+
+    // The stream PIN's keys of 0.5.0 leave the file at the next start, and
+    // nothing of them is carried over: booth_stream_pin on does not turn
+    // several devices on one stream on.
+    {
+        QJsonObject obj = s.readAll();
+        obj["booth_stream_pin"] = true;
+        obj["booth_join_level"] = QStringLiteral("full");
+        obj["booth_takeover_idle_minutes"] = 5;
+        s.writeAll(obj);
+        s.seedDocumentedDefaults();
+        const QJsonObject after = s.readAll();
+        CHECK(!after.contains("booth_stream_pin"));
+        CHECK(!after.contains("booth_join_level"));
+        CHECK(!after.contains("booth_takeover_idle_minutes"));
+        CHECK(!s.multiSessionEnabled());
+        // The others are kept, share_in_booth_mode among them.
+        CHECK(after.contains("share_in_booth_mode"));
+        CHECK(after.contains("multi_session_enabled"));
+    }
+
+    // Its log lines name the file actually read, as --config may give
+    // another than server.json.
+    {
+        AppSettings other;
+        other.m_FilePath = tmp.path() + "/my-config.json";
+        other.writeAll(QJsonObject{{"booth_stream_pin", true}, {"multi_session_pin", "12345"}});
+        QStringList lines;
+        Logger::instance()->setTap(
+            [&lines](Logger::Level, const QString& line) { lines.append(line); });
+        other.seedDocumentedDefaults();
+        Logger::instance()->setTap({});
+        const auto said = [&lines](const QString& start) {
+            for (const QString& line : lines)
+                if (line.startsWith(start)) return true;
+            return false;
+        };
+        CHECK(said(QStringLiteral("my-config.json: booth_stream_pin, booth_join_level and ")));
+        CHECK(said(QStringLiteral("my-config.json: multi_session_pin is not six digits")));
+        // Never the PIN as written.
+        for (const QString& line : lines)
+            CHECK(!line.contains(QStringLiteral("12345")));
     }
 
     // The native host is offered unless someone says otherwise — and an absent
@@ -951,7 +1027,7 @@ void run_app_settings_tests()
     CHECK_EQ(s.rememberedTunnelPorts(), (QList<quint16>{5349}));
 
     // The LAN address the ports were obtained under, and all of them live in
-    // one object so a reader of settings.json sees them together.
+    // one object so a reader of server.json sees them together.
     s.setRouterLanIp("192.168.1.20");
     CHECK_EQ(s.routerLanIp(), QString("192.168.1.20"));
     CHECK_EQ(s.rememberedTunnelPorts(), (QList<quint16>{5349}));
@@ -1169,6 +1245,146 @@ void run_app_settings_tests()
         AppSettings::setFileOverride(QString());
         CHECK(AppSettings::fileOverride().isEmpty());
         CHECK_EQ(AppSettings().filePath(), defaultPath);
+    }
+
+    // --config is refused when its file is missing, a directory or broken, and
+    // accepted when it exists, empty or holding an object. A refused file is
+    // never created or written.
+    {
+        const QString dir = tmp.path() + "/cfgstrict";
+        QDir().mkpath(dir);
+        const auto put = [](const QString& path, const QByteArray& data) {
+            QFile f(path);
+            CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(data);
+        };
+        const QString missing = dir + "/missing.json";
+        CHECK(AppSettings::fileOverrideProblem(missing).contains("does not exist"));
+        CHECK(!QFileInfo::exists(missing));
+        CHECK(AppSettings::fileOverrideProblem(QString()).contains("needs a file path"));
+        CHECK(AppSettings::fileOverrideProblem(dir).contains("needs a file path"));
+
+        const QString empty = dir + "/empty.json";
+        put(empty, "");
+        CHECK(AppSettings::fileOverrideProblem(empty).isEmpty());
+        const QString object = dir + "/object.json";
+        put(object, "{\"https_port\": 9443}");
+        CHECK(AppSettings::fileOverrideProblem(object).isEmpty());
+
+        const QString broken = dir + "/broken.json";
+        put(broken, "{\"https_port\": ");
+        CHECK(AppSettings::fileOverrideProblem(broken).contains("is not a JSON object"));
+        const QString array = dir + "/array.json";
+        put(array, "[1]");
+        CHECK(AppSettings::fileOverrideProblem(array).contains("not an object"));
+        QFile kept(broken);
+        CHECK(kept.open(QIODevice::ReadOnly));
+        CHECK(kept.readAll() == QByteArray("{\"https_port\": "));
+    }
+
+    SECTION("AppSettings: settings.json is copied to server.json as it is, once");
+    {
+        using M = AppSettings::Migration;
+        const QString dir = tmp.path() + "/serverjson";
+        QDir().mkpath(dir);
+        const QString legacy = dir + "/settings.json";
+        const QString current = dir + "/server.json";
+        const auto bytes = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("(unreadable)");
+        };
+        const auto put = [](const QString& path, const QByteArray& data) {
+            QFile f(path);
+            CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(data);
+        };
+        CHECK_EQ(QString(AppSettings::kFileName), QString("server.json"));
+        CHECK_EQ(QString(AppSettings::kLegacyFileName), QString("settings.json"));
+
+        // Nothing to copy: nothing made.
+        CHECK(AppSettings::migrateLegacyFile(legacy, current) == M::NoLegacy);
+        CHECK(!QFileInfo::exists(current));
+
+        // The keys that decide what reaches the Internet keep their values, a
+        // default never replaces one, and no consent appears that was not there.
+        const QByteArray written =
+            "{\n    \"upnp_enabled\": false,\n    \"internet_access_enabled\": true,\n"
+            "    \"remote_admin_internet\": false,\n    \"https_port\": 9443,\n"
+            "    \"rendezvous_token\": \"secret-token-value\"\n}\n";
+        put(legacy, written);
+#ifndef Q_OS_WIN
+        QFile::setPermissions(legacy, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                          QFileDevice::ReadGroup | QFileDevice::ReadOther);
+#endif
+        CHECK(AppSettings::migrateLegacyFile(legacy, current) == M::Copied);
+        CHECK(bytes(current) == written);
+        CHECK(bytes(legacy) == written); // left as it was
+        {
+            AppSettings m;
+            m.m_FilePath = current;
+            CHECK(!m.upnpEnabled());
+            CHECK_EQ(m.httpsPort(1), quint16(9443));
+            const QJsonObject now = m.readAll();
+            CHECK(!now.contains("internet_consent"));
+            CHECK_EQ(now.value("upnp_enabled").toBool(true), false);
+            CHECK_EQ(now.value("internet_access_enabled").toBool(false), true);
+            CHECK_EQ(now.value("remote_admin_internet").toBool(true), false);
+        }
+        // Never wider than the legacy file: owner's bits only.
+#ifndef Q_OS_WIN
+        const QFileDevice::Permissions others = QFileDevice::ReadGroup | QFileDevice::WriteGroup |
+                                                QFileDevice::ExeGroup | QFileDevice::ReadOther |
+                                                QFileDevice::WriteOther | QFileDevice::ExeOther;
+        CHECK(!(QFile::permissions(current) & others));
+        CHECK(QFile::permissions(current) & QFileDevice::ReadOwner);
+        CHECK(QFile::permissions(current) & QFileDevice::WriteOwner);
+#else
+        CHECK(QFileInfo(current).isWritable());
+#endif
+
+        // Once there, server.json is never written over, and the same content
+        // says nothing.
+        CHECK(AppSettings::migrateLegacyFile(legacy, current) == M::BothSame);
+        const QByteArray changed = "{\"upnp_enabled\": false, \"https_port\": 443}";
+        put(current, changed);
+        CHECK(AppSettings::migrateLegacyFile(legacy, current) == M::BothDiffer);
+        CHECK(bytes(current) == changed);
+        CHECK(bytes(legacy) == written);
+
+        // What differs is named by key, never by value.
+        const QStringList keys = AppSettings::differingKeys(written, changed);
+        CHECK_EQ(keys.join(','), QString("https_port,internet_access_enabled,remote_admin_internet,"
+                                         "rendezvous_token"));
+        CHECK(!keys.join(',').contains("secret-token-value"));
+        CHECK(AppSettings::differingKeys(written, written).isEmpty());
+        CHECK(AppSettings::differingKeys("", "{}").isEmpty());
+        CHECK_EQ(AppSettings::differingKeys("{", "{}").join(','),
+                 QString("(not a settings document)"));
+
+        // An empty legacy file is copied too: it read as no settings, and still does.
+        QFile::remove(current);
+        put(legacy, QByteArray());
+        CHECK(AppSettings::migrateLegacyFile(legacy, current) == M::Copied);
+        CHECK(QFileInfo::exists(current));
+        CHECK_EQ(QFileInfo(current).size(), qint64(0));
+
+        // A legacy file that cannot be read leaves no server.json: an empty one
+        // would start from the defaults, UPnP on.
+        QFile::remove(current);
+        put(legacy, written);
+        {
+            FileHold hold(legacy);
+            if (hold.held()) {
+                CHECK(AppSettings::migrateLegacyFile(legacy, current) == M::Failed);
+                CHECK(!QFileInfo::exists(current));
+                CHECK(QDir(dir).entryList({"server.json*"}, QDir::Files).isEmpty());
+            } else {
+                Logger::info("[test] the file could not be held here: skipping the held part");
+            }
+        }
+        // Readable again: copied at the next try.
+        CHECK(AppSettings::migrateLegacyFile(legacy, current) == M::Copied);
+        CHECK(bytes(current) == written);
     }
 
     SECTION("AppSettings: a file that cannot be read is never written over");

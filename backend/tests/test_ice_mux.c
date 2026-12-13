@@ -15,6 +15,7 @@
 #include "juice/juice.h"
 
 #include "addr.h"
+#include "agent.h"
 #include "conn_poll.h"
 #include "ice.h"
 #include "socket.h"
@@ -199,6 +200,13 @@ static thread_return_t THREAD_CALL holder_run(void *arg) {
 // writes them from: nothing else can put a datagram in.
 static bool holder_start(holder_t *h, const char *ufrag_a, const char *ufrag_b) {
 	memset(h, 0, sizeof(*h));
+	// Every socket field named invalid first, ahead of anything that can fail:
+	// holder_stop_started() closes only what was opened
+	h->out = INVALID_SOCKET;
+	for (int via = 0; via < PORTS; ++via)
+		h->port_sock[via] = INVALID_SOCKET;
+	for (int host = 0; host < HOSTS_MAX; ++host)
+		h->feed[host] = INVALID_SOCKET;
 	struct sockaddr_in out_addr;
 	h->out = udp_loopback(NULL, &out_addr);
 	bool ok = h->out != INVALID_SOCKET;
@@ -215,6 +223,20 @@ static bool holder_start(holder_t *h, const char *ufrag_a, const char *ufrag_b) 
 		++h->hosts;
 	}
 	return ok && thread_init(&h->thread, holder_run, h) == 0;
+}
+
+// What a holder_start() that failed opened: holder_start() names every socket field invalid
+// first, ahead of anything that can fail, and starts the thread last.
+static void holder_stop_started(holder_t *h) {
+	if (h->out != INVALID_SOCKET)
+		closesocket(h->out);
+	for (int via = 0; via < PORTS; ++via)
+		if (h->port_sock[via] != INVALID_SOCKET)
+			closesocket(h->port_sock[via]);
+	for (int host = 0; host < HOSTS_MAX; ++host)
+		if (h->feed[host] != INVALID_SOCKET)
+			closesocket(h->feed[host]);
+	memset(h, 0, sizeof(*h));
 }
 
 static void holder_stop(holder_t *h) {
@@ -301,17 +323,28 @@ static bool got(end_t *end, int count, const char *text, int ms) {
 	}
 }
 
-static juice_agent_t *make_agent(end_t *end, const char *bind) {
+// Both in test_ice_tcp_passive.c: a port free here in TCP and in UDP, and how many times
+// libjuice said a passive listener could not bind its TCP port
+uint16_t free_port(socket_t *held);
+int juice_tests_passive_bind_refused(void);
+
+static juice_agent_t *make_agent_at(end_t *end, const char *bind, uint16_t port) {
 	juice_config_t config;
 	memset(&config, 0, sizeof(config));
 	config.concurrency_mode = JUICE_CONCURRENCY_MODE_POLL;
 	config.bind_address = bind;
+	config.local_port_range_begin = port;
+	config.local_port_range_end = port;
 	config.cb_candidate = on_candidate;
 	config.cb_recv = on_recv;
 	config.user_ptr = end;
 	mutex_init(&end->lock, 0);
 	end->agent = juice_create(&config);
 	return end->agent;
+}
+
+static juice_agent_t *make_agent(end_t *end, const char *bind) {
+	return make_agent_at(end, bind, 0);
 }
 
 static void destroy_agent(end_t *end) {
@@ -1121,18 +1154,36 @@ static int port_of(socket_t sock) {
 // The holder with nothing getting in by UDP, and the front on its port `via` (a second host,
 // `ufrag_b`, if not NULL). A port the system gave in UDP may be refused in TCP (Windows keeps
 // whole blocks for one protocol): another is drawn then.
+// The holder's ports are numbers the system picked for UDP; the listener needs the same number in
+// TCP. A system may keep whole blocks of numbers from TCP alone (Windows with Hyper-V or WSL
+// reserves blocks of a hundred, `netsh int ipv4 show excludedportrange protocol=tcp`), and hands
+// out UDP numbers nearly in sequence: the ports are picked again until one is free in TCP too.
+// Which step failed, if one did, is said.
+#define TCP_ONLY_ATTEMPTS 300
 static bool tcp_only_start_at(holder_t *h, front_t *f, int via_listened, const char *ufrag_b) {
 	memset(f, 0, sizeof(*f));
-	for (int attempt = 0; attempt < 20; ++attempt) {
-		if (!holder_start(h, "hostAAAA", ufrag_b))
-			return false;
+	int holder_failures = 0;
+	for (int attempt = 0; attempt < TCP_ONLY_ATTEMPTS; ++attempt) {
+		if (!holder_start(h, "hostAAAA", ufrag_b)) {
+			++holder_failures;
+			holder_stop_started(h);
+			continue;
+		}
 		for (int via = 0; via < PORTS; ++via)
 			atomic_store(&h->blocked[via], 1);
 		f->listener = tcp_loopback_listener(h->port[via_listened]);
-		if (f->listener != INVALID_SOCKET)
+		if (f->listener != INVALID_SOCKET) {
+			if (attempt > 0)
+				printf("  (setup: a TCP listener on a UDP port's number after %d attempt(s), "
+				       "%d of them with the holder's sockets refused)\n",
+				       attempt + 1, holder_failures);
 			return true;
+		}
 		holder_stop(h);
 	}
+	printf("  SETUP: no TCP listener on a UDP port's number in %d attempts (%d with the holder's "
+	       "sockets refused, %d with the TCP bind refused)\n",
+	       TCP_ONLY_ATTEMPTS, holder_failures, TCP_ONLY_ATTEMPTS - holder_failures);
 	return false;
 }
 
@@ -1417,7 +1468,8 @@ static void test_tcp_offers_from_another_thread(void) {
 static void connect_listening_pair(front_t *through, end_t *host, end_t *peer, bool peer_waits) {
 	memset(host, 0, sizeof(*host));
 	memset(peer, 0, sizeof(*peer));
-	make_agent(host, "127.0.0.1");
+	// Its listener takes the number of its UDP socket: one free in TCP too (free_port)
+	make_agent_at(host, "127.0.0.1", free_port(NULL));
 	make_agent(peer, "127.0.0.1");
 	host->peer = peer;
 	host->passive_only = true;
@@ -1441,6 +1493,19 @@ static void connect_listening_pair(front_t *through, end_t *host, end_t *peer, b
 		juice_gather_candidates(peer->agent);
 }
 
+// The port of the passive candidate the host gave, waited for; when none came, how many times
+// libjuice said a passive listener could not bind its TCP port is printed
+static int own_passive_port(end_t *host) {
+	for (int t = 0; t < 5000 && atomic_load(&host->tcp_port) == 0; t += 10)
+		sleep_ms(10);
+	const int own = atomic_load(&host->tcp_port);
+	if (own == 0)
+		printf("  (no passive candidate from the host: %d \"cannot bind\" line(s) from "
+		       "libjuice so far)\n",
+		       juice_tests_passive_bind_refused());
+	return own;
+}
+
 static void test_tcp_offered_to_a_listener(void) {
 	printf("TCP for an agent that listens itself: a connection accepted elsewhere for it is "
 	       "offered, and admitted by its gate\n");
@@ -1457,7 +1522,7 @@ static void test_tcp_offered_to_a_listener(void) {
 
 	// The session runs on the connection that was offered: on the front's port, not on the
 	// agent's own, where nobody dialled
-	const int own = atomic_load(&host.tcp_port);
+	const int own = own_passive_port(&host);
 	CHECK(own != 0 && own != port_of(front.listener));
 	char local[JUICE_MAX_CANDIDATE_SDP_STRING_LEN], remote[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
 	CHECK(juice_get_selected_candidates(host.agent, local, sizeof(local), remote,
@@ -1562,9 +1627,7 @@ static void test_tcp_listener_and_offers_at_once(bool offered) {
 	memset(&knock, 0, sizeof(knock));
 	CHECK(thread_init(&knock.thread, knockers_run, &knock) == 0);
 	// Its own port, as its candidate gave it
-	for (int t = 0; t < 5000 && atomic_load(&host.tcp_port) == 0; t += 10)
-		sleep_ms(10);
-	const int own = atomic_load(&host.tcp_port);
+	const int own = own_passive_port(&host);
 	CHECK(own != 0);
 	atomic_store(&knock.port, own);
 	CHECK(reached(&crowd.taken, 20, 5000));
@@ -1735,6 +1798,274 @@ static void test_tcp_other_agents_check(void) {
 	tcp_only_stop(&h, &front);
 }
 
+// ── A reflexive address for each shared port (MUXSRFLX) ─────────────────────
+
+// A STUN server on the loopback. It answers each Binding request with an outside address of its
+// own making, 198.51.100.7 at the request's source port plus one: each shared port gets an
+// address of its own, as behind a router that maps them apart. How it answers:
+enum {
+	STUN_STRAIGHT,  // to the request's source, from its own socket
+	STUN_CROSSED,   // to the other shared port, from its own socket
+	STUN_ELSEWHERE, // to the request's source, from another socket of the test
+};
+
+typedef struct stun_fake {
+	socket_t sock;
+	uint16_t port;
+	socket_t other;
+	uint16_t shared_port[PORTS]; // the holder's, for STUN_CROSSED
+	int mode;
+	atomic(int) answers;
+	atomic(int) source_count; // distinct source ports the requests came from
+	uint16_t sources[8];
+	atomic(int) stop;
+	thread_t thread;
+} stun_fake_t;
+
+static thread_return_t THREAD_CALL stun_fake_run(void *arg) {
+	stun_fake_t *f = arg;
+	while (!atomic_load(&f->stop)) {
+		struct pollfd pfd;
+		pfd.fd = f->sock;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		if (poll(&pfd, 1, 20) <= 0)
+			continue;
+		char buffer[DATAGRAM_MAX];
+		struct sockaddr_in src;
+		socklen_t src_len = sizeof(src);
+		int len = recvfrom(f->sock, buffer, sizeof(buffer), 0, (struct sockaddr *)&src, &src_len);
+		if (len <= 0)
+			continue;
+		stun_message_t msg;
+		if (!is_stun_datagram(buffer, (size_t)len) || stun_read(buffer, (size_t)len, &msg) < 0 ||
+		    msg.msg_class != STUN_CLASS_REQUEST || msg.msg_method != STUN_METHOD_BINDING)
+			continue;
+
+		const uint16_t from = ntohs(src.sin_port);
+		int known = atomic_load(&f->source_count);
+		bool seen = false;
+		for (int i = 0; i < known; ++i)
+			seen = seen || f->sources[i] == from;
+		if (!seen && known < 8) {
+			f->sources[known] = from;
+			atomic_store(&f->source_count, known + 1);
+		}
+
+		stun_message_t answer;
+		memset(&answer, 0, sizeof(answer));
+		answer.msg_class = STUN_CLASS_RESP_SUCCESS;
+		answer.msg_method = STUN_METHOD_BINDING;
+		memcpy(answer.transaction_id, msg.transaction_id, STUN_TRANSACTION_ID_SIZE);
+		struct sockaddr_in *mapped = (struct sockaddr_in *)&answer.mapped.addr;
+		mapped->sin_family = AF_INET;
+		mapped->sin_addr.s_addr = htonl(0xC6336407); // 198.51.100.7, documentation
+		mapped->sin_port = htons((uint16_t)(from + 1));
+		answer.mapped.len = sizeof(*mapped);
+		answer.mapped.socktype = SOCK_DGRAM;
+		char out[DATAGRAM_MAX];
+		int size = stun_write(out, sizeof(out), &answer, NULL);
+		if (size <= 0)
+			continue;
+
+		struct sockaddr_in to = src;
+		socket_t by = f->sock;
+		if (f->mode == STUN_CROSSED)
+			to.sin_port = htons(from == f->shared_port[0] ? f->shared_port[1] : f->shared_port[0]);
+		else if (f->mode == STUN_ELSEWHERE)
+			by = f->other;
+		if (sendto(by, out, size, 0, (const struct sockaddr *)&to, sizeof(to)) == size)
+			atomic_store(&f->answers, atomic_load(&f->answers) + 1);
+	}
+	return (thread_return_t)0;
+}
+
+static bool stun_fake_start(stun_fake_t *f, const holder_t *h, int mode) {
+	memset(f, 0, sizeof(*f));
+	f->mode = mode;
+	f->sock = udp_loopback(&f->port, NULL);
+	f->other = udp_loopback(NULL, NULL);
+	if (h)
+		for (int via = 0; via < PORTS; ++via)
+			f->shared_port[via] = h->port[via];
+	return f->sock != INVALID_SOCKET && f->other != INVALID_SOCKET &&
+	       thread_init(&f->thread, stun_fake_run, f) == 0;
+}
+
+static void stun_fake_stop(stun_fake_t *f) {
+	atomic_store(&f->stop, 1);
+	thread_join(f->thread, NULL);
+	closesocket(f->sock);
+	closesocket(f->other);
+}
+
+// The server reflexive candidates an agent gave: their ports, in the order given
+typedef struct reflexive {
+	mutex_t lock;
+	int count;
+	int port[8];
+} reflexive_t;
+
+static void on_reflexive(juice_agent_t *agent, const char *sdp, void *user_ptr) {
+	(void)agent;
+	reflexive_t *r = user_ptr;
+	if (!strstr(sdp, "typ srflx"))
+		return;
+	int port = 0;
+	char unused[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+	if (!candidate_with_port(sdp, 0, unused, sizeof(unused), &port))
+		return;
+	mutex_lock(&r->lock);
+	if (r->count < 8)
+		r->port[r->count] = port;
+	++r->count;
+	mutex_unlock(&r->lock);
+}
+
+static int reflexive_count(reflexive_t *r) {
+	mutex_lock(&r->lock);
+	const int count = r->count;
+	mutex_unlock(&r->lock);
+	return count;
+}
+
+static bool reflexive_has(reflexive_t *r, int port) {
+	mutex_lock(&r->lock);
+	bool yes = false;
+	for (int i = 0; i < r->count && i < 8; ++i)
+		yes = yes || r->port[i] == port;
+	mutex_unlock(&r->lock);
+	return yes;
+}
+
+static bool reached_count(reflexive_t *r, int count, int ms) {
+	for (int t = 0; t < ms && reflexive_count(r) < count; t += 20)
+		sleep_ms(20);
+	return reflexive_count(r) >= count;
+}
+
+// An agent that asks the fake server; on the holder's shared sockets when `h` is given, on a
+// socket of its own otherwise
+static juice_agent_t *stun_agent(reflexive_t *r, const stun_fake_t *f, holder_t *h) {
+	memset(r, 0, sizeof(*r));
+	mutex_init(&r->lock, 0);
+	juice_config_t config;
+	memset(&config, 0, sizeof(config));
+	config.concurrency_mode = JUICE_CONCURRENCY_MODE_POLL;
+	config.bind_address = h ? NULL : "127.0.0.1";
+	config.stun_server_host = "127.0.0.1";
+	config.stun_server_port = f->port;
+	config.cb_candidate = on_reflexive;
+	config.user_ptr = r;
+	juice_agent_t *agent = juice_create(&config);
+	if (agent && h) {
+		juice_set_local_ice_attributes(agent, h->ufrag[0], PASSWORD);
+		juice_shared_sockets_t shared = shared_of(h, 0);
+		CHECK(juice_set_shared_sockets(agent, &shared) == JUICE_ERR_SUCCESS);
+	}
+	return agent;
+}
+
+static void test_reflexive_per_shared_port(void) {
+	printf("STUN through each shared port: one server reflexive address per port, each from the "
+	       "answer to its own request\n");
+	holder_t h;
+	CHECK(holder_start(&h, "hostSSSS", NULL));
+	stun_fake_t f;
+	CHECK(stun_fake_start(&f, &h, STUN_STRAIGHT));
+	reflexive_t r;
+	juice_agent_t *agent = stun_agent(&r, &f, &h);
+	CHECK(agent != NULL);
+	CHECK(agent_stun_sockets(agent) == PORTS);
+	CHECK(juice_gather_candidates(agent) == 0);
+	CHECK(reached_count(&r, 2, 5000));
+	CHECK(reflexive_count(&r) == 2);
+	CHECK(reflexive_has(&r, h.port[0] + 1));
+	CHECK(reflexive_has(&r, h.port[1] + 1));
+	// The requests left by both shared ports, and by nothing else
+	CHECK(atomic_load(&f.source_count) == 2);
+	CHECK((f.sources[0] == h.port[0] && f.sources[1] == h.port[1]) ||
+	      (f.sources[0] == h.port[1] && f.sources[1] == h.port[0]));
+	juice_destroy(agent);
+	mutex_destroy(&r.lock);
+	stun_fake_stop(&f);
+	holder_stop(&h);
+}
+
+static void test_reflexive_answer_taken_only_where_asked(int mode) {
+	printf("STUN through the shared ports: an answer %s is not taken\n",
+	       mode == STUN_CROSSED ? "heard on the other shared port"
+	                            : "with the right transaction from another address");
+	holder_t h;
+	CHECK(holder_start(&h, "hostSSSS", NULL));
+	stun_fake_t f;
+	CHECK(stun_fake_start(&f, &h, mode));
+	reflexive_t r;
+	juice_agent_t *agent = stun_agent(&r, &f, &h);
+	CHECK(agent != NULL);
+	CHECK(juice_gather_candidates(agent) == 0);
+	for (int t = 0; t < 3000 && atomic_load(&f.answers) < 2; t += 20)
+		sleep_ms(20);
+	CHECK(atomic_load(&f.answers) >= 2);
+	sleep_ms(500);
+	CHECK(reflexive_count(&r) == 0);
+	juice_destroy(agent);
+	mutex_destroy(&r.lock);
+	stun_fake_stop(&f);
+	holder_stop(&h);
+}
+
+static void test_reflexive_on_its_own_socket(void) {
+	printf("STUN on a socket of its own: one request, one server reflexive address\n");
+	stun_fake_t f;
+	CHECK(stun_fake_start(&f, NULL, STUN_STRAIGHT));
+	reflexive_t r;
+	juice_agent_t *agent = stun_agent(&r, &f, NULL);
+	CHECK(agent != NULL);
+	CHECK(agent_stun_sockets(agent) == 1);
+	CHECK(juice_gather_candidates(agent) == 0);
+	CHECK(reached_count(&r, 1, 5000));
+	sleep_ms(500);
+	CHECK(reflexive_count(&r) == 1);
+	CHECK(atomic_load(&f.source_count) == 1);
+	CHECK(reflexive_has(&r, f.sources[0] + 1));
+	juice_destroy(agent);
+	mutex_destroy(&r.lock);
+	stun_fake_stop(&f);
+}
+
+static void test_reflexive_room(void) {
+	printf("STUN through the shared ports: the first two only, with room for their entries and "
+	       "their candidates\n");
+	CHECK(MAX_STUN_ENTRIES_COUNT >=
+	      MAX_CANDIDATE_PAIRS_COUNT + MAX_SERVER_ENTRIES_COUNT * AGENT_STUN_SHARED_SOCKETS_MAX);
+	holder_t h;
+	CHECK(holder_start(&h, "hostSSSS", NULL));
+	for (int count = 1; count <= JUICE_SHARED_SOCKETS_MAX; ++count) {
+		juice_config_t config;
+		memset(&config, 0, sizeof(config));
+		config.concurrency_mode = JUICE_CONCURRENCY_MODE_POLL;
+		juice_agent_t *agent = juice_create(&config);
+		juice_shared_sockets_t shared = shared_of(&h, 0);
+		for (int via = PORTS; via < count; ++via)
+			shared.send[via] = shared.send[via % PORTS];
+		shared.send_count = count;
+		CHECK(juice_set_shared_sockets(agent, &shared) == JUICE_ERR_SUCCESS);
+		CHECK(agent_stun_sockets(agent) == (count < AGENT_STUN_SHARED_SOCKETS_MAX
+		                                        ? count
+		                                        : AGENT_STUN_SHARED_SOCKETS_MAX));
+		juice_destroy(agent);
+	}
+	holder_stop(&h);
+	// One server reflexive candidate per record and socket is set aside for the passive TCP ones
+	CHECK(agent_tcp_passive_room_with(9, 0, 1) == agent_tcp_passive_room(9, 0));
+	CHECK(agent_tcp_passive_room_with(9, 0, 0) == agent_tcp_passive_room(9, 0));
+	CHECK(agent_tcp_passive_room_with(9, 0, 2) ==
+	      agent_tcp_passive_room(9, 0) - MAX_STUN_SERVER_RECORDS_COUNT);
+	CHECK(agent_tcp_passive_room_with(9, 0, 4) == agent_tcp_passive_room_with(9, 0, 2));
+	CHECK(agent_tcp_passive_room_with(40, 0, 2) == 0);
+}
+
 int ice_mux_tests(void) {
 	test_header();
 	test_via_is_part_of_an_address();
@@ -1758,5 +2089,10 @@ int ice_mux_tests(void) {
 	test_tcp_offered_to_a_listener();
 	test_tcp_listener_and_offers_at_once(false);
 	test_tcp_listener_and_offers_at_once(true);
+	test_reflexive_per_shared_port();
+	test_reflexive_answer_taken_only_where_asked(STUN_CROSSED);
+	test_reflexive_answer_taken_only_where_asked(STUN_ELSEWHERE);
+	test_reflexive_on_its_own_socket();
+	test_reflexive_room();
 	return failures;
 }

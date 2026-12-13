@@ -51,7 +51,7 @@ class Probe;
  *
  * So there is one allocator. It walks the candidate lists in RouterPortPools.h
  * with the policy in RouterPortCore (never take a neighbour's entry, read
- * every write back), remembers what it obtained in settings.json so a restart
+ * every write back), remembers what it obtained in server.json so a restart
  * lands on the same ports, renews everything it holds every half hour, and
  * hands the stream its external port before the worker is spawned — the
  * worker itself no longer touches the router at all.
@@ -126,6 +126,11 @@ public:
     GatewayState gatewayState() const { return m_State; }
     /// This host's address as the router reports it; empty until Ready.
     QString publicIp() const { return m_PublicIp; }
+    /// The same, for a stream to announce at its router hole: empty when it is
+    /// not a public address (the router is behind a second NAT, or reports a
+    /// private, shared or documentation range). Nothing outside reaches such an
+    /// address; the stream is then told what STUN sees. Read anew at each call.
+    QString announcedPublicIp() const;
     /// The gateway's own address and this host's address on its LAN; empty
     /// until Ready.
     QString gatewayAddress() const { return m_GatewayAddress; }
@@ -163,7 +168,7 @@ public:
     void setStreamMux(std::function<bool(uint16_t)> holds) { m_MuxHolds = std::move(holds); }
 
     /// TCP 443 on the router, for a browser on a network that lets out
-    /// nothing else (settings.json ice_tcp_443, Tcp443Guard): asked for by
+    /// nothing else (server.json ice_tcp_443, Tcp443Guard): asked for by
     /// this allocator, on its thread, once the streams' shared block port has
     /// its TCP hole, and only while every switch it takes is on and the run
     /// is not a DEV identity's. `probe` dials for it, on a thread of this

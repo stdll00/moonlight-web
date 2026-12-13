@@ -16,6 +16,7 @@
  */
 
 #include "MediaTrackRelay.h"
+#include "AnnexBNal.h"
 #include "ClipboardBridge.h"
 #include "InputActivity.h"
 #include "InputMessageCodec.h"
@@ -166,6 +167,18 @@ MediaTrackRelay::MediaTrackRelay(IMediaEngine* engine, QObject* parent)
         m["type"] = "feedcodec";
         m["codec"] = codec;
         QByteArray j = QJsonDocument(m).toJson(QJsonDocument::Compact);
+        try {
+            m_InputDc->send(std::string(j.constData(), j.size()));
+        } catch (const std::exception&) {}
+    });
+
+    // The owner's page is told which stream to watch — see DataChannelRelay.
+    connect(m_Shim, &IMediaEngine::feedModeOrdered, this, [this](bool feed) {
+        if (m_Stopping.load() || !m_InputDc) return;
+        const QByteArray j =
+            QJsonDocument(QJsonObject{{QStringLiteral("type"), QStringLiteral("feedmode")},
+                                      {QStringLiteral("feed"), feed}})
+                .toJson(QJsonDocument::Compact);
         try {
             m_InputDc->send(std::string(j.constData(), j.size()));
         } catch (const std::exception&) {}
@@ -358,7 +371,8 @@ void MediaTrackRelay::createTracksAndChannels()
 
     // ── Video track (H.264, server->browser, RTP) ──────────────────────────
     // libdatachannel generates the SDP media section (m=video) automatically.
-    // H264RtpPacketizer with LongStartSequence handles Annex B -> RTP.
+    // Each access unit is split into its NAL units here (AnnexBNal.h: 3- or
+    // 4-byte start codes) and handed to the H264RtpPacketizer length-prefixed.
     // Payload type 96 (dynamic, standard for H.264 in WebRTC).
     {
         auto videoDesc = rtc::Description::Video("video", rtc::Description::Direction::SendOnly);
@@ -387,7 +401,7 @@ void MediaTrackRelay::createTracksAndChannels()
             auto rtpConfig = std::make_shared<rtc::RtpPacketizationConfig>(
                 ssrc, "video", 96, rtc::H264RtpPacketizer::ClockRate);
             auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(
-                rtc::H264RtpPacketizer::Separator::LongStartSequence, rtpConfig);
+                rtc::H264RtpPacketizer::Separator::Length, rtpConfig);
             // Chain: packetizer → RtcpNackResponder → PliHandler
             //
             // The NACK history is the only thing standing between a lost RTP
@@ -677,10 +691,13 @@ void MediaTrackRelay::onVideoFrame(const QByteArray& data, int frameType, int)
     auto frameInfo = std::make_shared<rtc::FrameInfo>(rtpTs);
     frameInfo->isKeyFrame = isKeyframe;
 
-    // Copy data into binary format for sendFrame
-    rtc::binary bin(static_cast<size_t>(data.size()));
-    if (data.size() > 0) {
-        std::memcpy(bin.data(), data.constData(), static_cast<size_t>(data.size()));
+    // One length-prefixed NAL unit after another, whatever start codes the
+    // encoder used (AnnexBNal.h).
+    rtc::binary bin;
+    if (AnnexBNal::toLengthPrefixed(reinterpret_cast<const uint8_t*>(data.constData()),
+                                    static_cast<size_t>(data.size()), bin) == 0) {
+        noteFrameWithoutNal();
+        return;
     }
 
     try {
@@ -706,6 +723,14 @@ void MediaTrackRelay::onVideoFrame(const QByteArray& data, int frameType, int)
     }
 
     m_FrameCount++;
+}
+
+void MediaTrackRelay::noteFrameWithoutNal()
+{
+    if (m_FramesWithoutNal++ % 100 == 0)
+        qWarning()
+            << "[MediaTrackRelay] A video frame held no NAL unit after a start code - not sent ("
+            << m_FramesWithoutNal << "so far)";
 }
 
 uint32_t MediaTrackRelay::computeRtpTimestamp()
@@ -748,10 +773,14 @@ void MediaTrackRelay::sendBufferedKeyframe()
     auto frameInfo = std::make_shared<rtc::FrameInfo>(computeRtpTimestamp());
     frameInfo->isKeyFrame = true;
 
-    rtc::binary bin(static_cast<size_t>(m_BufferedKeyframe.size()));
-    if (m_BufferedKeyframe.size() > 0) {
-        std::memcpy(bin.data(), m_BufferedKeyframe.constData(),
-                    static_cast<size_t>(m_BufferedKeyframe.size()));
+    rtc::binary bin;
+    if (AnnexBNal::toLengthPrefixed(
+            reinterpret_cast<const uint8_t*>(m_BufferedKeyframe.constData()),
+            static_cast<size_t>(m_BufferedKeyframe.size()), bin) == 0) {
+        noteFrameWithoutNal();
+        m_BufferedKeyframe.clear();
+        m_HaveBufferedKeyframe = false;
+        return;
     }
 
     try {
@@ -856,7 +885,7 @@ void MediaTrackRelay::onInputMessage(const std::string& message)
 
     // An invited player only gets what the owner ticked. Dropped in silence.
     if (!InputMsg::allowed(type, m_InputPolicy)) return;
-    // Somebody using the stream, for a booth's idle take-over (InputActivity).
+    // Somebody using the stream, for the idle timeout (InputActivity).
     InputActivity::noteIfActivity(type);
 
     if (type == "keydown" || type == "keyup") {
@@ -1133,9 +1162,9 @@ void MediaTrackRelay::onIceCheckTimeout()
 
 // ── Stop ────────────────────────────────────────────────────────────────────────
 
-void MediaTrackRelay::notifyClientTakenOver(const QJsonObject& detail)
+void MediaTrackRelay::notifyClientTakenOver()
 {
-    sendExitNotice("takeover", detail);
+    sendExitNotice("takeover");
 }
 
 void MediaTrackRelay::notifyClientRevoked()
@@ -1143,9 +1172,9 @@ void MediaTrackRelay::notifyClientRevoked()
     sendExitNotice("revoked");
 }
 
-void MediaTrackRelay::notifyClientSessionEnded()
+void MediaTrackRelay::notifyClientSessionEnded(const QJsonObject& detail)
 {
-    sendExitNotice("session-ended");
+    sendExitNotice("session-ended", detail);
 }
 
 void MediaTrackRelay::sendExitNotice(const char* type, const QJsonObject& detail)

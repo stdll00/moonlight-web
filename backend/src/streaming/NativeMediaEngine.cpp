@@ -45,6 +45,41 @@
 
 namespace {
 
+/// One pen event as the native host takes it. The values are the wire's own,
+/// already bounded by InputMsg::readPen; the sink checks them again.
+mw::native::InputEvent nativePenEvent(const PenEvent& e)
+{
+    using mw::native::InputEvent;
+    InputEvent out;
+    out.type = InputEvent::Type::Pen;
+    switch (e.eventType) {
+    case Pen::kDown: out.penPhase = InputEvent::PenPhase::Down; break;
+    case Pen::kMove: out.penPhase = InputEvent::PenPhase::Move; break;
+    case Pen::kUp: out.penPhase = InputEvent::PenPhase::Up; break;
+    case Pen::kHoverLeave: out.penPhase = InputEvent::PenPhase::Leave; break;
+    default: out.penPhase = InputEvent::PenPhase::Hover; break;
+    }
+    out.penTool = e.toolType == Pen::kToolPen      ? InputEvent::PenTool::Pen
+                  : e.toolType == Pen::kToolEraser ? InputEvent::PenTool::Eraser
+                                                   : InputEvent::PenTool::Unknown;
+    out.penButtons = e.buttons;
+    out.penX = e.x;
+    out.penY = e.y;
+    out.penPressure = e.pressureOrDistance;
+    out.penTilt = e.tilt;
+    out.penRotation = e.rotation;
+    return out;
+}
+
+static_assert(mw::native::InputEvent::kPenButtonsMask == Pen::kButtonsMask &&
+                  mw::native::InputEvent::kPenTiltUnknown == Pen::kTiltUnknown &&
+                  mw::native::InputEvent::kPenRotationUnknown == Pen::kRotationUnknown,
+              "the native pen drifted from the pen packet");
+
+} // namespace
+
+namespace {
+
 // VIDEO_FORMAT_* bits, as moonlight-common-c defines them and as the frontend
 // already understands. Spelled out here rather than included: this file is the
 // boundary, and pulling Limelight.h in for three constants would drag a GPL
@@ -220,6 +255,12 @@ NativeMediaEngine::NativeMediaEngine(QObject* parent)
         event.altGraph = hints.altGraph;
         m_Session->sendInput(event);
     };
+    sink.liftPen = [this]() {
+        if (!m_Session) return;
+        std::lock_guard<std::mutex> lock(m_PenMutex);
+        for (const PenEvent& e : m_Pen.lift())
+            m_Session->sendInput(nativePenEvent(e));
+    };
     m_Watchdog = new InputWatchdog(std::move(sink), this);
 }
 
@@ -313,7 +354,7 @@ void NativeMediaEngine::startCapture(const StartParams& params)
     // The bench's encoder knobs, on a real session, from the environment: the
     // one way to put two encoder settings in front of a person on the same
     // screen (plan v2 §5, the A/B). Or, when the variable is absent, from
-    // settings.json's hand-added "native_tuning", which the server read at
+    // server.json's hand-added "native_tuning", which the server read at
     // /start and handed down: a SYSTEM worker gets its environment from the
     // launcher service, built from SYSTEM's, and its own AppData is
     // systemprofile's, so neither the variable nor the file would reach it.
@@ -349,10 +390,21 @@ void NativeMediaEngine::startCapture(const StartParams& params)
     // engine's audio thread. Emitted as the same signal the GameStream engine
     // emits from moonlight-common-c's audio thread: the relays already copy
     // the bytes onto their own thread and stamp the RTP clock by
-    // audioSamplesPerFrame(), the frame the engine produces. None at all for the guests' feed,
-    // whose guests each capture their own.
+    // audioSamplesPerFrame(), the frame the engine produces. The guests' feed
+    // hands them to its guests instead, once for them all (publishAudio); it
+    // has no relay of its own.
     mw::native::AudioCallback onAudio;
-    if (params.captureAudio) {
+    if (params.captureAudio && params.feedPublisher) {
+        onAudio = [this](const mw::native::AudioPacket& packet) {
+            if (!packet.data || packet.size == 0) return;
+            // Set once the session is up, as for the pictures: nobody is
+            // subscribed before the feed's `info` anyway.
+            if (FeedPublisher* out = m_Publisher)
+                out->publishAudio(packet.data, packet.size,
+                                  static_cast<uint32_t>(packet.samplesPerChannel),
+                                  packet.capturedUs);
+        };
+    } else if (params.captureAudio) {
         onAudio = [this](const mw::native::AudioPacket& packet) {
             if (!packet.data || packet.size == 0) return;
             noteAudioEmitted(packet);
@@ -493,8 +545,11 @@ void NativeMediaEngine::publishInfo()
 {
     if (!m_Publisher || !m_Session) return;
     const mw::native::SessionInfo& info = m_Session->info();
-    m_Publisher->setInfo(
-        feedinfo::toJson(info, formatFromSession(info), describeEncoder(), describeSession()));
+    QJsonObject json =
+        feedinfo::toJson(info, formatFromSession(info), describeEncoder(), describeSession());
+    // The sound's frame, which each guest's RTP clock advances by.
+    json.insert(QStringLiteral("audio_frame"), audioSamplesPerFrame());
+    m_Publisher->setInfo(json);
 }
 
 void NativeMediaEngine::startSubscriber(const StartParams& params)
@@ -504,6 +559,11 @@ void NativeMediaEngine::startSubscriber(const StartParams& params)
     m_Subscriber->setFrameCallback([this](const mw::native::feed::Header& header,
                                           const uint8_t* data,
                                           size_t size) { onFeedFrame(header, data, size); });
+    // The host's sound, captured once by the feed for every guest: this
+    // worker captures none of its own.
+    m_Subscriber->setAudioCallback([this](const mw::native::feed::Header& header,
+                                          const uint8_t* data,
+                                          size_t size) { onFeedAudio(header, data, size); });
     // Emitted on the subscriber's thread; handled on this engine's.
     connect(m_Subscriber.get(), &FeedSubscriber::controlReceived, this,
             &NativeMediaEngine::onFeedControl, Qt::QueuedConnection);
@@ -544,14 +604,10 @@ void NativeMediaEngine::startSubscriber(const StartParams& params)
     config.onAudioAppChanged = params.onAudioAppChanged;
 
     std::string error;
+    // No audio callback: the session opens no capture of its own, the sound
+    // comes from the feed (onFeedAudio).
     m_Session = mw::native::NativeHost::createSession(
-        config, nullptr,
-        [this](const mw::native::AudioPacket& packet) {
-            if (!packet.data || packet.size == 0) return;
-            noteAudioEmitted(packet);
-            emit audioSampleReady(QByteArray(reinterpret_cast<const char*>(packet.data),
-                                             static_cast<qsizetype>(packet.size)));
-        },
+        config, nullptr, nullptr,
         [this](const mw::native::RumbleEvent& event) {
             QMetaObject::invokeMethod(
                 this,
@@ -607,8 +663,33 @@ bool NativeMediaEngine::takeFeedInfo(const QJsonObject& info)
         m_FeedEncoder = encoder;
         m_FeedDescription = description;
     }
+    // The feed's sound frame: what this worker's relay advances its RTP
+    // clock by, and the only frame size it passes on (onFeedAudio).
+    m_AudioSamplesPerFrame.store(feedinfo::audioFrameOf(info), std::memory_order_release);
     m_NegotiatedVideoFormat.store(format, std::memory_order_release);
     return true;
+}
+
+void NativeMediaEngine::onFeedAudio(const mw::native::feed::Header& header, const uint8_t* data,
+                                    size_t size)
+{
+    // Only the frame size the feed announced: another would put the
+    // browser's RTP clock off by the difference at every packet.
+    const int announced = m_AudioSamplesPerFrame.load(std::memory_order_acquire);
+    if (!feedinfo::audioPacketFits(header.frameNumber, announced)) {
+        if (m_FeedAudioMisfits.fetch_add(1, std::memory_order_relaxed) == 0)
+            qWarning() << "[NativeMediaEngine] the feed's sound came in" << header.frameNumber
+                       << "samples a frame, not the" << announced << "it announced: dropped";
+        return;
+    }
+    mw::native::AudioPacket packet;
+    packet.data = data;
+    packet.size = size;
+    packet.samplesPerChannel = announced;
+    packet.capturedUs = header.capturedUs;
+    noteAudioEmitted(packet);
+    emit audioSampleReady(
+        QByteArray(reinterpret_cast<const char*>(data), static_cast<qsizetype>(size)));
 }
 
 void NativeMediaEngine::onFeedFrame(const mw::native::feed::Header& header, const uint8_t* data,
@@ -733,8 +814,10 @@ void NativeMediaEngine::onEncodedFrame(const mw::native::EncodedFrame& encoded)
     // not an arrival at the relay — so what the client receives IS the present
     // time on our steady clock, to the millisecond.
     int64_t epochUs = 0; // on failure, receives the stamp already stored
-    if (m_FirstPresentUs.compare_exchange_strong(epochUs, presentUs, std::memory_order_acq_rel))
+    if (m_FirstPresentUs.compare_exchange_strong(epochUs, presentUs, std::memory_order_acq_rel)) {
         epochUs = presentUs;
+        emit firstFrameArrived();
+    }
     const int64_t relativePresentUs = presentUs > epochUs ? presentUs - epochUs : 0;
 
     m_FramePresentationTimeUs.store(relativePresentUs, std::memory_order_release);
@@ -1124,7 +1207,7 @@ mw::native::FpsStep NativeMediaEngine::setClientFpsStep(int fps)
         refused.why = m_Subscriber ? "the shared feed keeps its pace" : "no session";
         return refused;
     }
-    // The administrator's frame rate (settings.json max_allowed_frame_rate):
+    // The administrator's frame rate (server.json max_allowed_frame_rate):
     // a step goes no higher, and none at all when the stream is there already.
     if (m_FpsLimit > 0 && fps > m_FpsLimit) {
         const int base = m_Session->cadenceStatus().baseFps;
@@ -1167,7 +1250,7 @@ void NativeMediaEngine::setClientBitrate(int kbps)
         qWarning() << "[NativeMediaEngine] Ignoring a client bitrate of" << kbps << "kbps";
         return;
     }
-    // Nor above the administrator's (settings.json max_allowed_bitrate).
+    // Nor above the administrator's (server.json max_allowed_bitrate).
     if (m_BitrateLimitKbps > 0 && kbps > m_BitrateLimitKbps) kbps = m_BitrateLimitKbps;
     if (m_Session) m_Session->setTargetBitrate(kbps);
 }
@@ -1414,6 +1497,24 @@ void NativeMediaEngine::sendMouseHScroll(short scrollAmount)
     event.type = mw::native::InputEvent::Type::MouseScrollHorizontal;
     event.scrollAmount = scrollAmount;
     m_Session->sendInput(event);
+}
+
+bool NativeMediaEngine::supportsPen() const
+{
+    // The sink knows once the session has started, which is before the page's
+    // input channel opens and so before inputcaps is sent.
+    return m_Connected.load(std::memory_order_acquire) && m_Session && m_Session->takesPen();
+}
+
+void NativeMediaEngine::sendPen(const PenEvent& event)
+{
+    if (!m_Session) return;
+    // The watchdog hears of it under the same lock as the events: its lift
+    // takes this lock too, so a release can never fall between the two.
+    std::lock_guard<std::mutex> lock(m_PenMutex);
+    for (const PenEvent& e : m_Pen.apply(event))
+        m_Session->sendInput(nativePenEvent(e));
+    m_Watchdog->notePen(m_Pen.down());
 }
 
 namespace {

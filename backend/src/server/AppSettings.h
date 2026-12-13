@@ -29,8 +29,10 @@
 
 #include "../streaming/StreamConfig.h"
 
-// Persistent settings stored in QStandardPaths::AppDataLocation/settings.json,
-// or in the file named by --config.
+// Persistent settings stored in QStandardPaths::AppDataLocation/server.json,
+// or in the file named by --config. Until 0.5.0 the file was settings.json:
+// the first run of a later version copies it to server.json (see
+// migrateLegacyFile) and leaves it where it was, no longer read.
 //
 // This class provides a type-safe interface over the JSON settings file
 // and handles read/write synchronisation (single-threaded, synchronous I/O).
@@ -49,6 +51,42 @@ public:
     static void setFileOverride(const QString& path);
     /// The --config file, absolute, or empty when the default one is in use.
     static QString fileOverride();
+    /// Why @p path cannot be the --config file, or empty when it can: it must
+    /// be an existing file, empty or holding a JSON object. A missing file is
+    /// refused rather than created, so a mistyped path never starts a server
+    /// on the defaults.
+    static QString fileOverrideProblem(const QString& path);
+
+    /// The settings file's name in the data directory, and the name it had
+    /// until 0.5.0 — the name the browsers' own settings go by too, which is
+    /// why it changed.
+    static constexpr const char* kFileName = "server.json";
+    static constexpr const char* kLegacyFileName = "settings.json";
+
+    /// What migrateLegacyFile() found and did.
+    enum class Migration
+    {
+        NoLegacy,   ///< No settings.json: nothing to copy.
+        Copied,     ///< settings.json copied to server.json, byte for byte.
+        Failed,     ///< settings.json is there but was not copied: no server.json made.
+        BothSame,   ///< Both are there with the same content.
+        BothDiffer, ///< Both are there and differ: server.json is the one read.
+    };
+    /// Copy @p legacyPath to @p newPath when only the legacy file exists: the
+    /// same bytes, so every key keeps the value written in it, none is added
+    /// and none falls back to its default. Written beside @p newPath and
+    /// renamed onto it, never over a file already there; a read that fails
+    /// leaves no file at all, since an empty one would start from the
+    /// defaults. The copy's permissions are the legacy file's, owner's bits
+    /// only. When both files exist and differ, one log line names the
+    /// top-level keys that differ, never a value. The legacy file is left as
+    /// it was: an earlier version installed again finds it.
+    static Migration migrateLegacyFile(const QString& legacyPath, const QString& newPath);
+
+    /// The top-level keys whose values differ between two settings documents
+    /// (present in one only counts), sorted. Empty when they are equal; one
+    /// entry "(not a settings document)" when either is not a JSON object.
+    static QStringList differingKeys(const QByteArray& a, const QByteArray& b);
 
     // ── HTTP port ────────────────────────────────────────────────────────────
 
@@ -59,6 +97,13 @@ public:
 
     quint16 httpsPort(quint16 fallback = 443) const;
     void setHttpsPort(quint16 port);
+
+    /// After the listeners are up: writes the ports they took, which may be a
+    /// fallback for the one asked, so the next start asks for them first. A
+    /// port given on the command line (--http-port, --https-port) is for that
+    /// run only: it is never written, nor the fallback taken in its place.
+    void keepListenerPorts(quint16 activeHttp, bool httpFromCli, quint16 activeHttps,
+                           bool httpsFromCli);
 
     // ── Video codec preference ──────────────────────────────────────────────
     //
@@ -161,7 +206,7 @@ public:
     static bool iceUdpMuxChoice(const QJsonValue& stored, bool onByDefault);
     // ── TCP 443 on the router ────────────────────────────────────────────────
     // JSON bool "ice_tcp_443", DEFAULT as "ice_udp_mux", and not seeded
-    // either; typed into settings.json by hand (no route and no box writes it),
+    // either; typed into server.json by hand (no route and no box writes it),
     // read at every look of the router's 443 (no restart). With it, and with
     // ice_udp_mux and ice_tcp_passive, the host may ask its router to forward
     // TCP 443 to the port its streams share, for a browser on a network that
@@ -259,29 +304,40 @@ public:
 
     bool shareInBoothMode() const;
 
-    // ── A booth's stream PIN (issue #68) ─────────────────────────────────────
+    // ── Several devices on one stream (issue #68) ────────────────────────────
     //
-    // Under --noadmin, each stream gets a PIN of its own, shown to whoever is
-    // watching it. A device this booth already knows enters it to join that
-    // stream as a guest, or to start another one in its place. Replaces the
-    // share links while it is on (share_in_booth_mode or not).
+    // A device already signed in that opens an app someone is streaming joins
+    // that stream instead of ending it: nobody's stream is ever ended by
+    // somebody else's. Everyone on a stream has the same level, the one who
+    // started it included. In admin mode and under --noadmin alike.
     //
     // File-only settings (no UI, no write route), seeded so they can be found,
     // read once at startup:
-    //   "booth_stream_pin"             bool, DEFAULT false — only a real true;
-    //   "booth_join_level"             "viewer" | "gamer" | "desktop" | "full",
-    //                                  DEFAULT "viewer" — anything else reads as
-    //                                  "viewer";
-    //   "booth_takeover_idle_minutes"  0..240, DEFAULT 15 — how long a stream may
-    //                                  go without any input before another device
-    //                                  may start in its place without its PIN; 0
-    //                                  never. Anything else reads as 15.
+    //   "multi_session_enabled"         bool, DEFAULT false — only a real true;
+    //   "multi_session_pin"             "" (DEFAULT: no PIN) or six digits that
+    //                                   whoever joins a stream already up types,
+    //                                   on top of being signed in. Never shown.
+    //                                   Anything else reads as no PIN;
+    //   "multi_session_level"           "viewer" | "gamer" | "desktop" | "full",
+    //                                   DEFAULT "full". Anything else reads as
+    //                                   "viewer", the least;
+    //   "session_idle_timeout_minutes"  0..1440, DEFAULT 30 — a stream nobody
+    //                                   used that long ends: under --noadmin
+    //                                   any; otherwise, with multi_session_enabled,
+    //                                   one its owner left to its guests only;
+    //                                   0 never. Anything else reads as 30.
+    //
+    // The keys of 0.5.0 (booth_stream_pin, booth_join_level,
+    // booth_takeover_idle_minutes) leave the file at startup, with a log line.
 
-    bool boothStreamPin() const;
-    QString boothJoinLevel() const;
-    int boothTakeoverIdleMinutes() const;
-    static constexpr int kBoothTakeoverIdleMinutes = 15;
-    static constexpr int kBoothTakeoverIdleMaxMinutes = 240;
+    bool multiSessionEnabled() const;
+    QString multiSessionPin() const;
+    QString multiSessionLevel() const;
+    int sessionIdleTimeoutMinutes() const;
+    static constexpr int kSessionIdleTimeoutMinutes = 30;
+    static constexpr int kSessionIdleTimeoutMaxMinutes = 1440;
+    /// Six digits, nothing else: what multi_session_pin must hold to count.
+    static bool isMultiSessionPin(const QString& pin);
 
     // ── How long a remembered device stays signed in (issue #60) ─────────────
     //
@@ -352,7 +408,7 @@ public:
     //
     // File-only setting (no UI, no write route), read at each stream start and
     // handed to the stream worker in its config (a SYSTEM worker reads another
-    // profile's settings.json). It was a boolean until 0.4.0, seeded false
+    // profile's server.json). It was a boolean until 0.4.0, seeded false
     // since 19/09/2026 for a reason gone by then (Sunshine no longer types a
     // non-letter as text), so a stored value cannot tell a choice from the
     // seed: seedDocumentedDefaults() moves true to "always" and false to
@@ -378,7 +434,7 @@ public:
     // ("CS"), each with a verdict. A key whose character cannot be guaranteed is
     // a warning, so the failures stand out in a log full of successes.
     //
-    // File-only setting, and DELIBERATELY NOT SEEDED into settings.json: it is
+    // File-only setting, and DELIBERATELY NOT SEEDED into server.json: it is
     // an instrument for a bench session, not a preference, and a knob nobody
     // needs is a knob that invites being turned. Add "keyboard_debug": true by
     // hand, restart, type — the README says so. Default false.
@@ -448,7 +504,7 @@ public:
 
     // The preset of Settings (frontend/js/util/StreamPreset.js). Stored as JSON
     // string "stream_preset": "performance", "balanced", "quality" or "custom".
-    // A settings.json that names none and holds none of the settings a preset
+    // A server.json that names none and holds none of the settings a preset
     // holds (resolution, frame rate, bitrate, Enhancer) is a fresh install's:
     // "balanced" (03/12/2026; "quality" before). One that names none
     // but holds some of them comes from before presets: "", and the browser
@@ -881,11 +937,11 @@ public:
 
     /// Turn both censuses on or off from the UI, together — the disclosure the
     /// user reads covers them as one thing. Writes the same two file-only keys
-    /// documented above, so a hand-edited settings.json and the switch on the
+    /// documented above, so a hand-edited server.json and the switch on the
     /// page are the same control and cannot disagree.
     void setMetricsReporting(bool enabled);
 
-    // Seed documented file-only default keys into settings.json if absent, so they
+    // Seed documented file-only default keys into server.json if absent, so they
     // are discoverable/editable in the file, and drop the keys nothing reads any
     // more (native_video_codec: PyroWave is each browser's choice since 0.4.0).
     // Idempotent.
@@ -1334,7 +1390,7 @@ public:
     /// was not complete.
     void writeAll(const QJsonObject& obj);
 
-    /// Full path to settings.json.
+    /// Full path to the settings file (server.json, or the --config file).
     QString filePath() const { return m_FilePath; }
 
     /// Validate that a string looks like a real FQDN.

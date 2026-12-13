@@ -52,6 +52,12 @@ import { GamepadRemapDialog } from './GamepadRemapDialog.js';
 import { padKey, padName } from '../stream/gamepadMapping.js';
 import { armAudioPlayRetry } from '../util/audioAutoplay.js';
 import {
+    NO_LOCAL_CANDIDATE,
+    NO_LOCAL_UDP,
+    endsForNoLocalCandidate,
+    endsForNoLocalUdp,
+} from '../util/LocalUdp.js';
+import {
     NalParser,
     splitNals,
     buildDescription,
@@ -81,6 +87,7 @@ import {
     IS_MOBILE_OR_TABLET,
     IS_LOW_MEMORY,
     IS_TV,
+    IS_ANDROID,
     IS_APPLE,
     IS_GECKO,
     IS_IOS,
@@ -103,8 +110,10 @@ import {
     supportsDisplayHdr,
     supportsGamingMode,
     lockFreeLookWanted,
+    drawsOnDecode,
 } from '../util/BrowserDetect.js';
 import { Av1Watch, noteAv1Failed, noteAv1Proven, noteHevcFailed } from '../util/CodecAuto.js';
+import { hasVideoDecoder } from '../util/NoWebCodecs.js';
 import * as RemoteNav from './RemoteNav.js';
 import { StreamRemoteMenu } from './StreamRemoteMenu.js';
 import { RemotePointer } from '../stream/RemotePointer.js';
@@ -169,12 +178,12 @@ import { keyMapperFor, normalizeMappings, touchesCmdCtrl } from '../util/KeyMapp
 import { shortcutsGridHtml, shortcutsTitle } from '../util/shortcutsHelp.js';
 import { Icons } from './icons.js';
 import { ShareMenu } from './ShareMenu.js';
-import { BoothPinMenu } from './BoothPinMenu.js';
 import { GuestPresence } from './SharePresence.js';
-import { boothTakeoverBody } from './BoothText.js';
+import { idleEndBody, leftStreamText } from './MultiSessionText.js';
+import { noticeDialog } from './ConfirmDialog.js';
 import { openSupportPage, showSupportButton } from '../util/supportNudge.js';
 import { BMC_LOGO } from './bmcLogo.js';
-import { fitStreamBrand } from './streamBrandFit.js';
+import { COMPACT_BAR_PX, fitStreamBrand, rowLimit } from './streamBrandFit.js';
 import {
     gamingHelperLevel,
     FIT_FULL,
@@ -398,6 +407,17 @@ const MOBILE_CURSOR_CLIENT_DRAWN = true;
  * read four keys and a verb.
  */
 const GAMING_HINT_SHOW_MS = 5000;
+
+/**
+ * How long a stream whose <video> the browser would not start waits for the
+ * tap or click that starts it (webrtc-media). Past it, the stream goes on as
+ * one that showed no video: a page left alone does not hold the host's
+ * session, its encoder or a seat for ever.
+ */
+export const PLAY_WAIT_CAP_MS = 60000;
+
+/** The no-video watchdog: a connected stream that showed nothing by then. */
+const NO_VIDEO_MS = 15000;
 
 /**
  * How long to wait for the host's first position before placing the pointer
@@ -1882,13 +1902,13 @@ export class StreamView {
         this.webrtc.onStats = (msg) => this._handleStatsMessage(msg);
 
         // Session taken over by another device → graceful cyberpunk exit.
-        this.webrtc.onTakeover = (notice) => this._handleTakeover(notice);
+        this.webrtc.onTakeover = () => this._handleTakeover();
 
         // Device access revoked by the admin → same forced-exit path.
         this.webrtc.onRevoked = () => this._handleRevoked();
 
         // The owner stopped the session a player was invited to.
-        this.webrtc.onSessionEnded = () => this._handleSessionEnded();
+        this.webrtc.onSessionEnded = (notice) => this._handleSessionEnded(notice);
 
         // The host ended the stream on purpose (the app was closed there).
         this.webrtc.onHostEnded = () => this._handleHostEnded();
@@ -1913,7 +1933,7 @@ export class StreamView {
         // Cmd ↔ Ctrl between a Mac and a PC (util/ShortcutSwap.js), the viewer's
         // setting, decided once: a key held must come back up as it went down.
         // The viewer's own list (util/KeyMapping.js, experimental): given only
-        // when the host's settings.json turns it on. One that moves Cmd or Ctrl
+        // when the host's server.json turns it on. One that moves Cmd or Ctrl
         // itself takes the swap's place for those keys.
         const keyMappings = opts.keyMappings
             ? normalizeMappings({ mappings: opts.keyMappings }, (code) =>
@@ -2153,7 +2173,18 @@ export class StreamView {
         this._fsHandleEl = null;
         /** @type {ReturnType<typeof setTimeout> | null} */
         this._fsBarTimer = null;
+        // Its slide back up: the timer that ends it if its end is never
+        // reported, and what stops listening for that end.
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        this._fsBarOutTimer = null;
+        /** @type {(() => void) | null} */
+        this._fsBarOutStop = null;
         this._fsBarWired = false;
+        // Out of fullscreen too, the handle and not the header by default
+        // (#83, StreamViewFullscreen._syncWinBar), and whether the handle's
+        // last press was a slide, not a tap.
+        this._winBar = false;
+        this._fsHandleSlid = false;
 
         // Keyboard Lock (Chrome/Edge): while in native fullscreen, lock the
         // Escape key so it is delivered to our handler (and forwarded to the
@@ -2570,19 +2601,20 @@ export class StreamView {
         el.innerHTML = `
             <div class="stream-header">
                 <div class="stream-brand" aria-hidden="true">
-                    <span class="stream-brand-title">MoonlightWeb</span>
                     ${
                         // The shell's own classes, and its own nesting: the name
                         // sits inside .instance-menu because that is where its
                         // padding and its right to shrink come from. No caret and
                         // no button — the switcher is a control, and this bar
-                        // carries the information, not the control.
+                        // carries the information, not the control. The machine
+                        // comes first: it is what the bar is there to say.
                         shell.name
                             ? `<span class="instance-menu"><span class="instance-name">${escapeHtml(
                                   shell.name,
                               )}</span></span>`
                             : ''
                     }
+                    <span class="stream-brand-title">MoonlightWeb</span>
                     ${shell.version ? `<span class="version">${escapeHtml(shell.version)}</span>` : ''}
                 </div>
                 ${
@@ -2671,6 +2703,8 @@ export class StreamView {
         this._setupMediaRectInvalidation();
         // Video element for native RTP media track mode (webrtc-media)
         this.videoEl = /** @type {HTMLVideoElement} */ (el.querySelector('#stream-video'));
+        // The header out of the way from the start, a handle to bring it (#83).
+        this._syncWinBar();
         // The video never receives pointer/touch events directly: input is
         // handled by the overlay (touch) and canvas (mouse). This also blocks
         // iOS gestures that would drag or zoom the <video> element.
@@ -3047,7 +3081,7 @@ export class StreamView {
                 if (!this._kbdVisible) return;
                 const t = e.target;
                 if (t === this._kbdCapture) return;
-                if (t && t.closest && t.closest('.stream-header')) return;
+                if (t && t.closest && t.closest('.stream-header, .stream-fs-handle')) return;
                 // Same exemption for the input-gate strip: its button is the
                 // only way out of a session where nothing else responds, and
                 // preventDefault here would swallow the tap that opens it.
@@ -3258,6 +3292,17 @@ export class StreamView {
         }
         this.decoderConfigured = false;
         this.decoderConfiguring = false;
+
+        // No WebCodecs in this browser: there is no decoder to make. Said to
+        // the transport chain at once, which goes to the browser's own WebRTC
+        // video where one is left.
+        if (!hasVideoDecoder()) {
+            console.error('[StreamView] No VideoDecoder in this browser');
+            if (this._reportConnectionFailed('decoder_unsupported')) return;
+            this.setStatus('error', 'Codec not supported by browser');
+            this.quit();
+            return;
+        }
 
         console.log('[StreamView] Creating new VideoDecoder');
         this.decoder = new VideoDecoder({
@@ -3557,6 +3602,8 @@ export class StreamView {
 
     configureDecoder() {
         if (this._quitting) return;
+        // No WebCodecs: setupDecoder() has already handed the failure on.
+        if (!hasVideoDecoder()) return;
         if (this.decoderConfigured || this.decoderConfiguring || !this.nalParser.isReady()) {
             return;
         }
@@ -4691,6 +4738,8 @@ export class StreamView {
     _markFirstFrame() {
         const first = !this._firstFrameRendered;
         this._firstFrameRendered = true;
+        // A tap started the picture, if one was waited for.
+        this._endPlayWait();
         // Whatever this view was showing in place of a picture is now stale.
         this._clearStalePoster();
         this.setStatus('live', 'Live');
@@ -4701,6 +4750,8 @@ export class StreamView {
             this._pendingViewState = null;
             this._applyViewState(pending);
         }
+        // Its size is known: upright, it can take its seat above the controller.
+        this._seatPictureOnTouchPad?.();
         if (!this._standby) {
             // Show stats overlay (only if enabled in settings)
             if (this._overlayEl && this._showPerfStats && !this._statsClosed)
@@ -4863,8 +4914,8 @@ export class StreamView {
      *
      * A <button>, not a link: this overlay is a trackpad, and its touch layer
      * lets only buttons through. It opens the page in a new tab, so the stream
-     * keeps running in this one. Never for a guest, never in booth mode.
-     * Idempotent.
+     * keeps running in this one. Never for a guest, never in booth mode,
+     * never on a phone or a tablet. Idempotent.
      */
     _mountSupportButton() {
         if (
@@ -4872,6 +4923,9 @@ export class StreamView {
             this._playerMode ||
             this._plainHttp ||
             BackendClient.adminLocked ||
+            // A phone or a tablet, at any size: a finger over a game is too
+            // near the cup, and the app's own menu still carries it.
+            IS_MOBILE_OR_TABLET ||
             !this._rootEl
         )
             return;
@@ -5098,14 +5152,6 @@ export class StreamView {
         // model is settled. Gate on the declared capability, not the product
         // name: the day this comes back, it comes back for every co-op backend.
         if (this.host?.supportsLobbies === true) return;
-        // A booth with stream PINs (booth_stream_pin, issue #68): the stream's
-        // PIN where Share would be, in place of the links.
-        if (BackendClient.boothPinMode) {
-            const pin = new BoothPinMenu(header, quitBtn, this.host);
-            this._shareMenu = pin;
-            pin.mount();
-            return;
-        }
         // Booth mode (--noadmin) lets no guest in, unless the owner set
         // share_in_booth_mode (issue #40).
         if (BackendClient.adminLocked && !BackendClient.boothShare) return;
@@ -5584,7 +5630,15 @@ export class StreamView {
         // A TV's <video> sink is fed on decode too: the compositor paces the
         // element on its own vsync, so nothing tears, and the page's rAF —
         // ~35 a second on a Freebox under a 50 fps stream — no longer caps it.
-        this._immediateRender = this._tearing || this._tvSink === true;
+        //
+        // Android phones and tablets draw on decode as well; an Android TV
+        // keeps the rule above.
+        this._immediateRender = drawsOnDecode({
+            tearing: this._tearing,
+            tvSink: this._tvSink === true,
+            android: IS_ANDROID,
+            tv: IS_TV,
+        });
 
         const loop = (now) => {
             if (!this.renderRunning) return;
@@ -5841,6 +5895,9 @@ export class StreamView {
         if (this._mediaRectListeners) return;
         const onChange = () => {
             this._invalidateMediaRect();
+            // A window reshaped or a fullscreen left may bring the header back
+            // or put it away (#83).
+            this._syncWinBar();
             // The picture moved on the glass; the pointer drawn over it must too,
             // and the fullscreen handle that sits above it (#62).
             this._placeClientCursor();
@@ -5926,6 +5983,81 @@ export class StreamView {
     }
 
     /**
+     * Arm the no-video watchdog (NO_VIDEO_MS), unless the stream already waits
+     * for the tap that starts its <video> (_onVideoPlayRefused), whose own
+     * cap then stands in for it.
+     */
+    _armNoVideoWatchdog() {
+        if (this._noVideoTimer) clearTimeout(this._noVideoTimer);
+        this._noVideoTimer = null;
+        if (this._playWaitTimer) return;
+        this._noVideoTimer = setTimeout(() => {
+            this._noVideoTimer = null;
+            this._noVideo(NO_VIDEO_MS / 1000 + 's after connect');
+        }, NO_VIDEO_MS);
+    }
+
+    /**
+     * No picture ever came on a transport that connected: the decode/render
+     * path is the one at fault. Handed to the transport chain (decoder_unsupported
+     * when WebCodecs decoded nothing, no_video otherwise), or the stream ends.
+     * @param {string} why - for the log line.
+     */
+    _noVideo(why) {
+        if (this._firstFrameRendered || this._quitting || this._manualQuitting) return;
+        const webcodecs = this._transport !== 'webrtc-media';
+        const reason = webcodecs && this.stats.decoded === 0 ? 'decoder_unsupported' : 'no_video';
+        console.error('[StreamView] No video ' + why + ' (' + reason + ')');
+        if (this._reportConnectionFailed(reason)) return;
+        this.setStatus('error', 'No video received');
+        this.quit();
+    }
+
+    /**
+     * The browser would not start the <video> on its own (webrtc-media; its
+     * autoplay rule): it waits for a tap, a click or a key, which the
+     * transport replays it on. Said on the startup screen, and the no-video
+     * watchdog waits with it, up to PLAY_WAIT_CAP_MS after the refusal.
+     */
+    _onVideoPlayRefused() {
+        if (this._firstFrameRendered || this._quitting || this._manualQuitting) return;
+        if (this._playWaitTimer) return;
+        console.warn('[StreamView] The browser waits for a tap or a click to show the picture');
+        if (this._noVideoTimer) clearTimeout(this._noVideoTimer);
+        this._noVideoTimer = null;
+        this._showPlayHint(true);
+        this._playWaitTimer = setTimeout(() => {
+            this._playWaitTimer = null;
+            this._showPlayHint(false);
+            if (this.webrtc && typeof this.webrtc.dropVideoRetry === 'function')
+                this.webrtc.dropVideoRetry();
+            this._noVideo('after ' + PLAY_WAIT_CAP_MS / 1000 + ' s without a tap or a click');
+        }, PLAY_WAIT_CAP_MS);
+    }
+
+    /** The wait for that tap ends: the picture came, or the stream ends. */
+    _endPlayWait() {
+        if (this._playWaitTimer) clearTimeout(this._playWaitTimer);
+        this._playWaitTimer = null;
+        this._showPlayHint(false);
+    }
+
+    /** The startup screen's line asking for the tap that starts the picture. */
+    _showPlayHint(on) {
+        const overlay = this._startupOverlay;
+        if (!overlay) return;
+        let el = overlay.querySelector('.startup-hint');
+        if (on && !el) {
+            el = document.createElement('div');
+            el.className = 'startup-hint';
+            el.setAttribute('role', 'status');
+            el.textContent = t('stream.tapToShowPicture');
+            overlay.appendChild(el);
+        }
+        if (el) el.hidden = !on;
+    }
+
+    /**
      * The link went after it had connected: hand the ending to MoonlightApp
      * (onLinkLost), which asks the host how the stream ended before anything
      * shows. Once: a transport error comes with its close. Returns false when
@@ -5995,17 +6127,7 @@ export class StreamView {
             // e.g. WebCodecs can't decode on a GPU-less box while the native
             // <video> path would. Hand it to the transport chain instead of
             // sitting on the "Waiting for stream" overlay forever.
-            if (this._noVideoTimer) clearTimeout(this._noVideoTimer);
-            this._noVideoTimer = setTimeout(() => {
-                if (this._firstFrameRendered || this._quitting || this._manualQuitting) return;
-                const webcodecs = this._transport !== 'webrtc-media';
-                const reason =
-                    webcodecs && this.stats.decoded === 0 ? 'decoder_unsupported' : 'no_video';
-                console.error('[StreamView] No video 15s after connect (' + reason + ')');
-                if (this._reportConnectionFailed(reason)) return;
-                this.setStatus('error', 'No video received');
-                this.quit();
-            }, 15000);
+            this._armNoVideoWatchdog();
 
             // Start ping timer for browser-side RTT measurement.
             // Sends a ping every 2s on the input DC; backend echoes back a pong.
@@ -6282,6 +6404,28 @@ export class StreamView {
             if (this._handOffLinkLoss(err)) return;
             Toast.error(t('stream.webrtcError'));
         };
+        // The pc's gathering ended with not one UDP candidate of this
+        // browser's own (util/LocalUdp.js): a "-udp" rung can never pair. With
+        // no candidate at all, no rung can (a "-tcp" one neither). Handed to the
+        // chain at once, instead of at the end of its ICE time.
+        this.webrtc.onGatheringEnd = (udpCount, iceConnected, anyCount) => {
+            if (this._quitting || this._manualQuitting || this._everConnected) return;
+            const mode = this._transportMode;
+            if (endsForNoLocalCandidate({ mode, connected: iceConnected, any: anyCount })) {
+                console.warn(
+                    `[StreamView] ${mode}: no candidate of this browser's own — this rung cannot pair`,
+                );
+                this._reportConnectionFailed(NO_LOCAL_CANDIDATE);
+                return;
+            }
+            if (!endsForNoLocalUdp({ mode, connected: iceConnected, count: udpCount })) return;
+            console.warn(
+                `[StreamView] ${mode}: no UDP candidate of this browser's own — this rung cannot pair`,
+            );
+            this._reportConnectionFailed(NO_LOCAL_UDP);
+        };
+        // The browser would not start the <video> (webrtc-media only).
+        this.webrtc.onVideoBlocked = () => this._onVideoPlayRefused();
         // Video frames: DataChannel mode uses WebCodecs callbacks
         if (this._transport !== 'webrtc-media') {
             this.webrtc.onVideo = (frame, isKeyframe, backendTs, frameId, zones) =>
@@ -7251,6 +7395,13 @@ export class StreamView {
         // what does not fit (HDRHELP). No paint happens in between.
         if (el) el.classList.remove('gm-short', 'gm-no-room');
         if (fsBtn) fsBtn.classList.remove('fs-no-combo');
+        // A narrow bar (a phone, or a window with its inspector open) has no
+        // middle to spare: everything joins one row on the right, icons only.
+        const header = /** @type {HTMLElement | null} */ (
+            this._rootEl?.querySelector('.stream-header') ?? null
+        );
+        const compact = !!header && header.clientWidth > 0 && header.clientWidth < COMPACT_BAR_PX;
+        if (header) header.classList.toggle('is-compact', compact);
         // Require a REAL on-screen rect: in native fullscreen the header (and its
         // button) is hidden via CSS, so style.display stays '' while the rect
         // collapses to 0. Docking off a 0-rect would slam the card to top-left
@@ -7282,7 +7433,13 @@ export class StreamView {
         );
         if (!fsVisible) fitStreamBrand(brand, null, this._supportBtn);
 
-        if (fsVisible) {
+        if (fsVisible && compact) {
+            // In the row: nothing placed by hand, no combo, no reminder docked.
+            fsBtn.classList.add('fs-no-combo');
+            if (vol) vol.style.left = '';
+            if (mic) mic.style.left = '';
+            fitStreamBrand(brand, rowLimit(header, brand, 12), this._supportBtn);
+        } else if (fsVisible) {
             const gap = 12;
             // The microphone sits right of the speaker, closer to it than the
             // group is to the Fullscreen button: one sound group, two buttons.
@@ -8646,6 +8803,12 @@ export class StreamView {
             this._followFeedCodec(msg.codec);
             return;
         }
+        if (msg.type === 'feedmode') {
+            // The owner's stream, its app shared: watch the shared feed or an
+            // encoder of its own. A boolean, or nothing.
+            if (typeof msg.feed === 'boolean' && this.onFeedMode) this.onFeedMode(msg.feed);
+            return;
+        }
         if (msg.type === 'cursor') {
             // The host's pointer, for us to draw. See _pictureCursor: visible
             // with no image is a real state, not a missing one.
@@ -8808,7 +8971,10 @@ export class StreamView {
         this._hostPresentsFps = cadence.presents > 0 ? cadence.presents : 0;
         if (!this._stepper) {
             if (!this._autostep || this._standby || this._quitting || !this._nativeHost) return;
-            if (!this._immediateRender || this._useWorker || this._framePacer) return;
+            // A canvas that tears or a TV's sink, as before: not a device that
+            // draws on decode only because it runs Android.
+            const onDecode = this._immediateRender && (this._tearing || this._tvSink === true);
+            if (!onDecode || this._useWorker || this._framePacer) return;
             this._stepper = new CadenceStepper({
                 baseFps: this._streamFps,
                 send: (msg) => {
@@ -9772,7 +9938,18 @@ export class StreamView {
         ) {
             return c.rect;
         }
+        // A picture that turned (a host screen rotated) may bring the header
+        // back in a window held upright, or put it away (#83). Later, not from
+        // inside a layout read.
+        const liesDown = (/** @type {number} */ w, /** @type {number} */ h) =>
+            !(w > 0 && h > 0) || w >= h;
+        if (c && liesDown(iw, ih) !== liesDown(c.iw, c.ih)) {
+            queueMicrotask(() => this._syncWinBar());
+        }
 
+        // A new size of picture (the host changed its resolution): its seat
+        // above the controller is measured again before the rect is.
+        if (c && c.el === el && (c.iw !== iw || c.ih !== ih)) this._seatPictureOnTouchPad?.();
         let rect = this._computeMediaRect(el, iw, ih);
         // A rect with no area maps NOTHING: every position is "outside", so no
         // mouse position ever goes out, while clicks still do — the host
@@ -14352,12 +14529,10 @@ export class StreamView {
     /**
      * The session was taken over by another device. Show a 2s cyberpunk
      * "connection terminated" transition, then quit. Guarded so the generic
-     * onClose disconnect path stays silent. In a booth whose streams have
-     * PINs, @p notice says how and by which machine (issue #68).
-     * @param {any} [notice]
+     * onClose disconnect path stays silent.
      */
-    _handleTakeover(notice) {
-        this._handleForcedExit(t('stream.takenOverTitle'), boothTakeoverBody(notice));
+    _handleTakeover() {
+        this._handleForcedExit(t('stream.takenOverTitle'), t('stream.takenOverBody'));
     }
 
     /**
@@ -14377,15 +14552,30 @@ export class StreamView {
      * Anyone else hears it when the host's tray disconnected them (a TV on
      * plain HTTP, a browser): the calm exit of a stream ended on purpose,
      * saying where.
+     *
+     * A stream nobody used for the idle time (@p notice: {reason: 'idle',
+     * idle_minutes}) says so instead, to everyone on it; the owner reads it
+     * in a notice that stays until OK, since nobody was there to see it go.
+     * @param {any} [notice] what the end notice says beyond itself
      */
-    _handleSessionEnded() {
+    _handleSessionEnded(notice) {
+        const idle = idleEndBody(notice);
         if (!this._playerMode) {
             if (this._quitting || this._takenOver || this._manualQuitting || this._standby) return;
+            if (idle) {
+                this._handleCalmExit(t('multiSession.idleTitle'), escapeHtml(idle), () =>
+                    noticeDialog(t('multiSession.idleTitle'), idle),
+                );
+                return;
+            }
             this._handleCalmExit(t('stream.stoppedOnHostTitle'), t('stream.stoppedOnHostBody'));
             return;
         }
         this._sessionEndedByOwner = true;
-        this._handleForcedExit(t('player.endedTitle'), t('player.endedBody'));
+        // The page after it (PlayerJoinView, or a joined device's app list)
+        // says why.
+        this._sessionEndNotice = notice || null;
+        this._handleForcedExit(t('player.endedTitle'), idle || t('player.endedBody'));
     }
 
     /**
@@ -14429,8 +14619,9 @@ export class StreamView {
      * session is already gone, and the backend cleans up the slot on its own).
      * @param {string} title
      * @param {string} body
+     * @param {() => void} [after] once the stream is gone
      */
-    _handleCalmExit(title, body) {
+    _handleCalmExit(title, body, after) {
         this._manualQuitting = true;
         this.connected = false;
         // The relay closes its channels right after the notice: keep that
@@ -14463,7 +14654,10 @@ export class StreamView {
             try {
                 el.classList.add('is-closing');
             } catch (e) {}
-            this._playPowerOff(() => this.quit({ takenOver: true }));
+            this._playPowerOff(() => {
+                this.quit({ takenOver: true });
+                if (after) after();
+            });
         }, 1200);
     }
 
@@ -14520,12 +14714,20 @@ export class StreamView {
     _handleManualQuit(opts = {}) {
         if (this._quitting || this._takenOver || this._manualQuitting) return;
         // With people watching, Stop is two different intentions. Ask which one
-        // before the exit animation starts, not after.
-        if (opts.keepHostSession === undefined && this.hasActiveShare()) {
+        // before the exit animation starts, not after. Not with several devices
+        // on one stream (multi_session_enabled): a Stop there leaves, and the
+        // app stays for whoever is still on it, which the server decides.
+        if (
+            opts.keepHostSession === undefined &&
+            !BackendClient.multiSession &&
+            this.hasActiveShare()
+        ) {
             this._askShareExit();
             return;
         }
         this._manualQuitting = true;
+        // Its own Stop, or a guest's own Leave: the page after it says nothing.
+        this._leftByHand = true;
         this.connected = false;
 
         // Pre-build the apps view in the background during the ~1.8s exit
@@ -15068,6 +15270,7 @@ export class StreamView {
             clearTimeout(this._noVideoTimer);
             this._noVideoTimer = null;
         }
+        this._endPlayWait();
         if (this._overlayEl) {
             this._overlayEl.style.display = 'none';
         }
@@ -15264,17 +15467,22 @@ export class StreamView {
                 if (keepHostSession) quitExtras.keep_host_session = true;
                 if (quitApp) quitExtras.quit_app = true;
                 if (dualFailed) quitExtras.dual_failed = true;
-                await BackendClient.quitApp(this.host.uuid, quitExtras);
+                const answer = await BackendClient.quitApp(this.host.uuid, quitExtras);
                 this.webrtc.close();
                 if (!silent) {
                     await Toast.dismissAll();
+                    // Several devices on one stream: this one only left it, and
+                    // the app keeps running for the others.
+                    const left = leftStreamText(answer);
+                    if (left) Toast.info(left);
                     // Say where the app went: still running, and where to get
                     // back to it — the viewer used to it closing would look for it.
-                    Toast.success(
-                        this.host && this.host.resumableApps && !quitApp
-                            ? t('stream.streamEndAppRunning')
-                            : t('stream.streamEnd'),
-                    );
+                    else
+                        Toast.success(
+                            this.host && this.host.resumableApps && !quitApp
+                                ? t('stream.streamEndAppRunning')
+                                : t('stream.streamEnd'),
+                        );
                 }
             } catch (err) {
                 console.warn('[StreamView] Quit failed:', err);

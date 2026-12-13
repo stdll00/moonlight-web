@@ -169,10 +169,11 @@ add_subdirectory(third_party/moonlight-common-c)
 # fork: each is applied to the submodule's working tree at configure time, once
 # (a patch that already reverses cleanly is left alone). A later patch may rewrite
 # lines an earlier one wrote, and the earlier one then no longer reverses on a tree
-# holding both: REQUIRED_BY names that later patch, and if it reverses, both are in.
+# holding both: REQUIRED_BY names the later patches, and if one of them reverses, the earlier
+# one is in.
 find_package(Git REQUIRED)
 function(mw_apply_patch dir patch)
-    cmake_parse_arguments(PARSE_ARGV 2 ARG "" "REQUIRED_BY" "")
+    cmake_parse_arguments(PARSE_ARGV 2 ARG "" "" "REQUIRED_BY")
     set(patches "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches")
     # The checks below mean something only in the submodule's own repository. A
     # submodule never checked out is a plain folder inside ours: git then reads the
@@ -268,7 +269,7 @@ mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-ice-tcp-passive.patch
                REQUIRED_BY libjuice-ice-mux.patch)
 mw_apply_patch("${CMAKE_CURRENT_SOURCE_DIR}/third_party/libdatachannel"
                libdatachannel-ice-tcp-passive.patch
-               REQUIRED_BY libdatachannel-ice-mux.patch)
+               REQUIRED_BY libdatachannel-ice-mux.patch libdatachannel-ice-credentials.patch)
 # A datagram longer than libjuice's read buffer: Windows reports it as an error,
 # other systems cut it short. With this one libjuice drops it there too.
 mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-udp-long-datagram.patch)
@@ -282,10 +283,21 @@ mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-ice-mux.patch)
 # And the way to it through libdatachannel: rtc::Configuration::iceSharedSockets
 # gives a PeerConnection's agent such sockets, with ICE credentials of its own.
 mw_apply_patch("${CMAKE_CURRENT_SOURCE_DIR}/third_party/libdatachannel"
-               libdatachannel-ice-mux.patch)
+               libdatachannel-ice-mux.patch
+               REQUIRED_BY libdatachannel-ice-credentials.patch)
+# rtc::Configuration::iceUfrag and icePwd: every agent takes the ICE credentials the server draws
+# (mw::ice::newCredentials). A pair that is not valid refuses the connection. After the patch
+# above: it rewrites lines next to those of the two libdatachannel patches above, hence
+# REQUIRED_BY there. It does not apply without them.
+mw_apply_patch("${CMAKE_CURRENT_SOURCE_DIR}/third_party/libdatachannel"
+               libdatachannel-ice-credentials.patch)
 # No socket or pipe of libjuice passes to a process the program starts: created closed at exec,
-# or not inheritable on Windows. Applied last: it touches lines the passive TCP wrote.
+# or not inheritable on Windows. Applied after the passive TCP: it touches lines that one wrote.
 mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-no-inherit.patch)
+# Random bytes from the system alone (arc4random_buf, getrandom, /dev/urandom, BCryptGenRandom).
+# Without a working source no agent is made, and a running agent goes to FAILED and sends
+# nothing more. None of the patches above touches random.c.
+mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-random.patch)
 
 # libdatachannel (WebRTC DataChannel + media). Match the previous .bat flags.
 set(NO_WEBSOCKET ON  CACHE BOOL "" FORCE)
@@ -364,8 +376,8 @@ add_executable(mw-server
     src/server/RestRouter.cpp
     src/server/ShareManager.cpp
     src/server/GuestProfile.cpp
-    src/server/BoothPin.cpp
-    src/server/BoothGate.cpp
+    src/server/MultiSessionPin.cpp
+    src/server/MultiSessionGate.cpp
     src/server/OwnerProof.cpp
     src/server/SessionPool.cpp
     src/server/ServerRestart.cpp
@@ -384,7 +396,7 @@ add_executable(mw-server
     src/server/HostAppLauncher.cpp
     src/server/LauncherDetect.cpp
     src/server/routes/ShareRoutes.cpp
-    src/server/routes/BoothRoutes.cpp
+    src/server/routes/JoinRoutes.cpp
     src/server/routes/SystemRoutes.cpp
     src/server/routes/LogRoutes.cpp
     src/server/routes/ErrorRoutes.cpp
@@ -414,6 +426,11 @@ add_executable(mw-server
     src/common/ChildStdio.cpp
     # A stop by signal quits as the quit route does (Unix), and no worker starts after it.
     src/common/QuitSignals.cpp
+    # The end of the Windows session quits as the quit route does.
+    src/common/SessionEnd.cpp
+    # A restart told by the worker service, to a server no WM_ENDSESSION reaches.
+    src/common/EndingEvent.cpp
+    src/common/ServiceEnding.cpp
     src/network/RendezvousClient.cpp
     src/network/AddressRace.cpp
     src/network/UPNPClient.cpp
@@ -427,6 +444,8 @@ add_executable(mw-server
     src/network/IceMuxTcpCore.cpp
     src/network/IceMuxTcp.cpp
     src/network/IceMuxPorts.cpp
+    src/network/SharedPortsReach.cpp
+    src/network/SharedPortsCheck.cpp
     src/network/Tcp443Guard.cpp
     src/network/Tcp443Demand.cpp
     src/network/AllowedPorts.cpp
@@ -443,6 +462,7 @@ add_executable(mw-server
     src/network/MdnsAdvertiser.cpp
     src/TrayManager.cpp
     src/ViewerNotices.cpp
+    src/HostTranslator.cpp
     src/Autostart.cpp
     src/DisplaySleep.cpp
     src/LatencyFlag.cpp
@@ -862,9 +882,14 @@ if(MW_BUILD_TESTS)
         tests/test_lan_http.cpp
         tests/test_api_csrf.cpp
         tests/test_share_manager.cpp
-        tests/test_booth_pin.cpp
-        tests/test_booth_routes.cpp
-        tests/test_booth_gate.cpp
+        tests/test_multi_session_pin.cpp
+        tests/test_join_routes.cpp
+        tests/test_multi_session_gate.cpp
+        tests/test_multi_session_end.cpp
+        tests/test_multi_session_video.cpp
+        tests/test_shared_stream.cpp
+        tests/test_owner_feed.cpp
+        tests/test_idle_sweep.cpp
         # The guard on the ViGEmBus install notice: header-only pure logic, so
         # it verifies here without a driver, a network or the native module.
         tests/test_gamepad_driver.cpp
@@ -897,16 +922,16 @@ if(MW_BUILD_TESTS)
         # purpose, so the credentials guarding a shareable link are verified on
         # every platform like the rest of the security units.
         src/server/ShareManager.cpp
-        # A booth's stream PINs: when one changes, and the buckets every try is
-        # held to (issue #68). Pure Qt Core, like the share links.
-        src/server/BoothPin.cpp
-        # And the routes around them, driven through the router as the server
-        # registers them.
-        src/server/routes/BoothRoutes.cpp
+        # Several devices on one stream (issue #68): the buckets every try at
+        # multi_session_pin is held to. Pure Qt Core, like the share links.
+        src/server/MultiSessionPin.cpp
+        # And the join route, driven through the router as the server
+        # registers it.
+        src/server/routes/JoinRoutes.cpp
         # The quitting state its join refuses on (common/QuitSignals.h).
         src/common/QuitSignals.cpp
-        # Who may end, replace or join someone else's stream there.
-        src/server/BoothGate.cpp
+        # Who may start, stop or join where someone else streams.
+        src/server/MultiSessionGate.cpp
         src/server/RestRouter.cpp
         src/server/StreamOwner.cpp
         # Which device a seat of its own belongs to: who lists, starts on,

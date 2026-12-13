@@ -24,6 +24,9 @@
 <link rel="alternate" hreflang="en" href="https://moonlightweb.top/privacy.html">
 <link rel="alternate" hreflang="fr" href="https://moonlightweb.top/fr/privacy.html">
 <link rel="alternate" hreflang="de" href="https://moonlightweb.top/de/privacy.html">
+<link rel="alternate" hreflang="ja" href="https://moonlightweb.top/ja/privacy.html">
+<link rel="alternate" hreflang="pt-BR" href="https://moonlightweb.top/pt/privacy.html">
+<link rel="alternate" hreflang="ru" href="https://moonlightweb.top/ru/privacy.html">
 <link rel="alternate" hreflang="zh" href="https://moonlightweb.top/zh/privacy.html">
 <link rel="alternate" hreflang="x-default" href="https://moonlightweb.top/privacy.html">
 <!-- /i18n:alternates -->
@@ -62,7 +65,7 @@
 <body>
 
 <!-- Header written by scripts/website/build-site.mjs -->
-<header id="site-header"><div class="wrap"><a class="brand" href="/fr/"><img src="/assets/icon-192.png" alt="MoonlightWeb logo" width="28" height="28"> MOONLIGHTWEB</a><nav aria-label="Main navigation"><a href="/fr/" data-nav="home">Accueil</a><a href="/fr/guides/" data-nav="guides">Guides</a><a href="/fr/faq.html" data-nav="faq">FAQ</a><a href="/fr/contact.html" data-nav="contact">Contact</a><a href="/fr/server-access/" data-nav="connect">Se connecter</a></nav><div class="hdr-actions"><span class="lang"><select id="lang-select" aria-label="Language" data-umami-event="lang"><option value="en" data-href="/privacy.html">English</option><option value="fr" data-href="/fr/privacy.html" selected>Français</option><option value="de" data-href="/de/privacy.html">Deutsch</option><option value="zh" data-href="/zh/privacy.html" lang="zh">中文</option></select></span><a class="btn btn-primary gh-btn" href="https://github.com/linckosz/moonlight-web" target="_blank" rel="noopener" aria-label="GitHub" data-umami-event="github" data-umami-event-loc="nav">★ <span class="gh-label">GitHub</span></a></div></div></header>
+<header id="site-header"><div class="wrap"><a class="brand" href="/fr/"><img src="/assets/icon-192.png" alt="MoonlightWeb logo" width="28" height="28"> MOONLIGHTWEB</a><nav aria-label="Main navigation"><a href="/fr/" data-nav="home">Accueil</a><a href="/fr/guides/" data-nav="guides">Guides</a><a href="/fr/faq.html" data-nav="faq">FAQ</a><a href="/fr/contact.html" data-nav="contact">Contact</a><a href="/fr/server-access/" data-nav="connect">Se connecter</a></nav><div class="hdr-actions"><span class="lang"><select id="lang-select" aria-label="Language" data-umami-event="lang"><option value="en" data-href="/privacy.html">English</option><option value="fr" data-href="/fr/privacy.html" selected>Français</option><option value="de" data-href="/de/privacy.html">Deutsch</option><option value="ja" data-href="/ja/privacy.html" lang="ja">日本語</option><option value="pt" data-href="/pt/privacy.html">Português (Brasil)</option><option value="ru" data-href="/ru/privacy.html">Русский</option><option value="zh" data-href="/zh/privacy.html" lang="zh">中文</option></select></span><a class="btn btn-primary gh-btn" href="https://github.com/linckosz/moonlight-web" target="_blank" rel="noopener" aria-label="GitHub" data-umami-event="github" data-umami-event-loc="nav">★ <span class="gh-label">GitHub</span></a></div></div></header>
 
 <main>
 <div class="wrap">
@@ -80,7 +83,7 @@
   </ul>
   <p data-i18n="p.noaddr">Aucune adresse n’est stockée. Les comptages vont dans nos propres statistiques, derrière une empreinte qui change chaque jour, et les serveurs qui les reçoivent ne tiennent aucun journal d’accès.</p>
   <p data-i18n-html="p.stop"><strong>Pour l’arrêter</strong>, utilisez <strong>Paramètres › Confidentialité</strong> dans l’application. Le réglage coupe les trois envois d’un coup, s’applique tout de suite et ne peut être modifié que depuis le PC lui-même ; la vérification des mises à jour interroge alors GitHub directement.</p>
-  <p data-i18n-html="p.keys">Dans <code>settings.json</code>, <code>"update_relay_enabled": false</code> envoie plutôt la vérification des mises à jour directement à GitHub, et <code>"session_metrics_enabled": false</code> arrête les comptages et les rapports d’erreur. La variable d’environnement <code>MW_NO_TELEMETRY=1</code> arrête tout, vérification des mises à jour comprise.</p>
+  <p data-i18n-html="p.keys">Dans <code>server.json</code> (<code>settings.json</code> jusqu’à la 0.5.0), <code>"update_relay_enabled": false</code> envoie plutôt la vérification des mises à jour directement à GitHub, et <code>"session_metrics_enabled": false</code> arrête les comptages et les rapports d’erreur. La variable d’environnement <code>MW_NO_TELEMETRY=1</code> arrête tout, vérification des mises à jour comprise.</p>
 
   <h2 data-i18n="h2.internet">Accès Internet</h2>
   <p data-i18n="p.internet.off">L’accès Internet est désactivé tant que le propriétaire ne l’active pas, dans l’installateur ou sur la page d’administration.</p>
@@ -97,7 +100,7 @@
     <li data-i18n-html="li.github"><strong>GitHub</strong> : sauf si <code>MW_NO_TELEMETRY=1</code> est défini, la vérification des mises à jour interroge <code>api.github.com</code> directement, au plus toutes les six heures, chaque fois qu’elle ne passe pas par <code>updates.moonlightweb.top</code>.</li>
     <li data-i18n-html="li.vigem">L’<strong>installateur Windows</strong> télécharge le pilote de manette ViGEmBus depuis la page de version GitHub de son projet quand le PC ne l’a pas déjà. Désinstaller MoonlightWeb laisse le pilote installé.</li>
     <li data-i18n-html="li.location"><strong>Provenance d’une session</strong> : si le propriétaire règle <code>"session_location_enabled": true</code>, l’adresse du visiteur est envoyée à <code>ipwho.is</code> pour que la page d’administration affiche une ville. C’est désactivé par défaut, et les adresses privées ne sont jamais envoyées.</li>
-    <li data-i18n-html="li.site"><strong>Ce site</strong> utilise des statistiques sans cookie, hébergées chez nous. Ses boutons de téléchargement demandent à GitHub, depuis votre navigateur, la dernière version. La page MWSR n’envoie sa mesure que lorsque vous appuyez sur son bouton, sans votre adresse.</li>
+    <li data-i18n-html="li.site"><strong>Ce site</strong> utilise des statistiques sans cookie, hébergées chez nous. Ses boutons de téléchargement se renseignent sur la dernière version auprès du propre serveur de ce site, qui envoie ensuite votre navigateur chercher le fichier sur GitHub. La page MWSR n’envoie sa mesure que lorsque vous appuyez sur son bouton, sans votre adresse.</li>
   </ul>
 
   <p data-i18n-html="p.contact">Des questions : voir la <a href="/fr/contact.html">page de contact</a>.</p>

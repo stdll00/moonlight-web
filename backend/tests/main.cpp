@@ -50,12 +50,16 @@ void run_nv_pairing_signature_tests();
 void run_backend_probe_tests();
 void run_close_when_done_nam_tests();
 void run_viewer_notices_tests();
+void run_host_translator_tests();
 void run_host_os_probe_tests();
+void run_host_address_input_tests();
 void run_send_backlog_tests();
 void run_relay_frame_log_tests();
 void run_ice_priority_tests();
+void run_ice_credentials_tests();
 void run_ice_udp_drop_tests();
 void run_net_classify_tests();
+void run_outer_lan_copy_tests();
 void run_link_addresses_tests();
 void run_audio_path_log_tests();
 void run_packet_marking_tests();
@@ -63,6 +67,8 @@ void run_send_pacer_tests();
 void run_mwsr_zone_block_tests();
 void run_link_loss_tests();
 void run_annexb_filler_tests();
+void run_annexb_nal_tests();
+void run_mdns_self_tests();
 void run_link_freeze_log_tests();
 void run_host_uplink_tests();
 void run_host_upload_cap_tests();
@@ -71,7 +77,7 @@ void run_reference_repairs_tests();
 void run_rxbuf_section_tests();
 void run_capture_key_tests();
 void run_signaling_wait_tests();
-void run_single_session_hosts_tests();
+void run_dual_support_tests();
 void run_stream_ends_tests();
 void run_relay_graph_watch_tests();
 void run_display_away_answer_tests();
@@ -85,6 +91,7 @@ void run_wolf_coop_tests();
 void run_start_choice_tests();
 void run_relaunch_script_tests();
 void run_client_unique_id_tests();
+void run_controller_offset_tests();
 void run_multiseat_tests();
 void run_session_metrics_tests();
 void run_error_reports_tests();
@@ -110,6 +117,7 @@ void run_ice_mux_socket_tests();
 void run_ice_mux_tcp_core_tests();
 void run_ice_mux_tcp_tests();
 void run_ice_mux_ports_tests();
+void run_shared_ports_reach_tests();
 void run_tcp443_guard_tests();
 void run_tcp443_probe_tests();
 void run_tcp443_demand_tests();
@@ -151,6 +159,9 @@ void run_quit_server_tests();
 void run_router_quit_tests();
 void run_quit_signals_tests();
 int run_quit_signals_child(int argc, char** argv);
+void run_session_end_tests();
+int run_session_end_child(int argc, char** argv);
+void run_ending_event_tests();
 int run_quit_server_child(int argc, char** argv);
 int run_owned_child_sleep(int argc, char** argv);
 int run_restart_linger_child(int argc, char** argv);
@@ -204,6 +215,10 @@ int main(int argc, char** argv)
     // The signals' test (test_quit_signals.cpp): the handler as the server installs it.
     if (argc > 1 && std::strcmp(argv[1], "--signal-child") == 0)
         return run_quit_signals_child(argc, argv);
+    // The end of the Windows session (test_session_end.cpp): the window as the
+    // server makes it, told by the test itself.
+    if (argc > 1 && std::strcmp(argv[1], "--session-end-child") == 0)
+        return run_session_end_child(argc, argv);
 
     QCoreApplication app(argc, argv);
     // Keep app data hermetic-ish for any path the units resolve internally.
@@ -251,12 +266,16 @@ int main(int argc, char** argv)
     run_backend_probe_tests();
     run_close_when_done_nam_tests();
     run_viewer_notices_tests();
+    run_host_translator_tests();
     run_host_os_probe_tests();
+    run_host_address_input_tests();
     run_send_backlog_tests();
     run_relay_frame_log_tests();
     run_ice_priority_tests();
+    run_ice_credentials_tests();
     run_ice_udp_drop_tests();
     run_net_classify_tests();
+    run_outer_lan_copy_tests();
     run_link_addresses_tests();
     run_audio_path_log_tests();
     run_packet_marking_tests();
@@ -264,6 +283,8 @@ int main(int argc, char** argv)
     run_mwsr_zone_block_tests();
     run_link_loss_tests();
     run_annexb_filler_tests();
+    run_annexb_nal_tests();
+    run_mdns_self_tests();
     run_link_freeze_log_tests();
     run_host_uplink_tests();
     run_host_upload_cap_tests();
@@ -272,7 +293,7 @@ int main(int argc, char** argv)
     run_rxbuf_section_tests();
     run_capture_key_tests();
     run_signaling_wait_tests();
-    run_single_session_hosts_tests();
+    run_dual_support_tests();
     run_stream_ends_tests();
     run_relay_graph_watch_tests();
     run_display_away_answer_tests();
@@ -286,6 +307,7 @@ int main(int argc, char** argv)
     run_start_choice_tests();
     run_relaunch_script_tests();
     run_client_unique_id_tests();
+    run_controller_offset_tests();
     run_multiseat_tests();
     run_session_metrics_tests();
     run_error_reports_tests();
@@ -310,6 +332,7 @@ int main(int argc, char** argv)
     run_ice_mux_tcp_core_tests();
     run_ice_mux_tcp_tests();
     run_ice_mux_ports_tests();
+    run_shared_ports_reach_tests();
     run_tcp443_guard_tests();
     run_tcp443_probe_tests();
     run_tcp443_demand_tests();
@@ -343,6 +366,8 @@ int main(int argc, char** argv)
     run_quit_server_tests();
     run_router_quit_tests();
     run_quit_signals_tests();
+    run_session_end_tests();
+    run_ending_event_tests();
     run_lan_http_tests();
     run_lan_http_pairing_tests();
     run_connection_history_tests();

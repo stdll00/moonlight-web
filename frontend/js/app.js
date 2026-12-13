@@ -133,6 +133,15 @@ import {
     plainHttpLaunchCodec,
 } from './util/CodecAuto.js';
 import {
+    chainEndKey,
+    hasVideoDecoder,
+    hasWebRtc,
+    launchWithoutWebCodecs,
+    wantsOwnVideo,
+} from './util/NoWebCodecs.js';
+import { usableRung } from './util/RungWalk.js';
+import { NO_LOCAL_CANDIDATE, NO_LOCAL_UDP } from './util/LocalUdp.js';
+import {
     startRefreshRateMonitor,
     currentRefreshMilliHz,
     autoFps,
@@ -179,25 +188,25 @@ import { GuestLadder } from './stream/GuestLadder.js';
 import * as iosAudioUnlock from './audio/iosAudioUnlock.js';
 import { init as i18nInit, applyDOM, t } from './i18n/i18n.js';
 import { escapeHtml } from './util/escapeHtml.js';
-import { showBoothPinDialog } from './ui/BoothPinDialog.js';
-import { boothErrorText } from './ui/BoothText.js';
-
-/** What a host answers a start whose take-over PIN it would not take: asked again. */
-const BOOTH_PIN_REFUSALS = new Set([
-    'booth_pin_invalid',
-    'rate_limited',
-    'owner_proof_required',
-    'owner_proof_refused',
-    'pairing_key_required',
-    'booth_session_required',
-]);
+import { showMultiSessionJoinDialog } from './ui/MultiSessionJoinDialog.js';
+import { joinedEndToast } from './ui/MultiSessionText.js';
+import {
+    backToApps,
+    guestPageAddress,
+    joinedHere,
+    rememberJoin,
+    takeAppsToast,
+} from './util/JoinedSeat.js';
 import { micRequested, micSupported } from './audio/MicUplink.js';
 import {
     HOST_KEY_MISSING,
+    IDENTITY_CHANGED,
     KEY_REFUSED,
+    askPinRebind,
     isBindRefusal,
     noteLocalPrivilege,
     onPlainLoopback,
+    pinRebindAsked,
 } from './util/pairingCrypto.js';
 import {
     startTunnel,
@@ -475,6 +484,11 @@ export const MoonlightApp = {
             await this._initPlayerMode();
             return;
         }
+
+        // Back from a stream this device joined, which ended for everyone
+        // (multi_session_enabled, issue #68): the app list says so once.
+        const joinedEnd = takeAppsToast();
+        if (joinedEnd) Toast.info(joinedEnd);
 
         // iOS: pre-buffer the audio-session unlock element and authorize it on
         // the first user interaction, so the launch-click unlock reliably starts
@@ -934,8 +948,21 @@ export const MoonlightApp = {
                         });
                         return;
                     }
+                    // A device that joined someone else's stream (issue #68) is
+                    // signed in here: back to its app list once the stream
+                    // ended, or once it left, saying so only for the end.
+                    const joined = joinedHere(token);
+                    if (joined && streamView._sessionEndedByOwner) {
+                        backToApps(joinedEndToast(streamView._sessionEndNotice, joined.host));
+                        return;
+                    }
+                    if (joined && streamView._leftByHand) {
+                        backToApps();
+                        return;
+                    }
                     // Back to the join screen: the invitation outlives the stream.
-                    if (streamView._sessionEndedByOwner) view.renderEnded();
+                    if (streamView._sessionEndedByOwner)
+                        view.renderEnded(streamView._sessionEndNotice);
                     else view.refresh();
                 };
                 streamView.onConnectionFailed = async (reason) => {
@@ -1274,7 +1301,7 @@ export const MoonlightApp = {
      *
      * The order is the one AdminView and the share links already use, and for
      * the same reason: two live addresses for one machine is an invitation to
-     * hand out the one that stops working in February 2027. The sub-domain is
+     * hand out the one that stops renewing in January 2027. The sub-domain is
      * only offered while there is nothing better.
      *
      * `remote` says whether the address reaches beyond this LAN — callers use it
@@ -2325,6 +2352,21 @@ export const MoonlightApp = {
     },
 
     /**
+     * An offer named another host identity than the paired one (IDENTITY_CHANGED):
+     * straight to the PIN screen, where the PIN is proved or not sent at all
+     * (BackendClient.validatePin). Nothing of the pairing is let go here, on an
+     * offer's word: a proved PIN replaces it. Once per tab: false when this tab
+     * went there already, on the host machine (no PIN screen) and in a booth (no
+     * PIN taken), and the caller then says so with a toast.
+     */
+    _askPinForIdentity() {
+        if (this._isHostMachine() || BackendClient.adminLocked || pinRebindAsked()) return false;
+        if (!askPinRebind()) return false;
+        this._askPinAgain();
+        return true;
+    },
+
+    /**
      * A transport refused an offer for want of the host's key (HOST_KEY_MISSING).
      * On the LAN the host hands it over to a session it already knows
      * (BackendClient.ensurePairingKey); the same transport then starts again.
@@ -2462,7 +2504,7 @@ export const MoonlightApp = {
             // Sunshine is installed but momentarily unpaired, the hosts page
             // handles pairing itself.
             // ⚠️ An administrator who set `native_host_enabled` to false in
-            // settings.json has `native.possible === false` on purpose, not
+            // server.json has `native.possible === false` on purpose, not
             // because anything is missing. Without this line, that machine —
             // a front end for other hosts, which is exactly what the setting is
             // for — would be shown the first-run wizard at every launch as if
@@ -2823,6 +2865,12 @@ export const MoonlightApp = {
             // said whether this browser is on its network.
             this._udpSkipped = undefined;
             this._udpFailedHere = false;
+            // No UDP candidate of this browser's own on a rung of this launch
+            // (_onTransportFailed): asked again by every launch.
+            this._noLocalUdp = false;
+            // Every rung of this launch that failed signalled no candidate at
+            // all (_onTransportFailed): undefined until one fails.
+            this._noCandidateAtAll = undefined;
         }
 
         // Store host/app for HEVC fallback re-launch
@@ -3127,6 +3175,22 @@ export const MoonlightApp = {
         }
         if ((await this._udpProbe) === false || this._udpSkipped)
             streamingSettings.udp_blocked = true;
+        // No WebCodecs in this browser (a hardened Firefox turns them off): the
+        // DataChannel and WebSocket transports have no decoder to give frames
+        // to. The browser's own WebRTC video first, in H.264 (util/NoWebCodecs.js).
+        // After every codec step above, so none of them turns it back.
+        const codecsHere = {
+            hasVideoDecoder: hasVideoDecoder(),
+            hasWebRtc: hasWebRtc(),
+            plainHttpTv: this._plainHttpTv === true,
+        };
+        if (wantsOwnVideo(codecsHere)) {
+            streamingSettings = launchWithoutWebCodecs(streamingSettings, codecsHere);
+            console.log(
+                '[MW] No WebCodecs in this browser — asking H.264 on its own WebRTC video' +
+                    ` (${streamingSettings.transport_mode})`,
+            );
+        }
         // This browser's own settings leave WebRTC off or relay-only (issue
         // #73): no WebRTC rung can connect. The WebSocket transport needs no
         // WebRTC, but it rides the TLS connection that serves the page, so the
@@ -3290,20 +3354,12 @@ export const MoonlightApp = {
         );
 
         try {
-            // A booth whose streams have PINs (issue #68): this start takes
-            // another device's stream over with its PIN. For this start only:
-            // the settings kept for a relaunch carry neither the PIN nor its
-            // proof, and need neither once the stream is this browser's.
-            const boothFields =
-                opts && opts.boothPin
-                    ? await BackendClient.boothTakeoverFields(host.uuid, opts.boothPin)
-                    : null;
             // Asked once more if the line to the machine drops under it
             // (launchAppKeepingLine): the second press the person would make.
             const result = await BackendClient.launchAppKeepingLine(
                 host.uuid,
                 app.id,
-                boothFields ? { ...streamingSettings, ...boothFields } : streamingSettings,
+                streamingSettings,
             );
             // Log only safe fields — never log the full response as it may contain
             // internal IP info (e.g. sessionUrl exposes Sunshine's LAN address).
@@ -3409,21 +3465,18 @@ export const MoonlightApp = {
                 this.transition('app_list');
                 return;
             }
-            // A booth whose streams have PINs (issue #68): another device
-            // streams this host. Its PIN joins their stream or starts this app
-            // in its place; a PIN this start brought and the host refused is
-            // asked again, with why.
-            const boothCode = err && err.responseBody && err.responseBody.error;
-            const boothAsks = err && err.statusCode === 409 && boothCode === 'booth_pin_required';
-            if (boothAsks || (opts && opts.boothPin && BOOTH_PIN_REFUSALS.has(boothCode))) {
+            // Several devices on one stream (multi_session_enabled, issue #68):
+            // another device streams this host, and nobody's stream is ended
+            // from here. Theirs can be joined.
+            if (
+                err &&
+                err.statusCode === 409 &&
+                err.responseBody &&
+                err.responseBody.error === 'stream_in_use'
+            ) {
                 if (this.hostListView) this.hostListView.clearLaunching();
                 this.transition('app_list');
-                this._showBoothPinPrompt(
-                    host,
-                    app,
-                    boothAsks ? err.responseBody : opts.boothInfo,
-                    boothAsks ? undefined : boothErrorText(err),
-                );
+                this._showJoinPrompt(host, err.responseBody);
                 return;
             }
             // Sunshine couldn't start video capture (503) — usually no awake
@@ -3474,8 +3527,8 @@ export const MoonlightApp = {
                     ? t('launch.timeout')
                     : err && err.statusCode === 409 && err.message === 'somebody_signed_in'
                       ? t('hosts.somebodySignedIn')
-                      : err && err.message === 'booth_owner_only'
-                        ? t('booth.ownerOnly')
+                      : err && err.message === 'not_your_stream'
+                        ? t('multiSession.notYourStream')
                         : err.message || t('launch.failed');
             Toast.error(msg);
             this.transition('app_list');
@@ -3500,42 +3553,34 @@ export const MoonlightApp = {
      * click, so the iOS audio unlock keeps a gesture to hang on to.
      */
     /**
-     * A booth whose streams have PINs (issue #68): @p info's device streams
-     * this host. Its PIN, read at the top of their screen, joins their stream
-     * as a guest, or starts @p app in its place, which ends theirs.
+     * Several devices on one stream (multi_session_enabled, issue #68): @p
+     * info's device streams this host. This one may join their stream, with
+     * the server's PIN when it asks for one; nothing here ends theirs.
      * @param {object} host
-     * @param {object} app
      * @param {{owner?: string, app_id?: number}} info what the host said of their stream
-     * @param {{text: string, lockoutSeconds: number}} [refusal] why a PIN was just refused
      */
-    _showBoothPinPrompt(host, app, info, refusal) {
-        if (document.querySelector('.booth-prompt-overlay')) return;
+    _showJoinPrompt(host, info) {
+        if (document.querySelector('.ms-join-overlay')) return;
         const theirAppId = Number(info && info.app_id) || 0;
         const entry =
             this.hostListView && this.hostListView.appsByHost
                 ? this.hostListView.appsByHost[host.uuid]
                 : null;
         const theirs = ((entry && entry.apps) || []).find((a) => a.id === theirAppId);
-        showBoothPinDialog({
-            hostName: host.displayName || host.name || '',
-            ownerName: (info && typeof info.owner === 'string' && info.owner) || t('booth.someone'),
+        const hostName = host.displayName || host.name || '';
+        showMultiSessionJoinDialog({
+            hostName,
+            ownerName:
+                (info && typeof info.owner === 'string' && info.owner) || t('multiSession.someone'),
             theirApp: theirs ? theirs.name : t('appRunning.unknownApp'),
-            myApp: app.name,
-            initial: refusal,
+            pinRequired: BackendClient.multiSessionPinRequired === true,
             onJoin: async (pin) => {
-                const joined = await BackendClient.boothJoin(host.uuid, theirAppId, pin);
+                const joined = await BackendClient.joinStream(host.uuid, theirAppId, pin);
                 // The guest page of their stream; the seat's cookie is set.
-                if (joined && typeof joined.url === 'string' && joined.url.startsWith('/p/'))
-                    window.location.assign(joined.url);
-            },
-            onStartInstead: (pin) => {
-                if (this.hostListView) this.hostListView.clearLaunching();
-                this.launchApp(host, app, undefined, undefined, {
-                    skipSelfStreamWarn: true,
-                    runningChecked: true,
-                    boothPin: pin,
-                    boothInfo: info,
-                });
+                if (joined && typeof joined.url === 'string' && joined.url.startsWith('/p/')) {
+                    rememberJoin(joined.url, hostName);
+                    window.location.assign(guestPageAddress(joined.url));
+                }
             },
             onCancel: () => {
                 if (this.hostListView) {
@@ -3623,13 +3668,17 @@ export const MoonlightApp = {
             try {
                 await BackendClient.stopHostSession(host.uuid);
             } catch (e) {
-                // A booth whose streams have PINs: another device streams it,
-                // and only their PIN ends it (issue #68).
-                if (e && e.statusCode === 409 && e.responseBody?.error === 'booth_pin_required') {
+                // Several devices on one stream (issue #68): one that joined
+                // it keeps it from being ended for everyone from here.
+                if (e && e.responseBody?.error === 'not_your_stream') {
                     busy = false;
                     cleanup();
                     iosAudioUnlock.release();
-                    this._showBoothPinPrompt(host, app, e.responseBody);
+                    if (this.hostListView) {
+                        this.hostListView.clearLaunching();
+                        this.hostListView.start();
+                    }
+                    Toast.error(t('multiSession.stopSessionRefused'));
                     return;
                 }
                 console.error('[MW] Quitting the running app failed:', e);
@@ -4279,7 +4328,7 @@ export const MoonlightApp = {
                 setStreamLimits(data);
                 this._debugBuild = isDebugBuild(data);
                 // Keyboard mapping, experimental: only where the host's
-                // settings.json says "keyboard_mapping": true.
+                // server.json says "keyboard_mapping": true.
                 this._keyboardMappingOn = !!data && data.keyboard_mapping === true;
                 this._streamLimitsRead = true;
                 const lan = data && data.viewer_lan === true;
@@ -4620,6 +4669,9 @@ export const MoonlightApp = {
         // onLinkStall: nothing came over the link for a moment → ask the host
         // at once whether the worker crashed (_onLiveLinkStall).
         sv.onLinkStall = () => this._onLiveLinkStall(sv);
+        // onFeedMode: the host's word, while this app is shared, on which
+        // stream to watch (_onFeedMode).
+        sv.onFeedMode = (feed) => this._onFeedMode(feed);
         // onCongestion: sustained congestion detected mid-stream → relaunch with
         // a degraded session-only profile (bitrate −30% steps, resolution rungs,
         // media transport, 60 fps cap). See _onStreamCongested().
@@ -5022,6 +5074,20 @@ export const MoonlightApp = {
     },
 
     /**
+     * Whether this browser can only show the MediaTrack rungs' picture: the
+     * same question the launch asks when it chooses its own WebRTC video
+     * (util/NoWebCodecs.js). A TV on plain HTTP is not asked, its chain is
+     * MediaTrack only already.
+     */
+    _mediaRungsOnly() {
+        return wantsOwnVideo({
+            hasVideoDecoder: hasVideoDecoder(),
+            hasWebRtc: hasWebRtc(),
+            plainHttpTv: this._plainHttpTv === true,
+        });
+    },
+
+    /**
      * A transport failed to establish a connection. If there is a next entry in
      * the priority chain, relaunch with it (warning toast). Otherwise show a
      * final error and return to the apps view.
@@ -5090,7 +5156,10 @@ export const MoonlightApp = {
                 // phone whose UDP path is blocked needs. Walk on instead, but
                 // without granting another launch retry: one attempt per rung,
                 // so a genuinely wedged host still costs seconds, not minutes.
-                const nextRung = cur + 1;
+                const nextRung = usableRung(chain, cur + 1, {
+                    mediaOnly: this._mediaRungsOnly(),
+                    noUdp: this._noLocalUdp === true,
+                });
                 if (!exhausted && this._firstTransportRetried && nextRung < chain.length) {
                     console.warn(
                         `[MW] Launch failed on ${chain[cur]} after a transport failure —` +
@@ -5142,6 +5211,16 @@ export const MoonlightApp = {
                 this._askHostKeyThenRelaunch(cur);
                 return;
             }
+            // The offer names another host identity: the PIN screen, once per tab.
+            if (reason === IDENTITY_CHANGED) {
+                console.error(
+                    `[MW] ${chain[cur] || '?'}: the host presents another identity` +
+                        ' — ending the launch, no fallback transport',
+                );
+                this._endAfterFailedLaunch();
+                if (!this._askPinForIdentity()) this._showKeyRefused('login.identityChanged');
+                return;
+            }
             console.error(
                 `[MW] ${chain[cur] || '?'}: ` +
                     (hostRefusedUs
@@ -5180,7 +5259,17 @@ export const MoonlightApp = {
         // A UDP rung that its path failed: remembered for this host once a
         // later rung shows the stream (_noteRungCarried).
         if (/-udp$/.test(chain[cur] || '') && pathFailure(reason)) this._udpFailedHere = true;
-        if (cur === 0 && iceTimedOut) this._firstTransportRetried = true;
+        // This browser signalled no UDP candidate of its own (util/LocalUdp.js):
+        // no "-udp" rung of this launch can pair, the retry included. Kept for
+        // this launch only and never written to UdpMemory: the next launch
+        // asks again.
+        // No candidate at all is no UDP one either. Whether every failed rung
+        // of this launch had none picks the words at the end of the chain.
+        const noLocalCandidate = reason === NO_LOCAL_CANDIDATE;
+        this._noCandidateAtAll = this._noCandidateAtAll !== false && noLocalCandidate;
+        const noLocalUdp = reason === NO_LOCAL_UDP || noLocalCandidate;
+        if (noLocalUdp) this._noLocalUdp = true;
+        if (cur === 0 && (iceTimedOut || noLocalUdp)) this._firstTransportRetried = true;
         if (cur === 0 && !this._firstTransportRetried && !decoderFail && !iceTimedOut) {
             this._firstTransportRetried = true;
             console.warn(`[MW] Transport ${chain[0]} failed (${reason}) — retrying once (silent)`);
@@ -5188,13 +5277,15 @@ export const MoonlightApp = {
             return;
         }
 
-        let next = cur + 1;
         // On a decode-capability failure, skip every other WebCodecs-based
         // transport (webrtc-dc-*, wss) and jump straight to a native-media one
-        // (<video> RTP decodes via the browser's regular media stack).
-        if (decoderFail) {
-            while (next < chain.length && !chain[next].startsWith('webrtc-media')) next++;
-        }
+        // (<video> RTP decodes via the browser's regular media stack). A
+        // browser with no VideoDecoder at all does the same from its first
+        // failure on: those rungs cannot show it a picture.
+        const next = usableRung(chain, cur + 1, {
+            mediaOnly: decoderFail || this._mediaRungsOnly(),
+            noUdp: this._noLocalUdp === true,
+        });
         if (next < chain.length) {
             console.warn(`[MW] Transport ${chain[cur]} failed (${reason}) — trying ${chain[next]}`);
             Toast.warning(
@@ -5208,7 +5299,16 @@ export const MoonlightApp = {
             console.error(
                 `[MW] All transports failed (last: ${chain[cur] || '?'}, reason: ${reason})`,
             );
-            Toast.error(t('transport.allFailed'));
+            // A decoder that showed nothing, with no MediaTrack transport in
+            // this launch: the browser's words, not the network's. No
+            // candidate of the browser's on any rung: its words too.
+            Toast.error(
+                t(
+                    chainEndKey(reason, chain, cur, {
+                        noCandidate: this._noCandidateAtAll === true,
+                    }),
+                ),
+            );
             // quit() fires onQuit → _onStreamingQuit, which handles navigation
             // back to the apps view. silent: suppress the "Stream end" toast.
             this._endAfterFailedLaunch();
@@ -5648,10 +5748,35 @@ export const MoonlightApp = {
         else this._relaunchTransport(relaunchIndex);
     },
 
-    async _seamlessRelaunch(relaunchIndex) {
+    /**
+     * The host, while this app has guests on its shared stream, says which
+     * stream the owner watches: the one encode its guests watch (true), or an
+     * encoder of its own (false), 30 s after the last guest. The usual seamless
+     * switch, with no cut: the new leg takes over on its first picture. Not a
+     * quality change, so a share does not pin it; and one that fails leaves
+     * the live stream as it is — the host asks again later.
+     * @param {boolean} feed
+     */
+    _onFeedMode(feed) {
+        const live = this.streamView;
+        if (!live || !live._firstFrameRendered) return;
+        if (feed === (live._fedLeg === true)) return;
+        if (this._standbyView || this._standbyLaunching) return;
+        if (this._plainHttpTv || this._dualSupported === false) return;
+        console.log('[MW] The host asks for the', feed ? 'shared feed' : 'own encoder');
+        this._seamlessRelaunch(this._transportIndex || 0, { feedSwitch: true });
+    },
+
+    /**
+     * @param {number} relaunchIndex
+     * @param {{feedSwitch?: boolean}} [opts] feedSwitch: asked by the host
+     *   (_onFeedMode); a failure keeps the live stream, never relaunches it.
+     */
+    async _seamlessRelaunch(relaunchIndex, opts = {}) {
+        const feedSwitch = opts.feedSwitch === true;
         const host = this._lastStreamHost;
         const app = this._lastStreamApp;
-        if (!host || !app) return this._relaunchTransport(relaunchIndex);
+        if (!host || !app) return feedSwitch ? undefined : this._relaunchTransport(relaunchIndex);
 
         // Ping-pong: the standby always takes the slot the live stream is NOT on.
         const standbySlot = this._activeSlot === 0 ? 1 : 0;
@@ -5676,10 +5801,19 @@ export const MoonlightApp = {
             this._standbyLaunching = false;
             if (isCertificateChanged(err)) return this._onTransportFailed(CERTIFICATE_CHANGED);
             if (isLaunchKeyRefusal(err)) return this._onTransportFailed(KEY_REFUSED);
+            if (feedSwitch) {
+                console.warn('[MW] Feed switch: the standby launch failed — the stream stays', err);
+                return;
+            }
             console.warn('[MW] Standby launch failed — legacy relaunch:', err);
             return this._relaunchTransport(relaunchIndex);
         }
         this._standbyLaunching = false;
+        if (feedSwitch && result.status !== 'streaming') {
+            // Says nothing about two sessions: the stream stays as it is.
+            console.warn('[MW] Feed switch: no standby (' + result.status + ') — the stream stays');
+            return;
+        }
         if (result.status === 'dual_unavailable') {
             // Capability probe answered: this host cannot host a second
             // concurrent session — remember it and use the legacy path.
@@ -5701,6 +5835,10 @@ export const MoonlightApp = {
             slotUniqueId: standbyUid,
         });
         sv._suppressShortcutsSlide = true;
+        // Which stream this leg shows, as the host answered (a boolean).
+        sv._fedLeg = result.fed === true;
+        // A host's feed switch: its failure keeps the host's two sessions.
+        sv._feedSwitch = feedSwitch;
         this._standbyView = sv;
         this._standbyResult = result;
         sv.onFirstFrame = () => this._promoteStandby();
@@ -5742,6 +5880,13 @@ export const MoonlightApp = {
         if (crashed) {
             console.warn('[MW] The standby stream worker crashed — the host keeps two sessions');
             this._abortStandby(reason + ' (worker crashed)');
+            return;
+        }
+        if (sv._feedSwitch) {
+            // On the shared feed, or leaving it: that says nothing of the
+            // host's two sessions, and the host asks again later.
+            console.warn('[MW] Feed switch: the standby showed no picture — the stream stays');
+            this._abortStandby(reason + ' (feed switch)');
             return;
         }
         this._dualSupported = false;

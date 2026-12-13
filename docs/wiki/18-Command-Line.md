@@ -10,13 +10,13 @@
 
 ## 18.1 Run options
 
-| Option | Effect | `settings.json` |
+| Option | Effect | `server.json` |
 |---|---|---|
-| `--http-port <port>` | HTTP listener port (it redirects to HTTPS, except for a reverse proxy on this machine or the local network that reports HTTPS: see `http_port`). `--port` is its older name and still works. Default `80`, `48080` with `--dev`. | `http_port` (the option wins) |
-| `--https-port <port>` | HTTPS listener port. Default `443`, `48443` with `--dev`. The operator commands (`--status`, `--new-pin`, …) use it to reach the running instance. | `https_port` (the option wins) |
+| `--http-port <port>` | HTTP listener port (it redirects to HTTPS, except for a reverse proxy on this machine or the local network that reports HTTPS: see `http_port`). `--port` is its older name and still works. Default `80`, `48080` with `--dev`. | `http_port` (the option wins, for that run only: it is not written to the file) |
+| `--https-port <port>` | HTTPS listener port. Default `443`, `48443` with `--dev`. The operator commands (`--status`, `--new-pin`, …) use it to reach the running instance. | `https_port` (the option wins, for that run only: it is not written to the file) |
 | `--ws-port <port>` | Base of the WebRTC signaling ports. Default `48001`, `48501` with `--dev`. The control channel and the per-slot worker ports are counted from it. | — |
 | `--log <path>` | Write the log to this file instead of the default log folder. Read before anything else, so the first line lands there. | — |
-| `--config <path>` | Read and write the settings from this file instead of `settings.json` in the data folder. Created if absent. | the whole file |
+| `--config <path>` | Read and write the settings from this file instead of `server.json` in the data folder. The file must exist: an empty one starts from the defaults. | the whole file |
 | `--dev` | An isolated development instance: its own data folder (`…-dev`), its own ports (HTTP `48080`, HTTPS `48443`, signaling `48501`, its slots' signaling ports at 48598-48645, past both editions' stream blocks; its own stream block 48574-48597 and media pool 46200-46231), no single-instance lock, so it runs beside an installed server. | — |
 | `--debug` | Debug mode for this run: the options of a debug build, the browsers' whole console sent to the client log, and the verbose logs ([§3.8](03-Backend.md#38-diagnostics-debug-mode-verbose-logs-the-logs-archive)). | `debug_mode` (either turns it on) |
 | `--verbose` | Verbose logs alone for this run, without the debug options: DEBUG lines, libdatachannel and Qt network diagnostics, the browsers' pipeline diagnostics. | `debug_mode` (which brings them too) |
@@ -27,7 +27,7 @@
 
 Each one talks to the running server and exits: `0` when it was done, `1` otherwise (no server running, a refused value, a refused request).
 
-| Command | Effect | `settings.json` |
+| Command | Effect | `server.json` |
 |---|---|---|
 | `--status` | Prints the server's local and LAN URLs, the remote entry link and whether its line is up, the access PIN, the Sunshine state, and while Internet Access is off whether a UPnP router answered. | — (read only) |
 | `--new-pin` | Issues a new access PIN for a remote browser and prints it. Sessions already signed in stay signed in. | — |

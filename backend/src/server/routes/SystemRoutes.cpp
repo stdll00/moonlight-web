@@ -21,6 +21,7 @@
 
 #include "server/HttpServer.h"
 #include "server/InternetAccessOff.h"
+#include "server/MultiSessionVideo.h"
 #include "server/RestRouter.h"
 #include "server/AppSettings.h"
 #include "common/DetachedProcess.h"
@@ -35,6 +36,7 @@
 #include "network/InternetAccessManager.h"
 #include "network/RouterHoles.h"
 #include "network/RouterPortAllocator.h"
+#include "network/SharedPortsCheck.h"
 #include "network/Tcp443Guard.h"
 #include "backend/ComputerManager.h"
 #include "backend/GamepadDriver.h"
@@ -593,7 +595,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
                 // ⚠️ `native_host_enabled` is deliberately NOT accepted here,
                 // nor anywhere else the application can reach. It is true on
                 // every install and is turned off only by an administrator
-                // editing settings.json — documented in the wiki, mentioned
+                // editing server.json — documented in the wiki, mentioned
                 // nowhere in the app or the installer. A route that wrote it
                 // would be the first step towards a control that asks every
                 // user a question almost none of them has a reason to answer.
@@ -718,7 +720,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
     server.router()->get("/api/native/status", [&appSettings](const HttpRequest& req) {
         const bool local = req.isLocal && !req.viaTunnel;
 
-        // Switched off in settings.json: the honest answer is "not offered",
+        // Switched off in server.json: the honest answer is "not offered",
         // and nothing below it applies — there is no probe to report, and the
         // machine's hardware is none of the caller's business when the engine
         // is not on offer in the first place.
@@ -729,7 +731,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             off["reason"] = QStringLiteral("Disabled");
             if (local)
                 off["diagnostic"] =
-                    QStringLiteral("disabled by native_host_enabled in settings.json");
+                    QStringLiteral("disabled by native_host_enabled in server.json");
             return HttpResponse::json(off);
         }
 
@@ -1142,7 +1144,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         // make: whether to show the box at all (a desktop session with a
         // login-item mechanism — never under a service supervisor), and
         // whether it is ticked. The second is read from the OS, not from
-        // settings.json: the installer, the tray and the user's own hands
+        // server.json: the installer, the tray and the user's own hands
         // all write the same login item, and the box must agree with them.
         obj["autostart_supported"] = Autostart::isSupported();
         obj["autostart_enabled"] = Autostart::isSupported() && Autostart::isLoginItemInstalled();
@@ -1162,7 +1164,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         obj["verbose_logs"] = mw::run::verbose();
         obj["verbose_logs_cli"] = mw::run::verboseFromCli();
         // How long a remembered device stays signed in (issue #60): the value in
-        // force, set in settings.json only, and the one the owner acknowledged.
+        // force, set in server.json only, and the one the owner acknowledged.
         // The page warns above the default until both are the same.
         obj["remember_me_days"] = authManager.rememberMeDays();
         obj["remember_me_days_default"] = AppSettings::kRememberMeDaysDefault;
@@ -1177,6 +1179,46 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         // A restart that applies the box waits for the streams and pairings.
         obj["restart_pending"] =
             SharedPortsRestart::shared() && SharedPortsRestart::shared()->pending();
+        // How far the shared ports reach from outside (network/SharedPortsCheck.h),
+        // while they are in use: a word, whether a question is under way, and
+        // how long until the page may ask again. For the admin alone; no
+        // address and no outside port.
+        if (req.isLocal) {
+            if (const SharedPortsCheck* check = SharedPortsCheck::shared()) {
+                obj["shared_ports_reach"] =
+                    QLatin1String(mw::icemux::reach::name(check->verdict()));
+                obj["shared_ports_reach_checking"] = check->checking();
+                obj["shared_ports_reach_next_s"] = check->secondsBeforeNext();
+            }
+        }
+        return HttpResponse::json(obj);
+    });
+
+    // "Check again", under "One shared port for streams": the server asks the
+    // STUN server of server.json once more through each shared port. The admin
+    // alone (a POST: the admin key, the guard against a cross-site request),
+    // once a minute at most for the whole server, nothing when it runs on the
+    // LAN only. The request names nothing: what is asked, and whom, is the
+    // server's own (network/SharedPortsCheck.h).
+    server.router()->post("/api/admin/shared-ports/check", [](const HttpRequest& req) {
+        if (!req.isLocal)
+            return HttpResponse::error(403, "Only the administrator can check the shared ports");
+        SharedPortsCheck* check = SharedPortsCheck::shared();
+        if (!check) return HttpResponse::error(409, "shared_ports_off");
+        QJsonObject obj;
+        switch (check->ask(SharedPortsCheck::Why::AdminPage)) {
+        case SharedPortsCheck::Asked::Started:
+        case SharedPortsCheck::Asked::Busy: obj["status"] = QStringLiteral("checking"); break;
+        case SharedPortsCheck::Asked::TooSoon:
+            obj["status"] = QStringLiteral("too_soon");
+            obj["retry_after_s"] = check->secondsBeforeNext();
+            return HttpResponse::json(obj, 429);
+        case SharedPortsCheck::Asked::LanOnly: obj["status"] = QStringLiteral("lan_only"); break;
+        case SharedPortsCheck::Asked::NoServer: return HttpResponse::error(409, "no_stun_server");
+        }
+        obj["shared_ports_reach"] = QLatin1String(mw::icemux::reach::name(check->verdict()));
+        obj["shared_ports_reach_checking"] = check->checking();
+        obj["shared_ports_reach_next_s"] = check->secondsBeforeNext();
         return HttpResponse::json(obj);
     });
 
@@ -1413,7 +1455,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         obj["viewer_lan"] = viewerOnLan ? viewerOnLan(req) : false;
 
         // Normalise "auto" → "hevc" (the old "auto" default is replaced by explicit HEVC).
-        // Existing settings.json entries with "video_codec":"auto" are migrated on read.
+        // Existing server.json entries with "video_codec":"auto" are migrated on read.
         VideoCodec codec = appSettings.videoCodec();
         QString codecStr = AppSettings::videoCodecToString(codec);
         if (codecStr == "auto") codecStr = "hevc";
@@ -1455,6 +1497,13 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             obj["max_allowed_stream_width"] = limits.width;
             obj["max_allowed_stream_height"] = limits.height;
         }
+        // With several devices on the stream (multi_session_enabled), the
+        // video every device streams, the server's (MultiSessionVideo.h):
+        // Settings shows it in place of the device's own choices, under the
+        // ceilings above. Absent when the key is off.
+        if (req.multiSession)
+            obj["multi_session_video"] =
+                MultiSessionVideo::toJson(MultiSessionVideo::fixed(appSettings.readAll()));
         obj["hdr_enabled"] = appSettings.hdrEnabled();
         obj["mute_host_audio"] = appSettings.muteHostAudio();
         // Whether this host takes a viewer's microphone (issue #69): Settings
@@ -1468,10 +1517,10 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         // Audio time-stretch (WSOLA) — file-only setting, default false.
         obj["audio_time_stretch"] = appSettings.audioTimeStretch();
         // Experimental keyboard mapping — file-only, default false: the browser
-        // shows its button only when the owner wrote true in settings.json.
+        // shows its button only when the owner wrote true in server.json.
         obj["keyboard_mapping"] = appSettings.keyboardMapping();
         // Click-to-photon latency flag: read-only here. It has no switch in the
-        // UI and no write route — it is armed by hand in settings.json and read
+        // UI and no write route — it is armed by hand in server.json and read
         // at startup, because it paints a tricolour band on the host's screen at
         // every click.
         //

@@ -14,13 +14,18 @@
 
 #include <QDateTime>
 #include <QFile>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QList>
 #include <QObject>
 #include <QStandardPaths>
 #include <QString>
 #include <QVector>
+
+#include <type_traits>
+#include <utility>
 
 namespace {
 
@@ -654,66 +659,68 @@ void test_share_is_bound_to_its_host()
     delete restarted;
 }
 
+/// Whether ShareManager still has a way to set the guests' picture height.
+template <typename T, typename = void> struct HasFeedHeightSetter : std::false_type
+{};
+template <typename T>
+struct HasFeedHeightSetter<T, std::void_t<decltype(std::declval<T&>().setFeedHeight(1440))>>
+    : std::true_type
+{};
+
 void test_guests_picture_height()
 {
-    SECTION("share: one picture height for every guest, the owner's pick, kept");
+    SECTION("share: the guests' picture is always Auto, with nothing to set it");
+    static_assert(!HasFeedHeightSetter<ShareManager>::value,
+                  "the guests' picture height has no setter");
     ShareManager* mgr = freshManager();
-    // Auto, the default (issue #67, I67-défaut A).
     CHECK_EQ(mgr->feedHeight(), ShareManager::kFeedAuto);
-
-    QVector<int> told;
-    QObject::connect(mgr, &ShareManager::feedHeightChanged, [&told](int h) { told.append(h); });
-    // Only the heights the board offers: it arrives from a browser.
-    CHECK(!mgr->setFeedHeight(2160));
-    CHECK(!mgr->setFeedHeight(-1));
-    CHECK(!mgr->setFeedHeight(1081));
-    CHECK_EQ(mgr->feedHeight(), ShareManager::kFeedAuto);
-    CHECK(mgr->setFeedHeight(ShareManager::kFeedAuto)); // the same: nothing to rebuild
-    CHECK(told.isEmpty());
-    CHECK(mgr->setFeedHeight(720));
-    CHECK_EQ(mgr->feedHeight(), 720);
-    CHECK_EQ(told.size(), 1);
-    CHECK_EQ(told.value(0), 720);
+    CHECK(mgr->setName(kSlot, QStringLiteral("Den"))); // anything that saves
     delete mgr;
 
-    // The owner's pick outlives a restart, like the rows' own labels.
+    // What it writes reads as Auto to a build from before, too.
+    const QString path = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
+                         QStringLiteral("/share.json");
+    QFile f(path);
+    CHECK(f.open(QIODevice::ReadOnly));
+    const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+    f.close();
+    CHECK_EQ(root.value(QStringLiteral("feedAuto")).toBool(false), true);
+    CHECK_EQ(root.value(QStringLiteral("feedHeight")).toInt(), 1080);
+
     auto* restarted = new ShareManager();
-    CHECK_EQ(restarted->feedHeight(), 720);
-    // Auto too, and a 1080 picked by hand stays 1080.
-    CHECK(restarted->setFeedHeight(ShareManager::kFeedAuto));
-    delete restarted;
-    restarted = new ShareManager();
     CHECK_EQ(restarted->feedHeight(), ShareManager::kFeedAuto);
-    CHECK(restarted->setFeedHeight(1080));
-    delete restarted;
-    restarted = new ShareManager();
-    CHECK_EQ(restarted->feedHeight(), 1080);
     delete restarted;
 }
 
-void test_guests_picture_height_from_before_auto()
+void test_guests_picture_height_from_any_file()
 {
-    SECTION("share: a file from before Auto keeps 720 and 1440, and its 1080 is Auto");
+    SECTION("share: any feedHeight a file holds, valid or not, reads as Auto");
     const QString path = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
                          QStringLiteral("/share.json");
-    const auto written = [&path](int height) {
+    const auto written = [&path](const QJsonObject& extra) {
+        QJsonObject root{{QStringLiteral("slots"), QJsonArray()}};
+        for (auto it = extra.begin(); it != extra.end(); ++it)
+            root.insert(it.key(), it.value());
         QFile f(path);
         if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-        f.write(QJsonDocument(QJsonObject{{QStringLiteral("slots"), QJsonArray()},
-                                          {QStringLiteral("feedHeight"), height}})
-                    .toJson());
+        f.write(QJsonDocument(root).toJson());
         return true;
     };
-    for (const int h : {720, 1440}) {
-        CHECK(written(h));
-        auto* mgr = new ShareManager();
-        CHECK_EQ(mgr->feedHeight(), h);
-        delete mgr;
-    }
-    // 1080 was written whether the owner picked it or never touched the
-    // choice: the new default it is.
-    for (const int h : {1080, 2160, 0}) {
-        CHECK(written(h));
+    const QList<QJsonObject> files{
+        {{QStringLiteral("feedHeight"), 720}},
+        {{QStringLiteral("feedHeight"), 1440}},
+        {{QStringLiteral("feedHeight"), 1440}, {QStringLiteral("feedAuto"), false}},
+        {{QStringLiteral("feedHeight"), 1080}},
+        {{QStringLiteral("feedHeight"), 2160}},
+        {{QStringLiteral("feedHeight"), -1}},
+        {{QStringLiteral("feedHeight"), 1e12}},
+        {{QStringLiteral("feedHeight"), QStringLiteral("1440")}},
+        {{QStringLiteral("feedHeight"), QJsonArray{1440}}},
+        {{QStringLiteral("feedAuto"), QStringLiteral("no")}},
+        {},
+    };
+    for (const QJsonObject& extra : files) {
+        CHECK(written(extra));
         auto* mgr = new ShareManager();
         CHECK_EQ(mgr->feedHeight(), ShareManager::kFeedAuto);
         delete mgr;
@@ -889,7 +896,8 @@ void test_a_booth_join_is_bound_at_once()
     gamer.gamepad = true;
     gamer.hid = true;
 
-    CHECK_EQ(mgr->freeSlot(), kSlot);
+    // A join is offered the highest free seat, above the invitation rows.
+    CHECK_EQ(mgr->freeSlot(), ShareManager::kLastSlot);
     QString token, cookie;
     CHECK(mgr->activateBound(kSlot, kHost, kApp, viewer, QStringLiteral("LAPTOP-SAM"),
                              QStringLiteral("Mozilla/5.0 (Windows NT 10.0)"), token, cookie));
@@ -925,8 +933,8 @@ void test_a_booth_join_is_bound_at_once()
     CHECK(mgr->isBooth(kSlot));
     CHECK_EQ(mgr->slotForCookie(cookie), kSlot);
 
-    // The next join takes the next free row; a taken row is never replaced.
-    CHECK_EQ(mgr->freeSlot(), kSlot + 1);
+    // A taken row is never replaced.
+    CHECK_EQ(mgr->freeSlot(), ShareManager::kLastSlot);
     QString t2, c2;
     CHECK(!mgr->activateBound(kSlot, kHost, kApp, gamer, QStringLiteral("IPAD-ALEX"), QString(), t2,
                               c2));
@@ -961,6 +969,80 @@ void test_a_booth_join_is_bound_at_once()
     CHECK_EQ(mgr->slotForCookie(cookie), -1);
     CHECK_EQ(mgr->slotForToken(token), -1);
     CHECK(!mgr->isBooth(kSlot));
+
+    mgr->deactivateAll(ShareManager::EndReason::OwnerStop);
+    delete mgr;
+}
+
+void test_joins_fill_the_seats_above_the_invitation_rows()
+{
+    SECTION("share: four invitation rows; joins take the highest free seat first");
+    CHECK_EQ(ShareManager::kLastInviteSlot, ShareManager::kFirstSlot + 3);
+    CHECK(ShareManager::kLastInviteSlot < ShareManager::kLastSlot);
+    CHECK(ShareManager::isInviteSlot(ShareManager::kFirstSlot));
+    CHECK(ShareManager::isInviteSlot(ShareManager::kLastInviteSlot));
+    CHECK(!ShareManager::isInviteSlot(ShareManager::kLastInviteSlot + 1));
+    CHECK(!ShareManager::isInviteSlot(ShareManager::kFirstSlot - 1));
+
+    ShareManager* mgr = freshManager();
+    // The board lists its four rows, and nothing above them while empty.
+    int listed = 0;
+    for (const ShareManager::SlotStatus& row : mgr->status())
+        if (ShareManager::onBoard(row)) ++listed;
+    CHECK_EQ(listed, ShareManager::kInviteSlotCount);
+    CHECK(mgr->boardRow(ShareManager::kFirstSlot));
+    CHECK(!mgr->boardRow(ShareManager::kLastSlot));
+    CHECK(!mgr->boardRow(0));
+    CHECK(!mgr->boardRow(ShareManager::kLastSlot + 1));
+
+    // The board opens its own rows only.
+    QString t, p;
+    ShareManager::SlotStatus st;
+    CHECK(!mgr->activate(ShareManager::kLastInviteSlot + 1, kHost, kApp, kTtl, t, p, st));
+    CHECK(!mgr->activate(ShareManager::kLastSlot, kHost, kApp, kTtl, t, p, st));
+    CHECK(mgr->activate(ShareManager::kLastInviteSlot, kHost, kApp, kTtl, t, p, st));
+
+    // Joins: the seats above the rows first, from the top, then the rows
+    // left free, from the top too; never the one the board opened.
+    ShareManager::Permissions viewer;
+    QList<int> taken;
+    for (int slot = mgr->freeSlot(); slot >= 0; slot = mgr->freeSlot()) {
+        QString tok, cookie;
+        CHECK(mgr->activateBound(slot, kHost, kApp, viewer, QStringLiteral("X"), QString(), tok,
+                                 cookie));
+        taken.append(slot);
+    }
+    QList<int> expected;
+    for (int slot = ShareManager::kLastSlot; slot >= ShareManager::kFirstSlot; --slot)
+        if (slot != ShareManager::kLastInviteSlot) expected.append(slot);
+    CHECK(taken == expected);
+    CHECK(!mgr->isBooth(ShareManager::kLastInviteSlot));
+
+    // A joined device on an invitation row keeps it: the board can neither
+    // open the row again over it nor give its seat a deadline.
+    const int joinedRow = ShareManager::kFirstSlot;
+    CHECK(mgr->isBooth(joinedRow));
+    CHECK(!mgr->activate(joinedRow, kHost, kApp, kTtl, t, p, st));
+    CHECK(mgr->isBooth(joinedRow));
+    CHECK(mgr->state(joinedRow) == ShareManager::State::Binded);
+    CHECK(!mgr->setTtl(joinedRow, kTtl));
+    CHECK_EQ(mgr->expiresAt(joinedRow), qint64(0));
+    CHECK_EQ(mgr->ttlSecs(joinedRow), qint64(0));
+    // The invitation the board opened beside it still takes both.
+    CHECK(mgr->setTtl(ShareManager::kLastInviteSlot, kTtl));
+
+    // Still every slot in status(); the board lists them all now, the seats
+    // above its rows while a joined device holds them.
+    CHECK_EQ(mgr->status().size(), ShareManager::kSlotCount);
+    listed = 0;
+    for (const ShareManager::SlotStatus& row : mgr->status())
+        if (ShareManager::onBoard(row)) ++listed;
+    CHECK_EQ(listed, ShareManager::kSlotCount);
+    CHECK(mgr->boardRow(ShareManager::kLastSlot));
+    // Once its device has left, a seat above the rows is off the board again.
+    mgr->deactivate(ShareManager::kLastSlot, ShareManager::EndReason::GuestLeft);
+    CHECK(!mgr->boardRow(ShareManager::kLastSlot));
+    CHECK(!ShareManager::onBoard(mgr->status().last()));
 
     mgr->deactivateAll(ShareManager::EndReason::OwnerStop);
     delete mgr;
@@ -1021,6 +1103,96 @@ void test_a_booth_guests_level_is_not_the_rows()
 
 } // namespace
 
+void test_the_streams_end_sends_a_joined_device_back()
+{
+    SECTION("share: the stream's end sends a joined device back to the apps, a guest as ever");
+    ShareManager* mgr = freshManager();
+    const QString hostB = QStringLiteral("host-uuid-B");
+    ShareManager::Permissions viewer;
+
+    // An invitation and a joined device on this host, a joined device on another.
+    QString tInvite, pInvite;
+    ShareManager::SlotStatus st;
+    CHECK(mgr->activate(kSlot, kHost, kApp, kTtl, tInvite, pInvite, st));
+    const int here = ShareManager::kLastSlot;
+    const int there = ShareManager::kLastSlot - 1;
+    QString tHere, cHere, tThere, cThere;
+    CHECK(mgr->activateBound(here, kHost, kApp, viewer, QStringLiteral("LAPTOP-SAM"), QString(),
+                             tHere, cHere));
+    CHECK(mgr->activateBound(there, hostB, 7, viewer, QStringLiteral("IPAD-ALEX"), QString(),
+                             tThere, cThere));
+    for (int slot : {kSlot, here, there})
+        mgr->setStreaming(slot, true);
+
+    // When each joined, for a stop-session to tell a start under way; an
+    // invitation is no joined device's.
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    CHECK(mgr->joinedAt(here) >= now - 5 && mgr->joinedAt(here) <= now);
+    CHECK_EQ(mgr->joinedAt(kSlot), qint64(0));
+    QString againToken, againCookie;
+    CHECK(mgr->reissueBound(here, againToken, againCookie));
+    CHECK(mgr->joinedAt(here) >= now);
+
+    QHash<int, int> reasons;
+    QObject::connect(mgr, &ShareManager::playerMustDisconnect,
+                     [&reasons](int slot, int reason) { reasons.insert(slot, reason); });
+
+    // This host's stream ended, whoever ended it: the joined device goes as
+    // the stream's end, the invited guest as the owner's doing.
+    mgr->deactivateForHost(kHost, ShareManager::EndReason::OwnerStop);
+    CHECK_EQ(reasons.value(here, -1), static_cast<int>(ShareManager::EndReason::StreamEnded));
+    CHECK_EQ(reasons.value(kSlot, -1), static_cast<int>(ShareManager::EndReason::OwnerStop));
+    CHECK(!reasons.contains(there));
+    CHECK(mgr->isBooth(there));
+    CHECK_EQ(mgr->slotForCookie(againCookie), -1);
+
+    // Every stream ending at once: the same.
+    mgr->deactivateAll(ShareManager::EndReason::OwnerStop);
+    CHECK_EQ(reasons.value(there, -1), static_cast<int>(ShareManager::EndReason::StreamEnded));
+    CHECK_EQ(mgr->slotForCookie(cThere), -1);
+    delete mgr;
+}
+
+void test_the_idle_end_and_an_empty_joined_seat()
+{
+    SECTION("share: nobody used the stream: the guest goes as idle, a joined device as the end");
+    ShareManager* mgr = freshManager();
+    ShareManager::Permissions viewer;
+    QString tInvite, pInvite;
+    ShareManager::SlotStatus st;
+    CHECK(mgr->activate(kSlot, kHost, kApp, kTtl, tInvite, pInvite, st));
+    const int joined = ShareManager::kLastSlot;
+    const int empty = ShareManager::kLastSlot - 1;
+    QString tJoined, cJoined, tEmpty, cEmpty;
+    CHECK(mgr->activateBound(joined, kHost, kApp, viewer, QStringLiteral("LAPTOP-SAM"), QString(),
+                             tJoined, cJoined));
+    CHECK(mgr->activateBound(empty, QStringLiteral("host-uuid-B"), 7, viewer,
+                             QStringLiteral("IPAD-ALEX"), QString(), tEmpty, cEmpty));
+    for (int slot : {kSlot, joined})
+        mgr->setStreaming(slot, true);
+
+    QHash<int, int> reasons;
+    QObject::connect(mgr, &ShareManager::playerMustDisconnect,
+                     [&reasons](int slot, int reason) { reasons.insert(slot, reason); });
+
+    // The seat of a device that went without leaving: freed alone, as a
+    // device that left, with no stream to cut.
+    CHECK(mgr->deactivate(empty, ShareManager::EndReason::GuestLeft));
+    CHECK(!reasons.contains(empty));
+    CHECK(!mgr->isBooth(empty));
+    CHECK_EQ(mgr->slotForCookie(cEmpty), -1);
+    CHECK(!reasons.contains(kSlot));
+    CHECK(!reasons.contains(joined));
+
+    // Nobody used the host's stream: the invitation ends as idle, the joined
+    // device as the stream's end.
+    mgr->deactivateForHost(kHost, ShareManager::EndReason::IdleTimeout);
+    CHECK_EQ(reasons.value(kSlot, -1), static_cast<int>(ShareManager::EndReason::IdleTimeout));
+    CHECK_EQ(reasons.value(joined, -1), static_cast<int>(ShareManager::EndReason::StreamEnded));
+    CHECK_EQ(mgr->slotForCookie(cJoined), -1);
+    delete mgr;
+}
+
 void run_share_manager_tests()
 {
     test_activation_mints_distinct_secrets();
@@ -1040,13 +1212,16 @@ void run_share_manager_tests()
     test_clear_secrets_are_memory_only();
     test_share_is_bound_to_its_host();
     test_guests_picture_height();
-    test_guests_picture_height_from_before_auto();
+    test_guests_picture_height_from_any_file();
     test_guest_ladder_steps_once_a_minute();
     test_guest_ladder_steps_stay_in_their_row();
     test_link_address_is_per_host_and_kept();
     test_each_opening_is_named();
     test_revoking_one_hosts_guests();
     test_a_booth_join_is_bound_at_once();
+    test_joins_fill_the_seats_above_the_invitation_rows();
     test_a_booth_join_is_never_saved();
     test_a_booth_guests_level_is_not_the_rows();
+    test_the_streams_end_sends_a_joined_device_back();
+    test_the_idle_end_and_an_empty_joined_seat();
 }

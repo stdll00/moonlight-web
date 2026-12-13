@@ -36,13 +36,19 @@ const LANGS = [
   { code: 'en', name: 'English', locale: 'en_US' },
   { code: 'fr', name: 'Français', locale: 'fr_FR' },
   { code: 'de', name: 'Deutsch', locale: 'de_DE' },
+  { code: 'ja', name: '日本語', locale: 'ja_JP' },
+  // Served at /pt/, written for Brazil: hreflang and <html lang> say so.
+  { code: 'pt', name: 'Português (Brasil)', locale: 'pt_BR', hreflang: 'pt-BR' },
+  { code: 'ru', name: 'Русский', locale: 'ru_RU' },
   { code: 'zh', name: '中文', locale: 'zh_CN' },
 ];
 const TRANSLATED = LANGS.filter((l) => l.code !== 'en');
 
 /* Every page of the site: its source file, its public path, and the nav entry
    it lights up. A page missing here is neither translated nor in the sitemap,
-   unless it is in ENGLISH_ONLY below. */
+   unless it is in ENGLISH_ONLY below. A page marked noindex is translated but
+   left out of the sitemap, and its English source must carry
+   <meta name="robots" content="noindex…">, which every copy inherits. */
 const PAGES = [
   { src: 'index.html', url: '/', nav: 'home' },
   { src: 'guides/index.html', url: '/guides/', nav: 'guides' },
@@ -52,7 +58,7 @@ const PAGES = [
   { src: 'faq.html', url: '/faq.html', nav: 'faq' },
   { src: 'contact.html', url: '/contact.html', nav: 'contact' },
   { src: 'privacy.html', url: '/privacy.html', nav: null },
-  { src: 'server-access/index.html', url: '/server-access/', nav: 'connect' },
+  { src: 'server-access/index.html', url: '/server-access/', nav: 'connect', noindex: true },
   { src: 'play/chromebook.html', url: '/play/chromebook.html', nav: null },
   { src: 'play/iphone-ipad.html', url: '/play/iphone-ipad.html', nav: null },
   { src: 'play/tv.html', url: '/play/tv.html', nav: null },
@@ -97,8 +103,8 @@ function navLinks(lang, t, current, sep) {
 function header(lang, t, page) {
   const options = LANGS.map((l) => {
     const sel = l.code === lang ? ' selected' : '';
-    const zh = l.code === 'zh' ? ' lang="zh"' : '';
-    return `<option value="${l.code}" data-href="${localUrl(l.code, page.url)}"${zh}${sel}>${l.name}</option>`;
+    const cjk = l.code === 'ja' || l.code === 'zh' ? ` lang="${l.code}"` : '';
+    return `<option value="${l.code}" data-href="${localUrl(l.code, page.url)}"${cjk}${sel}>${l.name}</option>`;
   }).join('');
   return (
     '<div class="wrap">' +
@@ -213,7 +219,7 @@ function setMeta(html, sel, value) {
 
 function alternates(page) {
   const links = LANGS.map(
-    (l) => `<link rel="alternate" hreflang="${l.code}" href="${ORIGIN}${localUrl(l.code, page.url)}">`,
+    (l) => `<link rel="alternate" hreflang="${l.hreflang || l.code}" href="${ORIGIN}${localUrl(l.code, page.url)}">`,
   );
   links.push(`<link rel="alternate" hreflang="x-default" href="${ORIGIN}${page.url}">`);
   return `<!-- i18n:alternates (written by scripts/website/build-site.mjs) -->\n${links.join('\n')}\n<!-- /i18n:alternates -->`;
@@ -238,12 +244,14 @@ const problems = [];
 const chromeEn = {};
 for (const page of PAGES) {
   let html = fs.readFileSync(path.join(SITE, page.src), 'utf8').replace(/\r\n/g, '\n');
+  if (page.noindex && !/<meta name="robots" content="noindex\b/.test(html))
+    throw new Error(`${page.src} is marked noindex but its <meta name="robots"> does not say noindex`);
   html = fillById(html, 'header', 'site-header', header('en', chromeEn, page));
   html = fillById(html, 'footer', 'site-footer', footer('en', chromeEn));
   html = stampAlternates(html, page);
   outputs.set(path.join(SITE, page.src), html);
 
-  for (const { code, locale } of TRANSLATED) {
+  for (const { code, locale, hreflang } of TRANSLATED) {
     const chrome = readDict(code, '_chrome');
     const dict = readDict(code, pageId(page));
     const missing = new Set();
@@ -251,7 +259,7 @@ for (const page of PAGES) {
     out = stampAlternates(localiseUrls(out, code, page), page);
     out = fillById(out, 'header', 'site-header', header(code, chrome, page));
     out = fillById(out, 'footer', 'site-footer', footer(code, chrome));
-    out = out.replace(/<html lang="en">/, `<html lang="${code}">`);
+    out = out.replace(/<html lang="en">/, `<html lang="${hreflang || code}">`);
     out = out.replace(
       /<link rel="canonical" href="[^"]*">/,
       `<link rel="canonical" href="${ORIGIN}${localUrl(code, page.url)}">`,
@@ -293,7 +301,8 @@ function lastChange(files) {
 }
 const urls = [];
 for (const page of PAGES) {
-  const alts = [...LANGS.map((l) => [l.code, localUrl(l.code, page.url)]), ['x-default', page.url]]
+  if (page.noindex) continue;
+  const alts = [...LANGS.map((l) => [l.hreflang || l.code, localUrl(l.code, page.url)]), ['x-default', page.url]]
     .map(([h, u]) => `    <xhtml:link rel="alternate" hreflang="${h}" href="${ORIGIN}${u}"/>`)
     .join('\n');
   for (const { code } of LANGS) {

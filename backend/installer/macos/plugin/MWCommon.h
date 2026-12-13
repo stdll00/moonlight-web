@@ -38,12 +38,14 @@ static inline NSString *MWInternetConsentLead(void)
 
 static inline NSString *MWInternetConsentBody(void)
 {
-    return @"The router is asked (UPnP) to open one "
-           @"UDP port per session; it carries nothing but the encrypted stream, and every "
-           @"connection on it authenticates first. A rendezvous server introduces the two "
-           @"sides, so this Mac's public IP is seen only by that server and by whoever holds "
-           @"the link; a MoonlightWeb STUN server is asked what that address is. No DNS "
-           @"record, no certificate, ports 80/443 stay closed.";
+    return @"The router is asked (UPnP) to open the streaming ports: one or two that "
+           @"every stream shares, and TCP 443 only while a browser on a network that lets "
+           @"nothing else out needs it. They carry nothing but the encrypted stream, and "
+           @"every connection on them authenticates first. A rendezvous server introduces "
+           @"the two sides, so this Mac's public IP is seen only by that server and by "
+           @"whoever holds the link; a MoonlightWeb STUN server, or a public one "
+           @"(Google, Cloudflare) as a fallback, is asked what that address is. No DNS "
+           @"record, no certificate, port 80 stays closed.";
 }
 
 static inline NSString *MWInternetConsentText(void)
@@ -51,19 +53,35 @@ static inline NSString *MWInternetConsentText(void)
     return [NSString stringWithFormat:@"%@ %@", MWInternetConsentLead(), MWInternetConsentBody()];
 }
 
-// True when a prior install already authorized the public Internet link: the
-// server persists internet_access_enabled in its settings.json, so a re-install
-// pre-ticks the opt-in instead of silently forgetting it. Qt's
-// QStandardPaths::AppDataLocation → ~/Library/Application Support/<org>/<app>,
-// both "MoonlightWeb". Absent file / key → NO (first install stays unchecked).
-static inline BOOL MWInternetAlreadyAuthorized(void)
+// The server's settings file in Qt's QStandardPaths::AppDataLocation →
+// ~/Library/Application Support/<org>/<app>, both "MoonlightWeb": server.json,
+// or settings.json, its name until 0.5.0, when the server has not run since
+// (an update from 0.5.0 finds only that one: the server copies it to
+// server.json at its first start). nil when neither is there.
+static inline NSString *MWSettingsFilePath(void)
 {
     NSArray<NSString *> *base =
         NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
     if (base.count == 0)
+        return nil;
+    NSString *dir = [base.firstObject stringByAppendingPathComponent:@"MoonlightWeb/MoonlightWeb"];
+    for (NSString *name in @[ @"server.json", @"settings.json" ]) {
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:path])
+            return path;
+    }
+    return nil;
+}
+
+// True when a prior install already authorized the public Internet link: the
+// server persists internet_access_enabled in its settings file, so a re-install
+// pre-ticks the opt-in instead of silently forgetting it. Absent file / key →
+// NO (first install stays unchecked).
+static inline BOOL MWInternetAlreadyAuthorized(void)
+{
+    NSString *path = MWSettingsFilePath();
+    if (!path)
         return NO;
-    NSString *path =
-        [base.firstObject stringByAppendingPathComponent:@"MoonlightWeb/MoonlightWeb/settings.json"];
     NSData *data = [NSData dataWithContentsOfFile:path];
     if (!data)
         return NO;
@@ -84,17 +102,12 @@ static inline NSString *MWLoginItemPath(void)
         stringByAppendingPathComponent:@"Library/LaunchAgents/com.moonlightweb.agent.plist"];
 }
 
-// True when MoonlightWeb was installed here before: the app's settings.json is
-// the only durable trace an install leaves that survives a bundle replacement.
+// True when MoonlightWeb was installed here before: the app's settings file
+// (either name) is the only durable trace an install leaves that survives a
+// bundle replacement.
 static inline BOOL MWPreviousInstallExists(void)
 {
-    NSArray<NSString *> *base =
-        NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
-    if (base.count == 0)
-        return NO;
-    NSString *path =
-        [base.firstObject stringByAppendingPathComponent:@"MoonlightWeb/MoonlightWeb/settings.json"];
-    return [[NSFileManager defaultManager] fileExistsAtPath:path];
+    return MWSettingsFilePath() != nil;
 }
 
 // What the start-at-login box should show: on for a first install; on an

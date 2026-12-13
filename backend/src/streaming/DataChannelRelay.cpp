@@ -701,6 +701,19 @@ DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
         } catch (const std::exception&) {}
     });
 
+    // The owner's page is told which stream to watch (server/OwnerFeed.h): the
+    // boolean only.
+    connect(m_Shim, &IMediaEngine::feedModeOrdered, this, [this](bool feed) {
+        if (m_Stopping.load() || !m_InputDc) return;
+        const QByteArray j =
+            QJsonDocument(QJsonObject{{QStringLiteral("type"), QStringLiteral("feedmode")},
+                                      {QStringLiteral("feed"), feed}})
+                .toJson(QJsonDocument::Compact);
+        try {
+            m_InputDc->send(std::string(j.constData(), j.size()));
+        } catch (const std::exception&) {}
+    });
+
     // ICE connection timeout: emit iceTimedOut() if PC doesn't reach
     // Connected within m_IceTimeoutMs after setRemoteDescription().
     // Triggers WebSocket fallback when UDP is blocked (corporate firewall).
@@ -1947,7 +1960,7 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
 
     // An invited player only gets what the owner ticked. Dropped in silence.
     if (!InputMsg::allowed(type, m_InputPolicy)) return;
-    // Somebody using the stream, for a booth's idle take-over (InputActivity).
+    // Somebody using the stream, for the idle timeout (InputActivity).
     InputActivity::noteIfActivity(type);
 
     // A message the client stamped (the click → flag probe, the uplink bench)
@@ -3093,9 +3106,9 @@ void DataChannelRelay::logHostUplink(const mw::hostuplink::Notice::Event& ev)
 
 // --- Stop ---
 
-void DataChannelRelay::notifyClientTakenOver(const QJsonObject& detail)
+void DataChannelRelay::notifyClientTakenOver()
 {
-    sendExitNotice("takeover", detail);
+    sendExitNotice("takeover");
 }
 
 void DataChannelRelay::notifyClientRevoked()
@@ -3103,9 +3116,9 @@ void DataChannelRelay::notifyClientRevoked()
     sendExitNotice("revoked");
 }
 
-void DataChannelRelay::notifyClientSessionEnded()
+void DataChannelRelay::notifyClientSessionEnded(const QJsonObject& detail)
 {
-    sendExitNotice("session-ended");
+    sendExitNotice("session-ended", detail);
 }
 
 void DataChannelRelay::sendExitNotice(const char* type, const QJsonObject& detail)

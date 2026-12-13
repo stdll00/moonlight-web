@@ -139,6 +139,10 @@ Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
 ; Simplified Chinese is not shipped with Inno Setup, so the translation is
 ; vendored next to this script (UTF-8 with BOM). Path is relative to the .iss.
 Name: "zh"; MessagesFile: "ChineseSimplified.isl"
+Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "de"; MessagesFile: "compiler:Languages\German.isl"
 
 [CustomMessages]
 ; Shown after an uninstall that may have left port forwards on the router
@@ -147,13 +151,25 @@ Name: "zh"; MessagesFile: "ChineseSimplified.isl"
 ; stands for every language that has none of its own.
 RouterEntriesLeft=Some port forwards MoonlightWeb made may still be on your router. MoonlightWeb no longer uses them. To remove them, open your router's port forwarding (UPnP) page and delete the entries whose name starts with MoonlightWeb.
 fr.RouterEntriesLeft=Des redirections de ports créées par MoonlightWeb sont peut-être encore sur votre box. MoonlightWeb ne s'en sert plus. Pour les retirer, ouvrez la page de redirection de ports (UPnP) de votre box et supprimez les entrées dont le nom commence par MoonlightWeb.
-zh.RouterEntriesLeft=MoonlightWeb 创建的部分端口转发可能仍保留在您的路由器上。MoonlightWeb 已不再使用它们。如需删除，请打开路由器的端口转发（UPnP）页面，并删除名称以 MoonlightWeb 开头的条目。
+zh.RouterEntriesLeft=MoonlightWeb 创建的部分端口转发可能仍保留在你的路由器上。MoonlightWeb 已不再使用它们。如需删除，请打开路由器的端口转发（UPnP）页面，并删除名称以 MoonlightWeb 开头的条目。
+ja.RouterEntriesLeft=MoonlightWeb が作成したポート転送の一部が、まだルーターに残っている可能性があります。MoonlightWeb はこれらをもう使用しません。削除するには、ルーターのポート転送（UPnP）ページを開き、名前が MoonlightWeb で始まるエントリを削除してください。
+pt.RouterEntriesLeft=Alguns redirecionamentos de portas criados pelo MoonlightWeb ainda podem estar no seu roteador. O MoonlightWeb não os usa mais. Para removê-los, abra a página de redirecionamento de portas (UPnP) do seu roteador e exclua as entradas cujo nome começa com MoonlightWeb.
+ru.RouterEntriesLeft=Некоторые пробросы портов, созданные MoonlightWeb, могут всё ещё оставаться на вашем роутере. MoonlightWeb их больше не использует. Чтобы удалить их, откройте страницу проброса портов (UPnP) вашего роутера и удалите записи, имя которых начинается с MoonlightWeb.
+de.RouterEntriesLeft=Einige Portweiterleitungen, die MoonlightWeb angelegt hat, sind möglicherweise noch auf deinem Router. MoonlightWeb verwendet sie nicht mehr. Um sie zu entfernen, öffne die Seite für Portweiterleitungen (UPnP) deines Routers und lösche die Einträge, deren Name mit MoonlightWeb beginnt.
 RouterPortsLeft=These port forwards MoonlightWeb made may still be on your router:%n%n%1%nMoonlightWeb no longer uses them. To remove them, open your router's port forwarding (UPnP) page and delete the entries whose name starts with MoonlightWeb.
 fr.RouterPortsLeft=Ces redirections de ports créées par MoonlightWeb sont peut-être encore sur votre box :%n%n%1%nMoonlightWeb ne s'en sert plus. Pour les retirer, ouvrez la page de redirection de ports (UPnP) de votre box et supprimez les entrées dont le nom commence par MoonlightWeb.
-zh.RouterPortsLeft=MoonlightWeb 创建的以下端口转发可能仍保留在您的路由器上：%n%n%1%nMoonlightWeb 已不再使用它们。如需删除，请打开路由器的端口转发（UPnP）页面，并删除名称以 MoonlightWeb 开头的条目。
+zh.RouterPortsLeft=MoonlightWeb 创建的以下端口转发可能仍保留在你的路由器上：%n%n%1%nMoonlightWeb 已不再使用它们。如需删除，请打开路由器的端口转发（UPnP）页面，并删除名称以 MoonlightWeb 开头的条目。
+ja.RouterPortsLeft=MoonlightWeb が作成した次のポート転送が、まだルーターに残っている可能性があります:%n%n%1%nMoonlightWeb はこれらをもう使用しません。削除するには、ルーターのポート転送（UPnP）ページを開き、名前が MoonlightWeb で始まるエントリを削除してください。
+pt.RouterPortsLeft=Estes redirecionamentos de portas criados pelo MoonlightWeb ainda podem estar no seu roteador:%n%n%1%nO MoonlightWeb não os usa mais. Para removê-los, abra a página de redirecionamento de portas (UPnP) do seu roteador e exclua as entradas cujo nome começa com MoonlightWeb.
+ru.RouterPortsLeft=Эти пробросы портов, созданные MoonlightWeb, могут всё ещё оставаться на вашем роутере:%n%n%1%nMoonlightWeb их больше не использует. Чтобы удалить их, откройте страницу проброса портов (UPnP) вашего роутера и удалите записи, имя которых начинается с MoonlightWeb.
+de.RouterPortsLeft=Diese Portweiterleitungen, die MoonlightWeb angelegt hat, sind möglicherweise noch auf deinem Router:%n%n%1%nMoonlightWeb verwendet sie nicht mehr. Um sie zu entfernen, öffne die Seite für Portweiterleitungen (UPnP) deines Routers und lösche die Einträge, deren Name mit MoonlightWeb beginnt.
 RouterPortsMore=and %1 more
 fr.RouterPortsMore=et %1 autres
 zh.RouterPortsMore=另有 %1 条
+ja.RouterPortsMore=ほか %1 件
+pt.RouterPortsMore=e mais %1
+ru.RouterPortsMore=и ещё: %1
+de.RouterPortsMore=und %1 weitere
 ; InternetPageBody keeps the literal product name in both editions: it is the
 ; consent the app's own setup wizard shows word for word, and the text recorded
 ; as agreed to (frontend/test/InternetConsentText.test.js holds the two together).
@@ -217,13 +233,13 @@ fr.UninstConfigDetail=Les réglages, comptes, certificats et appairages d'hôtes
 zh.AutoStartTask=登录时启动 {#MyAppName}
 zh.InternetPageCaption=互联网链接
 zh.InternetPageDesc=是否允许从互联网访问？
-zh.InternetPageBody=MoonlightWeb 可以以高度安全的方式，允许从本地网络之外进行串流。%n%n串流是点对点直连的，从这台电脑直接到您邀请的浏览器。会通过 UPnP 请求路由器开放串流端口：所有串流共用的一到两个端口，以及 TCP 443——仅在所在网络不放行其他任何出站流量的某个浏览器需要它期间开放。这些端口只承载加密后的串流，任何连接都必须先通过身份验证。%n%n由一台会合服务器为双方牵线，这台电脑无需公开任何信息。不会创建公开 DNS 记录，不会为这台机器签发证书，端口 80 保持关闭。您的公网 IP 地址不会被列在任何地方：只有该服务器以及持有您所发送链接的人才能看到。为了得知自己的公网地址，这台电脑会向 MoonlightWeb STUN 服务器查询，无法连接时改用公共服务器（Google、Cloudflare）。%n%n可随时在管理页面关闭。
+zh.InternetPageBody=MoonlightWeb 可以以高度安全的方式，允许从本地网络之外进行串流。%n%n串流是点对点直连的，从这台电脑直接到你邀请的浏览器。会通过 UPnP 请求路由器开放串流端口：所有串流共用的一到两个端口，以及 TCP 443——仅在所在网络不放行其他任何出站流量的某个浏览器需要它期间开放。这些端口只承载加密后的串流，任何连接都必须先通过身份验证。%n%n由一台会合服务器为双方牵线，这台电脑无需公开任何信息。不会创建公开 DNS 记录，不会为这台机器签发证书，端口 80 保持关闭。你的公网 IP 地址不会被列在任何地方：只有该服务器以及持有你所发送链接的人才能看到。为了得知自己的公网地址，这台电脑会向 MoonlightWeb STUN 服务器查询，无法连接时改用公共服务器（Google、Cloudflare）。%n%n可随时在管理页面关闭。
 zh.InternetPageOption=允许互联网链接（推荐）
 zh.InternetBtnSkip=跳过(&S)
 zh.InternetBtnAccept=接受(&A)
 zh.VDisplayPageCaption=虚拟显示器
 zh.VDisplayPageDesc=是否安装“MoonlightWeb Virtual Display”？
-zh.VDisplayPageBody=MoonlightWeb 可以为这台电脑提供一个专属的串流屏幕：“MoonlightWeb Virtual Display”，一个在主机页面上显示为卡片的虚拟显示器。%n%n它默认处于关闭状态。打开其卡片即可开启它、将其设为主显示器并进行串流；最后一个串流结束后它会再次关闭，您之前的主显示器恢复原来的角色。没有连接显示器的电脑——通过电视安装后放进柜子里——就靠它来串流。%n%n驱动程序是开源项目 VirtualDrivers 的 Virtual Display Driver（github.com/VirtualDrivers/Virtual-Display-Driver，MIT 许可，已签名），静默安装，且与您已有的任何虚拟显示器并存。只有卸载 MoonlightWeb 才会将其移除。
+zh.VDisplayPageBody=MoonlightWeb 可以为这台电脑提供一个专属的串流屏幕：“MoonlightWeb Virtual Display”，一个在主机页面上显示为卡片的虚拟显示器。%n%n它默认处于关闭状态。打开其卡片即可开启它、将其设为主显示器并进行串流；最后一个串流结束后它会再次关闭，你之前的主显示器恢复原来的角色。没有连接显示器的电脑——通过电视安装后放进柜子里——就靠它来串流。%n%n驱动程序是开源项目 VirtualDrivers 的 Virtual Display Driver（github.com/VirtualDrivers/Virtual-Display-Driver，MIT 许可，已签名），静默安装，且与你已有的任何虚拟显示器并存。只有卸载 MoonlightWeb 才会将其移除。
 zh.VDisplayPageOption=安装“MoonlightWeb Virtual Display”（推荐）
 zh.RunApp=启动 {#MyAppName}
 zh.RunAdmin=打开管理页面
@@ -235,12 +251,124 @@ zh.TaskArecord=启用互联网链接
 zh.ButtonUpdate=更新(&U)
 zh.UpdatePageCaption=更新 {#MyAppName}
 zh.UpdatePageDesc=较新的版本将替换已安装的版本
-zh.UpdateReadyMemo=已安装 {#MyAppName} %1，将更新到 %2。%n%n您的设置、互联网链接和已配对的主机将保持不变，无需任何配置。
-zh.UpdateReadyMemoFresh={#MyAppName} 将更新到 %1。%n%n您的设置、互联网链接和已配对的主机将保持不变，无需任何配置。
+zh.UpdateReadyMemo=已安装 {#MyAppName} %1，将更新到 %2。%n%n你的设置、互联网链接和已配对的主机将保持不变，无需任何配置。
+zh.UpdateReadyMemoFresh={#MyAppName} 将更新到 %1。%n%n你的设置、互联网链接和已配对的主机将保持不变，无需任何配置。
 zh.UninstConfigTitle=卸载 {#MyAppName}
-zh.UninstConfigBody=默认保留您的配置：如果您再次安装 {#MyAppName}，它将完全按照您离开时的状态启动。
+zh.UninstConfigBody=默认保留你的配置：如果你再次安装 {#MyAppName}，它将完全按照你离开时的状态启动。
 zh.UninstConfigOption=同时删除我的配置
 zh.UninstConfigDetail=设置、账户、证书和主机配对将被永久删除。
+; --- Japanese ---
+ja.AutoStartTask=ログオン時に {#MyAppName} を起動する
+ja.InternetPageCaption=インターネットリンク
+ja.InternetPageDesc=インターネットからのアクセスを許可しますか？
+ja.InternetPageBody=MoonlightWeb は、ローカルネットワークの外からのストリーミングを高い安全性で可能にします。%n%nストリーミングはこの PC から招待したブラウザーへ直接行われます。ルーターに（UPnP で）ストリーミング用のポートを開くよう依頼します: すべてのストリームで共有する 1〜2 個のポートと、他の通信を一切通さないネットワーク上のブラウザーが必要とする間だけ TCP 443 です。これらのポートを流れるのは暗号化されたストリームだけで、すべての接続は最初に認証が必要です。%n%nランデブーサーバーが両者を引き合わせるため、この PC に関する情報は何も公開されません。公開 DNS レコードもこのマシンの証明書もなく、ポート 80 は閉じたままです。あなたのグローバル IP アドレスはどこにも掲載されず、それを知るのはそのサーバーと、あなたが送ったリンクを持つ相手だけです。自分のグローバルアドレスを知るために、この PC は MoonlightWeb の STUN サーバー、または予備として公開 STUN サーバー（Google、Cloudflare）に問い合わせます。%n%nこの機能は管理ページからいつでもオフにできます。
+ja.InternetPageOption=インターネットリンクを許可する（推奨）
+ja.InternetBtnSkip=スキップ(&S)
+ja.InternetBtnAccept=同意する(&A)
+ja.VDisplayPageCaption=仮想ディスプレイ
+ja.VDisplayPageDesc=「MoonlightWeb Virtual Display」をインストールしますか？
+ja.VDisplayPageBody=MoonlightWeb は、この PC にストリーミング用の専用の画面を持たせることができます: 「MoonlightWeb Virtual Display」は、ホストページにカードとして表示される仮想モニターです。%n%n既定ではオフです。カードを開くとオンになり、メインディスプレイになってストリーミングされます。最後のストリームが終了すると再びオフになり、以前のメインディスプレイが元の役割に戻ります。モニターが接続されていない PC — TV からインストールし、そのまま戸棚にしまった PC — は、これを通じてストリーミングします。%n%nドライバーは、オープンソースプロジェクト VirtualDrivers の Virtual Display Driver（github.com/VirtualDrivers/Virtual-Display-Driver、MIT ライセンス、署名済み）で、通知なしでインストールされ、すでにある仮想ディスプレイとは別に追加されます。これを削除するのは MoonlightWeb のアンインストールだけです。
+ja.VDisplayPageOption=「MoonlightWeb Virtual Display」をインストールする（推奨）
+ja.RunApp={#MyAppName} を起動する
+ja.RunAdmin=管理ページを開く
+ja.ProvisionPageCaption={#MyAppName} のセットアップ
+ja.ProvisionPageDesc=インストールを完了しています
+ja.ProvisionWorking={#MyAppName} のセットアップが完了するまでお待ちください...
+ja.ResolveLinkWait=管理ページへのリンクを準備しています...
+ja.TaskArecord=インターネットリンクを有効にする
+ja.ButtonUpdate=更新(&U)
+ja.UpdatePageCaption={#MyAppName} の更新
+ja.UpdatePageDesc=新しいバージョンがインストール済みのバージョンを置き換えます
+ja.UpdateReadyMemo={#MyAppName} %1 がインストールされており、%2 に更新されます。%n%n設定、インターネットリンク、ペアリング済みのホストはそのまま保持されます。設定する必要はありません。
+ja.UpdateReadyMemoFresh={#MyAppName} は %1 に更新されます。%n%n設定、インターネットリンク、ペアリング済みのホストはそのまま保持されます。設定する必要はありません。
+ja.UninstConfigTitle={#MyAppName} のアンインストール
+ja.UninstConfigBody=既定では構成が保持されます: {#MyAppName} を再度インストールすると、残したときとまったく同じ状態で起動します。
+ja.UninstConfigOption=構成も削除する
+ja.UninstConfigDetail=設定、アカウント、証明書、ホストのペアリングは完全に消去されます。
+; --- Brazilian Portuguese ---
+pt.AutoStartTask=Iniciar o {#MyAppName} ao fazer login
+pt.InternetPageCaption=Link pela internet
+pt.InternetPageDesc=Permitir o acesso pela internet?
+pt.InternetPageBody=O MoonlightWeb pode permitir a transmissão de fora da sua rede local, de forma altamente segura.%n%nA transmissão é direta, deste PC para o navegador que você convidou. Seu roteador recebe um pedido (UPnP) para abrir as portas de transmissão: uma ou duas que todas as transmissões compartilham, e a TCP 443 apenas enquanto um navegador em uma rede que não deixa sair mais nada precisar dela. Elas não transportam nada além da transmissão criptografada, e toda conexão nelas precisa se autenticar primeiro.%n%nUm servidor de encontro apresenta os dois lados um ao outro, então nada sobre este PC é publicado. Nenhum registro DNS público, nenhum certificado para esta máquina, e a porta 80 continua fechada. Seu endereço IP público não aparece em nenhuma lista: só esse servidor e quem tiver o link que você enviou chegam a vê-lo. Para saber o próprio endereço público, este PC consulta um servidor STUN do MoonlightWeb, ou um público (Google, Cloudflare) como alternativa.%n%nVocê pode desativar isso a qualquer momento na página de administração.
+pt.InternetPageOption=Permitir o link pela internet (recomendado)
+pt.InternetBtnSkip=&Pular
+pt.InternetBtnAccept=&Aceitar
+pt.VDisplayPageCaption=Tela virtual
+pt.VDisplayPageDesc=Instalar o "MoonlightWeb Virtual Display"?
+pt.VDisplayPageBody=O MoonlightWeb pode dar a este PC uma tela própria para transmitir: "MoonlightWeb Virtual Display", um monitor virtual que aparece como um cartão na página de hosts.%n%nEle fica desativado por padrão. Abrir o cartão dele o ativa, o torna a tela principal e o transmite; quando a última transmissão termina, ele é desativado novamente e a sua tela principal anterior recupera a função. Um PC sem monitor conectado — instalado por uma TV e depois deixado em um armário — transmite por meio dele.%n%nO driver é o Virtual Display Driver, do projeto de código aberto VirtualDrivers (github.com/VirtualDrivers/Virtual-Display-Driver, licença MIT, assinado), instalado silenciosamente e além de qualquer tela virtual que você já tenha. Somente a desinstalação do MoonlightWeb o remove.
+pt.VDisplayPageOption=Instalar o "MoonlightWeb Virtual Display" (recomendado)
+pt.RunApp=Iniciar o {#MyAppName}
+pt.RunAdmin=Abrir a página de administração
+pt.ProvisionPageCaption=Configurando o {#MyAppName}
+pt.ProvisionPageDesc=Finalizando a instalação
+pt.ProvisionWorking=Aguarde enquanto o {#MyAppName} termina a configuração...
+pt.ResolveLinkWait=Preparando o link para a página de administração...
+pt.TaskArecord=Ativar o link pela internet
+pt.ButtonUpdate=&Atualizar
+pt.UpdatePageCaption=Atualizar o {#MyAppName}
+pt.UpdatePageDesc=Uma versão mais recente vai substituir a instalada
+pt.UpdateReadyMemo=O {#MyAppName} %1 está instalado e será atualizado para %2.%n%nSuas configurações, o link pela internet e seus hosts pareados são mantidos como estão. Não há nada para configurar.
+pt.UpdateReadyMemoFresh=O {#MyAppName} será atualizado para %1.%n%nSuas configurações, o link pela internet e seus hosts pareados são mantidos como estão. Não há nada para configurar.
+pt.UninstConfigTitle=Desinstalar o {#MyAppName}
+pt.UninstConfigBody=Sua configuração é mantida por padrão: se você instalar o {#MyAppName} novamente, ele vai iniciar exatamente como você o deixou.
+pt.UninstConfigOption=Excluir também minha configuração
+pt.UninstConfigDetail=Configurações, contas, certificados e pareamentos de hosts são apagados definitivamente.
+; --- Russian ---
+ru.AutoStartTask=Запускать {#MyAppName} при входе в систему
+ru.InternetPageCaption=Связь через интернет
+ru.InternetPageDesc=Разрешить доступ из интернета?
+ru.InternetPageBody=MoonlightWeb может разрешить трансляцию из-за пределов вашей локальной сети с высоким уровнем безопасности.%n%nТрансляция идёт напрямую — с этого ПК в приглашённый вами браузер. Ваш роутер получает запрос (UPnP) на открытие портов трансляции: одного или двух, общих для всех трансляций, и TCP 443 — только пока он нужен браузеру в сети, которая не пропускает наружу ничего другого. По ним не передаётся ничего, кроме зашифрованной трансляции, и каждое подключение к ним должно сначала пройти аутентификацию.%n%nСервер-посредник знакомит две стороны, поэтому ничего об этом ПК не публикуется. Никакой публичной DNS-записи, никакого сертификата для этого компьютера, а порт 80 остаётся закрытым. Ваш публичный IP-адрес нигде не указан: его видят только этот сервер и тот, у кого есть отправленная вами ссылка. Чтобы узнать собственный публичный адрес, этот ПК обращается к STUN-серверу MoonlightWeb или, в качестве запасного варианта, к публичному (Google, Cloudflare).%n%nВы можете отключить это в любой момент на странице администрирования.
+ru.InternetPageOption=Разрешить связь через интернет (рекомендуется)
+ru.InternetBtnSkip=&Пропустить
+ru.InternetBtnAccept=&Принять
+ru.VDisplayPageCaption=Виртуальный дисплей
+ru.VDisplayPageDesc=Установить «MoonlightWeb Virtual Display»?
+ru.VDisplayPageBody=MoonlightWeb может дать этому компьютеру собственный экран для трансляции: «MoonlightWeb Virtual Display» — виртуальный монитор, который отображается в виде карточки на странице хостов.%n%nПо умолчанию он выключен. Открытие его карточки включает его, делает основным экраном и транслирует его; когда заканчивается последняя трансляция, он снова выключается, и ваш прежний основной экран возвращает себе свою роль. Компьютер без подключённого монитора — установленный через телевизор, а затем убранный в шкаф — транслирует через него.%n%nДрайвер — Virtual Display Driver из проекта с открытым исходным кодом VirtualDrivers (github.com/VirtualDrivers/Virtual-Display-Driver, лицензия MIT, подписан); он устанавливается без вывода сообщений и в дополнение к любому виртуальному дисплею, который у вас уже есть. Он удаляется только при удалении MoonlightWeb.
+ru.VDisplayPageOption=Установить «MoonlightWeb Virtual Display» (рекомендуется)
+ru.RunApp=Запустить {#MyAppName}
+ru.RunAdmin=Открыть страницу администрирования
+ru.ProvisionPageCaption=Настройка {#MyAppName}
+ru.ProvisionPageDesc=Завершение установки
+ru.ProvisionWorking=Подождите, пока {#MyAppName} завершит настройку...
+ru.ResolveLinkWait=Подготовка ссылки на страницу администрирования...
+ru.TaskArecord=Включить связь через интернет
+ru.ButtonUpdate=&Обновить
+ru.UpdatePageCaption=Обновление {#MyAppName}
+ru.UpdatePageDesc=Более новая версия заменит установленную
+ru.UpdateReadyMemo={#MyAppName} %1 установлен и будет обновлён до версии %2.%n%nВаши настройки, связь через интернет и сопряжённые хосты сохраняются без изменений. Ничего настраивать не нужно.
+ru.UpdateReadyMemoFresh={#MyAppName} будет обновлён до версии %1.%n%nВаши настройки, связь через интернет и сопряжённые хосты сохраняются без изменений. Ничего настраивать не нужно.
+ru.UninstConfigTitle=Удаление {#MyAppName}
+ru.UninstConfigBody=По умолчанию ваша конфигурация сохраняется: если вы снова установите {#MyAppName}, он запустится точно в том состоянии, в каком вы его оставили.
+ru.UninstConfigOption=Также удалить мою конфигурацию
+ru.UninstConfigDetail=Настройки, учётные записи, сертификаты и сопряжения с хостами будут удалены безвозвратно.
+; --- German ---
+de.AutoStartTask={#MyAppName} bei der Anmeldung starten
+de.InternetPageCaption=Internet-Link
+de.InternetPageDesc=Zugriff aus dem Internet erlauben?
+de.InternetPageBody=MoonlightWeb kann das Streaming von außerhalb deines lokalen Netzwerks erlauben, auf hochsichere Weise.%n%nDas Streaming läuft direkt, von diesem PC zu dem Browser, den du eingeladen hast. Dein Router wird (per UPnP) gebeten, die Streaming-Ports zu öffnen: einen oder zwei, die sich alle Streams teilen, und TCP 443 nur, solange ein Browser in einem Netzwerk, das sonst nichts nach außen lässt, ihn braucht. Über sie läuft nichts als der verschlüsselte Stream, und jede Verbindung über sie muss sich zuerst authentifizieren.%n%nEin Vermittlungsserver bringt die beiden Seiten zusammen, sodass nichts über diesen PC veröffentlicht wird. Kein öffentlicher DNS-Eintrag, kein Zertifikat für diesen Computer, und Port 80 bleibt geschlossen. Deine öffentliche IP-Adresse ist nirgends aufgeführt: Nur dieser Server und wer den Link hat, den du gesendet hast, bekommen sie je zu sehen. Um seine eigene öffentliche Adresse zu erfahren, fragt dieser PC einen STUN-Server von MoonlightWeb oder ersatzweise einen öffentlichen (Google, Cloudflare).%n%nDu kannst das jederzeit auf der Admin-Seite ausschalten.
+de.InternetPageOption=Den Internet-Link erlauben (empfohlen)
+de.InternetBtnSkip=Übers&pringen
+de.InternetBtnAccept=&Annehmen
+de.VDisplayPageCaption=Virtueller Bildschirm
+de.VDisplayPageDesc=„MoonlightWeb Virtual Display“ installieren?
+de.VDisplayPageBody=MoonlightWeb kann diesem PC einen eigenen Bildschirm zum Streamen geben: „MoonlightWeb Virtual Display“, ein virtueller Monitor, der als Karte auf der Host-Seite erscheint.%n%nStandardmäßig ist er ausgeschaltet. Das Öffnen seiner Karte schaltet ihn ein, macht ihn zum Hauptbildschirm und streamt ihn; wenn der letzte Stream endet, wird er wieder ausgeschaltet und dein vorheriger Hauptbildschirm erhält seine Rolle zurück. Ein PC ohne angeschlossenen Monitor – über einen Fernseher installiert und dann in einen Schrank gestellt – streamt über ihn.%n%nDer Treiber ist Virtual Display Driver aus dem Open-Source-Projekt VirtualDrivers (github.com/VirtualDrivers/Virtual-Display-Driver, MIT-Lizenz, signiert), im Hintergrund installiert und zusätzlich zu jedem virtuellen Bildschirm, den du bereits hast. Nur die Deinstallation von MoonlightWeb entfernt ihn.
+de.VDisplayPageOption=„MoonlightWeb Virtual Display“ installieren (empfohlen)
+de.RunApp={#MyAppName} starten
+de.RunAdmin=Die Admin-Seite öffnen
+de.ProvisionPageCaption={#MyAppName} wird eingerichtet
+de.ProvisionPageDesc=Die Installation wird abgeschlossen
+de.ProvisionWorking=Bitte warte, während {#MyAppName} die Einrichtung abschließt...
+de.ResolveLinkWait=Der Link zur Admin-Seite wird vorbereitet...
+de.TaskArecord=Den Internet-Link aktivieren
+de.ButtonUpdate=&Aktualisieren
+de.UpdatePageCaption={#MyAppName} aktualisieren
+de.UpdatePageDesc=Eine neuere Version ersetzt die installierte
+de.UpdateReadyMemo={#MyAppName} %1 ist installiert und wird auf %2 aktualisiert.%n%nDeine Einstellungen, der Internet-Link und deine gekoppelten Hosts bleiben, wie sie sind. Es gibt nichts zu konfigurieren.
+de.UpdateReadyMemoFresh={#MyAppName} wird auf %1 aktualisiert.%n%nDeine Einstellungen, der Internet-Link und deine gekoppelten Hosts bleiben, wie sie sind. Es gibt nichts zu konfigurieren.
+de.UninstConfigTitle={#MyAppName} deinstallieren
+de.UninstConfigBody=Deine Konfiguration bleibt standardmäßig erhalten: Wenn du {#MyAppName} erneut installierst, startet es genau so, wie du es verlassen hast.
+de.UninstConfigOption=Auch meine Konfiguration löschen
+de.UninstConfigDetail=Einstellungen, Konten, Zertifikate und Host-Kopplungen werden endgültig gelöscht.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -413,7 +541,7 @@ function LogonTaskExists(): Boolean;
 var
   rc: Integer;
 begin
-  Result := Exec('schtasks.exe', '/Query /TN "{#MyAppName}"', '', SW_HIDE,
+  Result := Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN "{#MyAppName}"', '', SW_HIDE,
                  ewWaitUntilTerminated, rc) and (rc = 0);
 end;
 
@@ -496,7 +624,17 @@ begin
   WizardForm.NextButton.OnClick(WizardForm.NextButton);
 end;
 
-// Reads a top-level boolean from the server's settings.json. Returns True only
+// The server's settings file: server.json, or settings.json, the name it had
+// until 0.5.0, when the server has not run since (an update from 0.5.0 finds
+// only that one: the server copies it to server.json at its first start).
+function SettingsFile(): String;
+begin
+  Result := ExpandConstant('{userappdata}\MoonlightWeb\{#MyAppName}\server.json');
+  if not FileExists(Result) then
+    Result := ExpandConstant('{userappdata}\MoonlightWeb\{#MyAppName}\settings.json');
+end;
+
+// Reads a top-level boolean from the server's settings file. Returns True only
 // when the key is present with the JSON value `true`. The file is written by
 // QJsonDocument (indented) as `"key": true`, so we locate `"key":` and test the
 // short token that follows the colon. Missing file / missing key → False.
@@ -507,8 +645,7 @@ var
   p: Integer;
 begin
   Result := False;
-  if not LoadStringFromFile(
-       ExpandConstant('{userappdata}\MoonlightWeb\{#MyAppName}\settings.json'), raw) then
+  if not LoadStringFromFile(SettingsFile(), raw) then
     Exit;
   content := raw;
   p := Pos('"' + key + '":', content);
@@ -528,8 +665,7 @@ var
   content: String;
 begin
   Result := False;
-  if not LoadStringFromFile(
-       ExpandConstant('{userappdata}\MoonlightWeb\{#MyAppName}\settings.json'), raw) then
+  if not LoadStringFromFile(SettingsFile(), raw) then
     Exit;
   content := raw;
   Result := Pos('"' + key + '":', content) > 0;
@@ -548,7 +684,7 @@ begin
   // cannot be walked past without answering it, and neither answer is
   // pre-selected — a checkbox that is merely left alone reads as an answer
   // nobody gave. There is nothing to remember from a previous install either:
-  // ShouldSkipPage hides the page entirely once settings.json holds the key.
+  // ShouldSkipPage hides the page entirely once the settings file holds the key.
   InternetPage := CreateCustomPage(wpSelectTasks,
     ExpandConstant('{cm:InternetPageCaption}'), ExpandConstant('{cm:InternetPageDesc}'));
 
@@ -999,7 +1135,7 @@ begin
     '</Task>' + #13#10;
   xmlPath := ExpandConstant('{tmp}\mw-task.xml');
   if SaveStringToFile(xmlPath, xml, False) then
-    Exec('schtasks.exe', '/Create /TN "{#MyAppName}" /XML "' + xmlPath + '" /F',
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Create /TN "{#MyAppName}" /XML "' + xmlPath + '" /F',
          '', SW_HIDE, ewWaitUntilTerminated, rc);
 end;
 
@@ -1054,7 +1190,7 @@ begin
   if want then
     RegisterLogonTask()
   else if LogonTaskExists() then
-    Exec('schtasks.exe', '/Delete /TN "{#MyAppName}" /F', '', SW_HIDE,
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "{#MyAppName}" /F', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
   // Recorded AFTER the attempt and regardless of whether it succeeded: this is
   // the intent, and the next update needs it precisely in the case where
@@ -1112,7 +1248,7 @@ begin
     '</Task>' + #13#10;
   xmlPath := ExpandConstant('{tmp}\mw-update-task.xml');
   if SaveStringToFile(xmlPath, xml, False) then
-    Exec('schtasks.exe', '/Create /TN "' + UpdateTaskName + '" /XML "' + xmlPath + '" /F',
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Create /TN "' + UpdateTaskName + '" /XML "' + xmlPath + '" /F',
          '', SW_HIDE, ewWaitUntilTerminated, rc);
 end;
 
@@ -1154,7 +1290,7 @@ begin
     '</Task>' + #13#10;
   xmlPath := ExpandConstant('{tmp}\mw-vdisplay-task.xml');
   if SaveStringToFile(xmlPath, xml, False) then
-    Exec('schtasks.exe', '/Create /TN "' + VDisplayTaskName + '" /XML "' + xmlPath + '" /F',
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Create /TN "' + VDisplayTaskName + '" /XML "' + xmlPath + '" /F',
          '', SW_HIDE, ewWaitUntilTerminated, rc);
 end;
 
@@ -1197,7 +1333,7 @@ begin
     '</Task>' + #13#10;
   xmlPath := ExpandConstant('{tmp}\mw-worker-task.xml');
   if SaveStringToFile(xmlPath, xml, False) then
-    Exec('schtasks.exe', '/Create /TN "' + WorkerTaskName + '" /XML "' + xmlPath + '" /F',
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Create /TN "' + WorkerTaskName + '" /XML "' + xmlPath + '" /F',
          '', SW_HIDE, ewWaitUntilTerminated, rc);
 end;
 
@@ -1398,8 +1534,8 @@ begin
     Exec(ExpandConstant('{sys}\net.exe'), 'stop {#MyAppName}', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
   // End the logon task first so its supervisor cannot relaunch what we kill.
-  Exec('schtasks.exe', '/End /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc);
-  Exec('taskkill.exe', '/IM "{#MyAppExe}" /F', '', SW_HIDE, ewWaitUntilTerminated, rc);
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM "{#MyAppExe}" /F', '', SW_HIDE, ewWaitUntilTerminated, rc);
   // taskkill returns before Windows has actually torn the process down.
   Sleep(2000);
 end;
@@ -1612,7 +1748,7 @@ begin
     if LogonTaskExists() then begin
       Log('setup runs as the system: the server is started by the "{#MyAppName}" task, ' +
           'as the account it names');
-      Exec('schtasks.exe', '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc);
+      Exec(ExpandConstant('{sys}\schtasks.exe'), '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc);
     end else begin
       ServerNotStarted := True;
       Log('setup runs as the system: the server is not started, there is no logon task. ' +
@@ -1625,7 +1761,7 @@ begin
   // through the logon task instead brings it back at its normal, least
   // privileged level.
   else if UpdateMode and LogonTaskExists() then
-    Exec('schtasks.exe', '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc)
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc)
   else begin
     // Start the windowless tray server now so provisioning.json is read and
     // the A-record runs, as the person who started Setup: the server never
@@ -1648,7 +1784,7 @@ begin
     end else if LogonTaskExists() then
       // Nobody with their own rights only started Setup: the logon task
       // starts the server at its least-privileged level.
-      Exec('schtasks.exe', '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc)
+      Exec(ExpandConstant('{sys}\schtasks.exe'), '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc)
     else begin
       ServerNotStarted := True;
       Log('server not started: Setup was started with an administrator''s rights and ' +
@@ -1810,7 +1946,7 @@ begin
   if SetupIsSystem then
     LogTaskLeft(VDisplayTaskName)
   else
-    Exec('schtasks.exe', '/Delete /TN "' + VDisplayTaskName + '" /F', '', SW_HIDE,
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "' + VDisplayTaskName + '" /F', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
 #endif
   // The elevated stream worker task: every edition, refreshed so the action
@@ -1913,7 +2049,8 @@ end;
 // leaves it all behind on purpose — reinstalling then finds the machine exactly
 // as the user left it (that is also what the one-click update relies on). This
 // dialog is the opt-in that wipes it instead:
-//   %AppData%\MoonlightWeb\<name>       settings.json, sessions.json, the ACME
+//   %AppData%\MoonlightWeb\<name>       server.json (settings.json before
+//                                        0.5.1), sessions.json, the ACME
 //                                        certificate, logs and crash dumps
 //   HKCU\Software\MoonlightWeb\<name>   the QSettings hive: paired hosts and
 //                                        the Moonlight client identity
@@ -2242,13 +2379,13 @@ begin
     // Stop the running server first: remove the logon task (so it cannot be
     // relaunched), end any task-started instance, then force-kill the tray
     // process. Otherwise MoonlightWeb.exe keeps running and locks {app} files.
-    Exec('schtasks.exe', '/End /TN "{#MyAppName}"', '', SW_HIDE,
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "{#MyAppName}"', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
-    Exec('schtasks.exe', '/Delete /TN "{#MyAppName}" /F', '', SW_HIDE,
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "{#MyAppName}" /F', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
     // The elevated on-demand update launcher goes too — leaving it behind would
     // keep an elevated task pointing at an exe that is no longer there.
-    Exec('schtasks.exe', '/Delete /TN "' + UpdateTaskName + '" /F', '', SW_HIDE,
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "' + UpdateTaskName + '" /F', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
     DelTree(ExpandConstant('{localappdata}\{#MyAppName}\update'), True, True, True);
     // Where --update-apply verified and ran the last installer (~60 MB).
@@ -2261,18 +2398,18 @@ begin
     // The HID passthrough's driver, unless another edition still uses it.
     RunVirtualHidHelper('uninstall');
     // The virtual display helper task and its staging directory.
-    Exec('schtasks.exe', '/Delete /TN "' + VDisplayTaskName + '" /F', '', SW_HIDE,
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "' + VDisplayTaskName + '" /F', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
     DelTree(ExpandConstant('{localappdata}\{#MyAppName}\vdisplay'), True, True, True);
     // The elevated stream worker task.
-    Exec('schtasks.exe', '/Delete /TN "' + WorkerTaskName + '" /F', '', SW_HIDE,
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "' + WorkerTaskName + '" /F', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
     // The launcher service, while the exe that knows how to remove it is still
     // under {app} — and before the taskkill below, which would take it too.
     UnregisterWorkerService();
     // And the policy it pressed Ctrl+Alt+Suppr under, if ours alone.
     ReleaseSasPolicy();
-    Exec('taskkill.exe', '/IM "{#MyAppExe}" /F', '', SW_HIDE,
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM "{#MyAppExe}" /F', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
     // Which ports: read once no server of this install runs any more (one
     // still running, 3 or 4, or not asked, -1, could open an entry after an

@@ -18,6 +18,8 @@
 #pragma once
 
 #include "StreamWorkerHost.h"
+#include "../server/MultiSessionVideo.h"
+#include "../server/SharedStream.h"
 
 #include <QByteArray>
 #include <QElapsedTimer>
@@ -69,11 +71,13 @@ public:
         QString videoPipeline;
         QString tuning;
         QString portalToken;
-        /// The owner left the height to Auto (issue #67, step 2): the feed
-        /// follows its guests' screens, and @p height is this guest's wish.
+        /// What of the host's sound its guests hear (audio_source), the same
+        /// for every guest: the feed captures it once for them all.
+        QString audioSource;
+        /// The height is Auto (issue #67, step 2): the feed follows its
+        /// guests' screens, and @p height is this guest's wish.
         bool autoHeight = false;
-        /// This guest's own Auto height, whatever the owner picked: what it
-        /// weighs once the feed is in Auto.
+        /// This guest's own Auto height: what it weighs once the feed is in Auto.
         int wantHeight = 1080;
         /// The host's shape (width / height) and this guest's network, which
         /// the feed's width and Auto bitrate follow.
@@ -81,14 +85,25 @@ public:
         bool lan = true;
         /// The host's own screen, which Auto never goes above; 0 unknown.
         int hostScreenHeight = 0;
+        /// Several devices on one stream (multi_session_enabled, issue #68): the
+        /// feed is the app's one stream at the shared stream's rules
+        /// (SharedStream.h), @p base under its ceilings, whatever the guests'
+        /// heights or the owner's rung. @p lan is then this device's network as
+        /// AuthManager::fromThisLan read it on the request that opened its stream.
+        bool shared = false;
+        /// server.json's video, validated (MultiSessionVideo::fixed).
+        MultiSessionVideo::Video base;
 
         /// In Auto, every guest of the display shares the feed whatever its
-        /// own height; on a rung, those at that height do.
+        /// own height; on a rung, those at that height do. And only those who
+        /// hear the same sound. The shared stream is the app's one, at its own
+        /// size.
         bool sameFeed(const Spec& o) const
         {
-            if (hostUuid != o.hostUuid || appId != o.appId || autoHeight != o.autoHeight)
+            if (hostUuid != o.hostUuid || appId != o.appId || autoHeight != o.autoHeight ||
+                audioSource != o.audioSource || shared != o.shared)
                 return false;
-            return autoHeight || height == o.height;
+            return shared || autoHeight || height == o.height;
         }
     };
 
@@ -122,22 +137,22 @@ public:
     /// has guests on it, or this share's feed failed for good.
     bool acquire(const Spec& spec, int slot, Ticket& out);
 
-    /// The guest of @p slot is gone (or never made it in). The last one
-    /// leaving stops the feed after kIdleStopMs.
+    /**
+     * The owner's stream on @p slot (an owner slot) watches the running feed
+     * of @p hostUuid / @p appId, whatever its picture (OwnerFeed): it gets its
+     * own token, the same one while it holds it. A rider keeps the feed from
+     * its idle stop, and counts for nothing else — not for Auto, the wishes
+     * or the network. False when no shared feed of that app runs.
+     */
+    bool join(const QString& hostUuid, int appId, int slot, Ticket& out);
+
+    /// The guest or rider of @p slot is gone (or never made it in): its token
+    /// is withdrawn. The last one leaving stops the feed after kIdleStopMs.
     void release(int slot);
 
     /// The owner stopped: the feed goes now, and the next share starts
     /// afresh (a feed given up on is tried again).
     void reset();
-
-    /// The owner picked another height for the guests' picture. A feed with
-    /// guests on it is rebuilt at it under the same pipe — they wait for it
-    /// as for a relaunch after a death, and their decoders take the new size
-    /// on its first keyframe — the width and the rate following, as the guest
-    /// profile's do. An idle feed simply stops: the next guest starts it anew.
-    /// 0 is Auto (ShareManager::kFeedAuto): the feed goes to its connected
-    /// guests' Auto height, lower included, and follows them from then on.
-    void resize(int height);
 
     /// The browser of the guest of @p slot has its stream: in Auto, its
     /// screen counts from now on (issue #67, G1), and the feed may go up.
@@ -146,11 +161,19 @@ public:
     bool running() const { return !m_Worker.isNull(); }
     /// The host the current feed is of, empty when none was ever asked for.
     const QString& hostUuid() const { return m_Spec.hostUuid; }
+    int appId() const { return m_Spec.appId; }
+    /// The feed is the app's one stream of several devices (Spec::shared).
+    bool shared() const { return m_Spec.shared; }
+    int guestCount() const { return static_cast<int>(m_Guests.size()); }
+    bool isRider(int slot) const { return m_Riders.contains(slot); }
 
 signals:
     /// The feed died kMaxFailures times in a row: the guests of @p guestSlots must
     /// leave and rejoin, each on an encoder of its own.
     void failedForGood(const QSet<int>& guestSlots);
+    /// Guests came or went, or the feed was given up: the owner's switch
+    /// (OwnerFeed::Switch) reads guestCount() again.
+    void guestsChanged();
 
 private:
     /// Start the worker for m_Spec on m_Pipe; @p how, the way the previous
@@ -169,9 +192,21 @@ private:
     void rebuild(const char* why);
     /// In Auto: where the connected guests want the feed (feedAutoTarget), and
     /// a rebuild there when it is not — at most one a minute (G2), the next
-    /// one waiting on m_AutoTimer. @p ownerPick: the owner has just picked
-    /// Auto, which may lower it and does not wait.
-    void reconsider(bool ownerPick = false);
+    /// one waiting on m_AutoTimer.
+    void reconsider();
+    /// Several devices on one stream: the feed's picture from its devices'
+    /// networks (an Internet one at once, back to this network's after
+    /// SharedStream::kBackToLanMs with none back), rebuilt when it changes.
+    void applyShared();
+    /// The token of @p slot, drawn now if it has none (a running feed is
+    /// told: grant).
+    QByteArray tokenFor(int slot);
+    /// Someone watches the feed: a guest or a rider. What its worker's life
+    /// (idle stop, relaunch, rebuild) follows.
+    bool watched() const { return !m_Guests.isEmpty() || !m_Riders.isEmpty(); }
+    /// The feed goes for good: its riders' tokens with it. Their streams end
+    /// with the feed, and their pages come back on encoders of their own.
+    void dropRiders();
 
     /// What a guest on the feed would like, as Auto weighs it.
     struct Want
@@ -184,10 +219,15 @@ private:
     QString m_Edition;
     Spec m_Spec;
     QString m_Pipe;
-    QByteArray m_Token;
+    /// slot → its own token on the feed's pipe (feedpipe::newToken()), drawn
+    /// at its acquire, withdrawn at its release. Only ever given to the
+    /// workers: never to a page, an API answer or a log.
+    QHash<int, QByteArray> m_SlotTokens;
     QPointer<StreamWorkerHost> m_Worker;
     StreamWorkerHost::Launch m_Launch = StreamWorkerHost::Launch::Plain;
     QSet<int> m_Guests;
+    /// The owner slots watching the feed (join): never in m_Guests.
+    QSet<int> m_Riders;
     /// slot → that guest's wish; kept for every guest, so that the owner
     /// picking Auto under a running feed knows them already.
     QHash<int, Want> m_Wants;
@@ -204,4 +244,11 @@ private:
     /// Given up on for this share: its guests encode on their own until the
     /// owner stops (reset()).
     bool m_Failed = false;
+    /// Several devices on one stream: whether one is on the Internet, the
+    /// rebuilds that follows (one per window), and the network the running
+    /// feed was started for. m_NetTimer asks again when either is due.
+    SharedStream::FeedNetwork m_Net;
+    bool m_LiveInternet = false;
+    QTimer m_NetTimer;
+    QElapsedTimer m_Clock;
 };

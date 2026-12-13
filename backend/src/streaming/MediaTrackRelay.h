@@ -71,10 +71,10 @@ public:
 
     void endFromSignaling() override;
 
-    void notifyClientTakenOver(const QJsonObject& detail = QJsonObject()) override;
+    void notifyClientTakenOver() override;
 
     void notifyClientRevoked() override;
-    void notifyClientSessionEnded() override;
+    void notifyClientSessionEnded(const QJsonObject& detail = QJsonObject()) override;
 
     void requestIdrFrame() override;
 
@@ -130,6 +130,12 @@ private:
     // is correct for any frame rate (30/60/90/120...) and reflects real jitter.
     // Main-thread only (called from onVideoFrame / sendBufferedKeyframe).
     uint32_t computeRtpTimestamp();
+
+    // A frame with no NAL unit after a start code is not sent. Counted, and
+    // said in the log on the first one and every 100th after it. Under
+    // m_VideoMutex, like the two send paths that call it.
+    void noteFrameWithoutNal();
+    uint64_t m_FramesWithoutNal = 0;
 
     // IDR request throttle with exponential backoff (300 ms → 5 s while requests
     // keep firing without a keyframe getting through). Browser PLI storms during

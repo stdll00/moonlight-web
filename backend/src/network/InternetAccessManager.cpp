@@ -22,6 +22,7 @@
 #include "UPNPClient.h"
 #include "common/Edition.h"
 #include "server/AppSettings.h"
+#include "server/NetClassify.h"
 
 #include <QHostAddress>
 #include <QJsonArray>
@@ -300,7 +301,7 @@ QJsonObject InternetAccessManager::statusJson() const
     QJsonObject obj;
     obj[QStringLiteral("active")] = m_Active;
     obj[QStringLiteral("domain")] = m_Domain;
-    // True when `domain` in settings.json is a user-owned FQDN, served as-is
+    // True when `domain` in server.json is a user-owned FQDN, served as-is
     // with a certificate the user provides.
     obj[QStringLiteral("custom_domain")] = m_CustomDomain;
     // Version of the stored consent record (0 when none). A record without a
@@ -325,7 +326,7 @@ QJsonObject InternetAccessManager::statusJson() const
     // never through the rendezvous, which is how every user reaches the app.
     // Offering it there is offering a choice that silently becomes another one.
     // The capability itself is untouched: it stays the last rung of the `auto`
-    // fallback chain for a LAN-IP browser, and a settings.json written by hand
+    // fallback chain for a LAN-IP browser, and a server.json written by hand
     // is still honoured. `transport_mode: "all"` (the `auto` chain, unchanged)
     // puts it back in the selector for those who reach the host directly — a
     // LAN IP, or a domain of their own. It stays offered while `wss` is the
@@ -366,6 +367,17 @@ QJsonObject InternetAccessManager::statusJson() const
     // in front): a notice for the admin page, never an error. A yes or a no,
     // with no address in it, so the remote view can keep it too.
     obj[QStringLiteral("behind_another_nat")] = m_BehindAnotherNat;
+    // What kind of outside address the router reports for itself, once it
+    // answers over UPnP: "public", "private" (a second router in front of it),
+    // "operator" (the provider's NAT) or "unknown". The admin page puts it
+    // together with how far the shared ports reach, to say when the link may
+    // not work from outside or from this home network (frontend LinkReach.js).
+    // A word, like the notice above: the address itself is never given here.
+    const bool routerAnswers =
+        m_Settings->upnpEnabled() && m_RouterPorts &&
+        m_RouterPorts->gatewayState() == RouterPortAllocator::GatewayState::Ready;
+    obj[QStringLiteral("router_address_kind")] = QLatin1String(
+        routerAnswers ? NetClassify::routerAddressKind(m_RouterPorts->publicIp()) : "unknown");
     if (!m_LastError.isEmpty()) obj[QStringLiteral("last_error")] = m_LastError;
 
     return obj;
@@ -436,7 +448,7 @@ void InternetAccessManager::ensureIdentifiers()
         }
     }
 
-    // Bring-your-own-domain: a valid FQDN in settings.json is the user's, so
+    // Bring-your-own-domain: a valid FQDN in server.json is the user's, so
     // keep it verbatim — rewriting the sentinel here would silently drop it at
     // every boot, and CertManager would then CN-check their certificate against
     // a domain they never asked for.

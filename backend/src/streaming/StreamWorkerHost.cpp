@@ -110,7 +110,7 @@ void StreamWorkerHost::prepare(const QJsonObject& config, QStringList& args,
     // the worker's own lines have to pass before they are relayed here.
     if (mw::run::verbose()) withSettings[QStringLiteral("verbose")] = true;
     // And for the keyboard's settings: a worker started as SYSTEM reads the
-    // settings.json of SYSTEM's profile, never the owner's, so it would type
+    // server.json of SYSTEM's profile, never the owner's, so it would type
     // by the default whatever the owner chose, and never log the keys.
     {
         const AppSettings settings;
@@ -118,11 +118,11 @@ void StreamWorkerHost::prepare(const QJsonObject& config, QStringList& args,
         withSettings[QStringLiteral("keyboardHostLayout")] = settings.keyboardHostLayout();
         if (settings.keyboardDebug()) withSettings[QStringLiteral("keyboardDebug")] = true;
         // The admin's « Network priority » box, by the same trap: SYSTEM's
-        // settings.json, which nobody writes, says marked. And the bench's
+        // server.json, which nobody writes, says marked. And the bench's
         // MW_DSCP, which a worker the service starts does not inherit.
         withSettings[QStringLiteral("packetMarking")] = settings.packetMarking();
         withSettings[QStringLiteral("iceTcpPassive")] = settings.iceTcpPassive();
-        // The device the viewer's microphone plays into (settings.json
+        // The device the viewer's microphone plays into (server.json
         // mic_device), by the same trap: SYSTEM's file would say auto.
         withSettings[QStringLiteral("micDevice")] = settings.micDevice();
         if (settings.debugIceDropUdp()) withSettings[QStringLiteral("debugIceDropUdp")] = true;
@@ -681,12 +681,10 @@ void StreamWorkerHost::killIfStillRunningAfter(const char* what)
     });
 }
 
-void StreamWorkerHost::notifyTakenOver(const QJsonObject& detail)
+void StreamWorkerHost::notifyTakenOver()
 {
     m_StopAsked = true;
-    QJsonObject command = TakeoverNotice::clean(detail);
-    command.insert(QStringLiteral("cmd"), QStringLiteral("takenOver"));
-    sendJson(command);
+    sendCommand("takenOver");
     killIfStillRunningAfter("takenOver");
 }
 
@@ -697,10 +695,12 @@ void StreamWorkerHost::notifyRevoked()
     killIfStillRunningAfter("revoked");
 }
 
-void StreamWorkerHost::notifySessionEnded()
+void StreamWorkerHost::notifySessionEnded(const QJsonObject& detail)
 {
     m_StopAsked = true;
-    sendCommand("sessionEnded");
+    QJsonObject command = TakeoverNotice::clean(detail);
+    command.insert(QStringLiteral("cmd"), QStringLiteral("sessionEnded"));
+    sendJson(command);
     killIfStillRunningAfter("sessionEnded");
 }
 
@@ -781,6 +781,10 @@ void StreamWorkerHost::onStdoutData(const QByteArray& data)
             }
             // Up after a connection by the shared TCP port: a browser on 443
             count443IfUp();
+        } else if (type == QLatin1String("firstFrame")) {
+            // Only what this worker's own output says, once; anything the
+            // event carries is ignored.
+            m_FirstFrameSeen = true;
         } else if (type == QLatin1String("hidAdopted")) {
             // The worker holds its copies of the kept devices: ours go.
             if (m_HidBatch) HidParkingTransfer::settle(m_HidBatch, true);
@@ -794,7 +798,7 @@ void StreamWorkerHost::onStdoutData(const QByteArray& data)
         } else if (type == QLatin1String("iceMux")) {
             onMuxEvent(event);
         } else if (type == QLatin1String("inputSeen")) {
-            m_LastInputMs = QDateTime::currentMSecsSinceEpoch();
+            m_LastInputMs = InputActivity::monotonicMs();
         } else if (type == QLatin1String("mouseKeys")) {
             m_MouseKeysHeld = event["on"].toBool();
             m_MouseKeysSaved = m_MouseKeysHeld ? event["saved"].toObject() : QJsonObject();

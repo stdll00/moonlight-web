@@ -52,6 +52,8 @@ const char* reasonName(ShareManager::EndReason reason)
     case ShareManager::EndReason::Expired: return "expired";
     case ShareManager::EndReason::PinAbuse: return "pin-abuse";
     case ShareManager::EndReason::GuestLeft: return "guest-left";
+    case ShareManager::EndReason::StreamEnded: return "stream-ended";
+    case ShareManager::EndReason::IdleTimeout: return "idle";
     }
     return "unknown";
 }
@@ -63,11 +65,6 @@ bool ShareManager::isValidTtl(qint64 secs)
     for (const qint64 choice : kTtlChoices)
         if (secs == choice) return true;
     return false;
-}
-
-bool ShareManager::isValidFeedHeight(int height)
-{
-    return height == kFeedAuto || height == 720 || height == 1080 || height == 1440;
 }
 
 QString ShareManager::sanitizeName(const QString& name)
@@ -206,7 +203,7 @@ QList<ShareManager::SlotStatus> ShareManager::status()
         const Slot* s = &m_Slots[slot];
         SlotStatus st;
         st.slot = slot;
-        // A booth's guest goes by the machine that joined, not by the row's
+        // A joined device goes by the machine that joined, not by the row's
         // label, which stays the owner's for the next invitation.
         st.name = s->activation.booth ? s->activation.label : s->name;
         st.booth = s->activation.booth;
@@ -237,7 +234,10 @@ QList<ShareManager::SlotStatus> ShareManager::status()
 bool ShareManager::activate(int slot, const QString& hostUuid, int appId, qint64 ttlSecs,
                             QString& outToken, QString& outPin, SlotStatus& outStatus)
 {
-    if (!isPlayerSlot(slot)) return false;
+    // Only the board's rows: the seats above them are for joined devices.
+    if (!isInviteSlot(slot)) return false;
+    // Nor a row a joined device holds: opening it again would end its stream.
+    if (isBooth(slot)) return false;
     // A share is an invitation onto a *specific* host. With no host there is
     // nothing to bind the link to, and an unbound link is exactly the cross-host
     // hole we are closing.
@@ -293,7 +293,9 @@ bool ShareManager::activate(int slot, const QString& hostUuid, int appId, qint64
 int ShareManager::freeSlot()
 {
     pruneExpired();
-    for (int slot = kFirstSlot; slot <= kLastSlot; ++slot)
+    // Highest first, so the invitation rows stay free for the owner's links
+    // for as long as there is a seat above them.
+    for (int slot = kLastSlot; slot >= kFirstSlot; --slot)
         if (!m_Slots[slot].activation.live()) return slot;
     return -1;
 }
@@ -327,6 +329,7 @@ bool ShareManager::activateBound(int slot, const QString& hostUuid, int appId,
     if (!act.permissions.gamepad) act.permissions.hid = false;
     act.ttlSecs = 0; // as long as the stream it joined
     act.activatedAt = now;
+    act.joinedAtSecs = now;
     act.hostUuid = hostUuid;
     act.appId = appId;
     act.booth = true;
@@ -335,7 +338,7 @@ bool ShareManager::activateBound(int slot, const QString& hostUuid, int appId,
 
     // Not saved: share.json has nothing to say about it (see save()).
     emit slotChanged(slot);
-    Logger::info(QStringLiteral("[Share] Slot %1 joined by a booth's stream PIN on host %2 "
+    Logger::info(QStringLiteral("[Share] Slot %1 given to a device joining the stream on host %2 "
                                 "(access=%3)")
                      .arg(slot)
                      .arg(hostUuid, act.permissions.accessLevel()));
@@ -349,11 +352,29 @@ bool ShareManager::isBooth(int slot)
     return s && s->activation.live() && s->activation.booth;
 }
 
+qint64 ShareManager::joinedAt(int slot)
+{
+    return isBooth(slot) ? m_Slots[slot].activation.joinedAtSecs : 0;
+}
+
 void ShareManager::markHolder(int slot, const QString& holder)
 {
     Slot* s = slotFor(slot);
     if (s && s->activation.live() && s->activation.booth && s->activation.holder.isEmpty())
         s->activation.holder = holder;
+}
+
+void ShareManager::setSeatOwner(int slot, const StreamOwner& owner)
+{
+    Slot* s = slotFor(slot);
+    if (s && s->activation.live()) s->activation.seatOwner = owner;
+}
+
+StreamOwner ShareManager::seatOwner(int slot)
+{
+    pruneExpired();
+    const Slot* s = slotFor(slot);
+    return s && s->activation.live() ? s->activation.seatOwner : StreamOwner{};
 }
 
 int ShareManager::boothSeatOf(const QString& hostUuid, const QString& holder)
@@ -378,6 +399,8 @@ bool ShareManager::reissueBound(int slot, QString& outToken, QString& outCookie)
     outCookie = randomToken();
     // One device's seat: the new cookie replaces the old one.
     s->activation.cookieHashes = QStringList{hash(outCookie)};
+    // Joined again: its start is under way again.
+    s->activation.joinedAtSecs = QDateTime::currentSecsSinceEpoch();
     emit slotChanged(slot);
     return true;
 }
@@ -416,8 +439,8 @@ bool ShareManager::setPermissions(int slot, const Permissions& perms)
     if (s->activation.permissions == perms) return true;
 
     s->activation.permissions = perms;
-    // Remembered for the next opening of the row — not a booth guest's level,
-    // which is the booth's to set (booth_join_level), not the row's.
+    // Remembered for the next opening of the row — not a joined device's
+    // level, which is multi_session_level's, not the row's.
     if (!s->activation.booth) s->lastPermissions = perms;
     save();
 
@@ -437,6 +460,8 @@ bool ShareManager::setTtl(int slot, qint64 ttlSecs)
     pruneExpired();
     Slot* s = slotFor(slot);
     if (!s) return false;
+    // A joined device's seat lives as long as the stream it joined, no shorter.
+    if (s->activation.live() && s->activation.booth) return false;
     s->lastTtlSecs = ttlSecs;
     if (!s->activation.live()) {
         save();
@@ -472,16 +497,6 @@ bool ShareManager::setName(int slot, const QString& name)
     s->name = clean;
     save();
     emit slotChanged(slot);
-    return true;
-}
-
-bool ShareManager::setFeedHeight(int height)
-{
-    if (!isValidFeedHeight(height)) return false;
-    if (m_FeedHeight == height) return true;
-    m_FeedHeight = height;
-    save();
-    emit feedHeightChanged(height);
     return true;
 }
 
@@ -525,8 +540,9 @@ void ShareManager::deactivateAll(EndReason reason)
 {
     bool any = false;
     for (int slot = kFirstSlot; slot <= kLastSlot; ++slot) {
-        if (!m_Slots[slot].activation.live()) continue;
-        clearActivation(slot, reason);
+        const Activation& act = m_Slots[slot].activation;
+        if (!act.live()) continue;
+        clearActivation(slot, act.booth ? EndReason::StreamEnded : reason);
         any = true;
     }
     if (any) {
@@ -543,7 +559,10 @@ void ShareManager::deactivateForHost(const QString& hostUuid, EndReason reason)
     for (int slot = kFirstSlot; slot <= kLastSlot; ++slot) {
         const Activation& act = m_Slots[slot].activation;
         if (!act.live() || act.hostUuid != hostUuid) continue;
-        clearActivation(slot, reason);
+        // A device that joined goes because the stream it joined ended for
+        // everyone, whatever ended it: its page goes back to the host's apps
+        // (issue #68). An invited guest's goes as the owner's doing.
+        clearActivation(slot, act.booth ? EndReason::StreamEnded : reason);
         any = true;
     }
     if (any) {
@@ -591,7 +610,7 @@ ShareManager::PinOutcome ShareManager::redeemPin(const QString& token, const QSt
 
     int slot = -1;
     Slot* s = slotForTokenHash(hash(token), &slot);
-    // A booth's guest has no PIN of its own to redeem: its link answers no PIN,
+    // A joined device has no PIN of its own to redeem: its link answers no PIN,
     // and tries against it count towards nothing (they cannot end it either).
     if (s && s->activation.booth) s = nullptr;
     const bool matched =
@@ -699,7 +718,7 @@ void ShareManager::setStreaming(int slot, bool streaming)
     // Nothing freezes here any more: the policy follows the owner's board for
     // the whole life of the stream (see permissionsChanged).
     emit slotChanged(slot);
-    // A booth guest's picture gone: the PIN they read changes (issue #68).
+    // A joined device's picture gone (issue #68).
     if (!streaming && s->activation.booth) emit boothGuestStreamEnded(slot);
 }
 
@@ -865,7 +884,7 @@ void ShareManager::save()
         obj[QStringLiteral("name")] = s.name;
         obj[QStringLiteral("lastPermissions")] = s.lastPermissions.toJson();
         obj[QStringLiteral("lastTtlSecs")] = s.lastTtlSecs;
-        // A booth's guest lives as long as the stream it joined, which a
+        // A joined device's seat lives as long as the stream it joined, which a
         // restart ends: it is never written, so never brought back.
         if (s.activation.live() && !s.activation.booth) {
             QJsonObject act;
@@ -898,10 +917,10 @@ void ShareManager::save()
 
     QJsonObject root;
     root[QStringLiteral("slots")] = slotArray;
-    // Auto as its own key: a build from before it reads feedHeight alone, and
-    // takes the 1080 it finds there for Auto as it always took it.
-    root[QStringLiteral("feedHeight")] = m_FeedHeight == kFeedAuto ? 1080 : m_FeedHeight;
-    root[QStringLiteral("feedAuto")] = m_FeedHeight == kFeedAuto;
+    // The guests' picture is always Auto. Both keys stay for an older build
+    // reading this file: it takes feedAuto, or a bare 1080, for Auto.
+    root[QStringLiteral("feedHeight")] = 1080;
+    root[QStringLiteral("feedAuto")] = true;
     QJsonObject linkAddress;
     for (auto it = m_LinkAddress.cbegin(); it != m_LinkAddress.cend(); ++it)
         linkAddress[it.key()] = it.value();
@@ -926,15 +945,8 @@ void ShareManager::load()
 
     const qint64 now = QDateTime::currentSecsSinceEpoch();
     const QJsonObject root = doc.object();
-    // A file from before Auto (no feedAuto) wrote 1080 whether the owner had
-    // picked it or never touched the choice, its default: that one becomes
-    // Auto, the new default. 720 and 1440 were always the owner's pick, and
-    // stay it.
-    const int feedHeight = root.value(QStringLiteral("feedHeight")).toInt(1080);
-    const bool feedAuto = root.contains(QStringLiteral("feedAuto"))
-                              ? root.value(QStringLiteral("feedAuto")).toBool(true)
-                              : feedHeight != 720 && feedHeight != 1440;
-    m_FeedHeight = feedAuto || !isValidFeedHeight(feedHeight) ? kFeedAuto : feedHeight;
+    // feedHeight and feedAuto are not read: the guests' picture is Auto
+    // whatever an older build wrote there.
     const QJsonObject linkAddress = root.value(QStringLiteral("linkAddress")).toObject();
     for (auto it = linkAddress.begin(); it != linkAddress.end(); ++it) {
         const QString id = it.value().toString();
@@ -945,7 +957,8 @@ void ShareManager::load()
     for (const QJsonValue& v : slotArray) {
         const QJsonObject obj = v.toObject();
         const int slot = obj.value(QStringLiteral("slot")).toInt(-1);
-        if (!isPlayerSlot(slot)) continue;
+        // Only invitation rows are ever written (a joined seat never is).
+        if (!isInviteSlot(slot)) continue;
 
         Slot& s = m_Slots[slot];
         s.name = sanitizeName(obj.value(QStringLiteral("name")).toString());

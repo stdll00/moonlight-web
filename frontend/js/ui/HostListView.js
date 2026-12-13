@@ -331,7 +331,13 @@ export class HostListView {
                     stopSessionBtn.disabled = true;
                     stopSessionBtn.textContent = t('hosts.stopSessionWorking');
                     BackendClient.stopHostSession(uuid)
-                        .catch((err) => console.error('[MW] Stop session failed:', err))
+                        .catch((err) => {
+                            console.error('[MW] Stop session failed:', err);
+                            // Several devices on one stream: one that joined it
+                            // keeps it from being ended for all of them here.
+                            if (err?.responseBody?.error === 'not_your_stream')
+                                Toast.error(t('multiSession.stopSessionRefused'));
+                        })
                         .finally(() => {
                             this._closeAllMenus();
                             this.refresh();
@@ -450,7 +456,11 @@ export class HostListView {
                         })
                         .catch((err) => {
                             console.error('[MW] Quit app failed:', err);
-                            Toast.error(t('apps.quitFailed', { name }));
+                            Toast.error(
+                                err?.responseBody?.error === 'not_your_stream'
+                                    ? t('multiSession.stopSessionRefused')
+                                    : t('apps.quitFailed', { name }),
+                            );
                         })
                         .finally(() => {
                             this.renderList();
@@ -938,6 +948,10 @@ export class HostListView {
                 h.currentGameId,
                 h.resumableApps,
                 h.restartSupported,
+                // Other devices on a stream of the host, and whether this one may
+                // end them (issue #68): the card's line and its Stop session.
+                h.othersStreaming,
+                h.stopOffered,
                 // The native host's display state: without it here a virtual
                 // display going off never reaches the card, nor the app list
                 // the card then asks for again.
@@ -960,6 +974,8 @@ export class HostListView {
             host.restartSupported,
             host.currentGameId,
             host.resumableApps,
+            host.othersStreaming,
+            host.stopOffered,
             // The native host's display state: a screen appearing or leaving
             // must repaint the card from empty state to grid and back.
             JSON.stringify(host.nativeDisplay),
@@ -1143,6 +1159,15 @@ export class HostListView {
         return host.returnsFromRemoteDesktop || (host.opensSignInScreen && !this._booth());
     }
 
+    /**
+     * Whether the card offers Stop session: an app is running there, or other
+     * devices still stream the host and this one may end them (stop_offered,
+     * issue #68).
+     */
+    _offersStopSession(host) {
+        return host.currentGameId > 0 || (host.othersStreaming > 0 && host.stopOffered);
+    }
+
     renderCard(host) {
         const cls = host.statusClass;
         // Booth mode leaves the menu one entry, Stop session, and hides it
@@ -1161,10 +1186,23 @@ export class HostListView {
                                 ? `<div class="host-gpu">${this.esc(host.displayGpu)}</div>`
                                 : ''
                         }
+                        ${
+                            // Other devices still on a stream of this host
+                            // (issue #68), though this one left it.
+                            host.othersStreaming > 0
+                                ? `<div class="host-others-streaming">${this.esc(
+                                      host.othersStreaming === 1
+                                          ? t('multiSession.otherDeviceWatching')
+                                          : t('multiSession.otherDevicesWatching', {
+                                                count: host.othersStreaming,
+                                            }),
+                                  )}</div>`
+                                : ''
+                        }
                     </div>
                     <span class="status-badge ${cls}">${host.statusLabel}</span>
                     <div class="host-card-menu"${
-                        this.plainHttp || (booth && !(host.currentGameId > 0))
+                        this.plainHttp || (booth && !this._offersStopSession(host))
                             ? ' style="display: none"'
                             : ''
                     }>
@@ -1215,7 +1253,7 @@ export class HostListView {
                                 // host but this browser has no stream view to
                                 // stop it from (tab closed, another device, or
                                 // players holding the session open).
-                                host.currentGameId > 0
+                                this._offersStopSession(host)
                                     ? `<button class="host-menu-item btn-stop-session" data-uuid="${host.uuid}">${t('hosts.stopSession')}</button>`
                                     : ''
                             }
@@ -1248,7 +1286,9 @@ export class HostListView {
                                     : ''
                             }
                             ${
-                                booth
+                                // This PC's own host stays while the native host
+                                // is enabled: the server refuses to remove it.
+                                booth || host.backendType === 'native'
                                     ? ''
                                     : `<button class="host-menu-item btn-remove" data-uuid="${host.uuid}">${t('common.remove')}</button>`
                             }
@@ -2236,7 +2276,7 @@ export class HostListView {
                     <h3>${this.esc(t('hosts.addManually'))}</h3>
                     <p class="pairing-instruction">${this.esc(t('hosts.promptManual'))}</p>
                     <input type="text" class="settings-input manual-add-input"
-                           placeholder="192.168.1.5" autocomplete="off"
+                           placeholder="${this.esc(t('hosts.manualPlaceholder'))}" autocomplete="off"
                            autocapitalize="none" autocorrect="off" spellcheck="false" />
                     <div class="pairing-actions">
                         <button class="btn btn-secondary manual-add-cancel">${t('common.cancel')}</button>

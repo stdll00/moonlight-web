@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "InputActivity.h"
+
 #include <QDateTime>
 #include <QObject>
 #include <QProcess>
@@ -185,14 +187,13 @@ public:
     /// Graceful local teardown ({"cmd":"quit"}), hard-kill after 5s.
     void requestQuit();
     /// Notify the browser it was taken over, then teardown (worker side).
-    /// @p detail: how and by whom, in a booth whose streams have PINs
-    /// (TakeoverNotice); only what a notice may carry is sent.
-    void notifyTakenOver(const QJsonObject& detail = QJsonObject());
+    void notifyTakenOver();
     /// Notify the browser its device was revoked, then teardown (worker side).
     void notifyRevoked();
-    /// Notify an invited player that the owner ended the shared session, then
-    /// teardown (worker side).
-    void notifySessionEnded();
+    /// Notify an invited player that the owner ended the shared session, or any
+    /// viewer that its stream was ended for it, then teardown (worker side).
+    /// @p detail: why (TakeoverNotice); only what a notice may carry is sent.
+    void notifySessionEnded(const QJsonObject& detail = QJsonObject());
 
     /// Swap the input policy under a running stream. The owner moved this
     /// player's permissions on the sharing board; the worker applies them to the
@@ -227,17 +228,26 @@ public:
     /// something outside killed it. Settled before ended() is emitted.
     bool crashed() const { return m_Crashed; }
 
+    /// The worker told, on its own output, that its stream's first picture
+    /// came in ({"event":"firstFrame"}). Read once by the supervisor when a
+    /// standby's wait runs out (server/DualSupport.h).
+    bool firstFrameSeen() const { return m_FirstFrameSeen; }
+    /// Still carrying its stream: the child runs, has not said its session is
+    /// over, and was not asked to stop.
+    bool stillStreaming() const { return isRunning() && !m_EndedEmitted && !m_StopAsked; }
+
     /// The id this stream's page knows it by (StreamEnds), set by the
     /// supervisor that starts it.
     void setStreamId(const QString& id) { m_StreamId = id; }
     const QString& streamId() const { return m_StreamId; }
 
     /// When somebody last used this stream (a key, the mouse, a finger, a
-    /// pad its policy let through), as its worker reported it, give or take
-    /// InputActivity::kReportMs; 0 until somebody does. For a booth's idle
-    /// take-over (booth_stream_pin).
+    /// pad its policy let through), as this process heard it from its worker,
+    /// give or take InputActivity::kReportMs; 0 until somebody does. For the
+    /// idle timeout (session_idle_timeout_minutes), on
+    /// InputActivity::monotonicMs().
     qint64 lastInputMs() const { return m_LastInputMs; }
-    /// When this stream's worker was made, in ms since the epoch.
+    /// When this stream's worker was made, on InputActivity::monotonicMs().
     qint64 createdMs() const { return m_CreatedMs; }
 
     /// The app whose sound a running stream carries under "Stream audio from"
@@ -333,13 +343,14 @@ private:
     bool m_ResponseEmitted = false;
     bool m_EndedEmitted = false;
     bool m_ViewerConnectedEmitted = false;
+    bool m_FirstFrameSeen = false;
     /// A quit or one of the notices was sent: whatever follows is no crash.
     bool m_StopAsked = false;
     /// This process killed it, after a stop it did not finish in time.
     bool m_KilledAfterStop = false;
     bool m_Crashed = false;
     QString m_StreamId;
-    const qint64 m_CreatedMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 m_CreatedMs = InputActivity::monotonicMs();
     qint64 m_LastInputMs = 0;
     /// The kept wheels handed to this worker (HidParkingTransfer), until it
     /// says it took them; 0 when none are out.

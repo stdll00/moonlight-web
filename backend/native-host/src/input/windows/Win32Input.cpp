@@ -30,6 +30,9 @@
 // ImmGetDefaultIMEWnd: whether an input method is open where text goes.
 #include <imm.h>
 
+// After windows.h, which it would otherwise include lean.
+#include "WinPen.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -423,6 +426,7 @@ const char* describe(InputEvent::Type type)
     case InputEvent::Type::ControllerRemoval: return "controller removal";
     case InputEvent::Type::LockKeySync: return "lock-key sync";
     case InputEvent::Type::SecureAttention: return "Ctrl+Alt+Suppr";
+    case InputEvent::Type::Pen: return "pen";
     }
     return "event";
 }
@@ -908,6 +912,31 @@ bool Win32Input::start(std::string& error)
     }
 
     m_Follow = platform::runningAsSystem();
+    // The host's pen, before the follower starts (it repeats the pen's frames
+    // for a SYSTEM worker) and before m_Started. Not on the sign-in screen,
+    // which takes keyboard and mouse only.
+    m_PenTrack = PenTrack{};
+    m_PenDesktopOk = true;
+    if (!platform::signInScreenOnly()) {
+        auto pen = std::make_unique<WinPen>();
+        std::string why;
+        // The repeat's own look at the gate, on its thread: the window under
+        // the pen, read afresh (no cache, which is the input thread's), and
+        // for a SYSTEM worker the desktop the follower stands on.
+        auto gate = [this](int x, int y) {
+            if (m_Follow && !m_PenDesktopOk) return false;
+            HWND target = windowAt(POINT{x, y});
+            if (!target) target = ::GetForegroundWindow();
+            const char* why = gateReason(standingOf(target));
+            return why[0] == 0;
+        };
+        if (pen->open(!m_Follow, std::move(gate), why)) {
+            m_Pen = std::move(pen);
+            log::info("[native] input: a pen of our own (synthetic pointer device)");
+        } else {
+            log::info("[native] input: no pen: " + why);
+        }
+    }
     if (m_Follow) {
         m_FollowerQuit = false;
         m_Follower = std::thread([this] { runFollower(); });
@@ -953,6 +982,18 @@ void Win32Input::stop()
         m_Follow = false;
     } else {
         releaseAll();
+    }
+    // After the release above, which lifted it: no pen left on the host.
+    if (m_Pen) {
+        const uint64_t refused = m_Pen->refused();
+        m_Pen->close();
+        m_Pen.reset();
+        log::info("[native] input: our pen let go of" +
+                  (refused ? ", " + std::to_string(refused) + " frame(s) refused by Windows"
+                           : std::string()) +
+                  (m_PenTrack.rejected()
+                       ? ", " + std::to_string(m_PenTrack.rejected()) + " pen event(s) refused"
+                       : std::string()));
     }
     // Unplugged before anything else: a virtual pad that outlived its session
     // would sit in the Windows game controller list forever, and the next game
@@ -1036,6 +1077,9 @@ void Win32Input::forgetHeld()
 
 void Win32Input::releaseAll(const char* when)
 {
+    // The pen first, and whatever else is held: a pen in contact is a button
+    // down too.
+    releasePen();
     std::set<int> keys;
     std::set<int> buttons;
     std::map<int, uint16_t> scans;
@@ -1146,11 +1190,23 @@ void Win32Input::runFollower()
     constexpr auto kRecheck = std::chrono::milliseconds(100);
     auto nextCheck = std::chrono::steady_clock::now();
 
+    // The desktop the follower stands on, for the pen: on the secure desktop
+    // a pen is lifted and goes nowhere.
+    m_PenDesktopOk = platform::isUserDesktop(desktop);
+
     for (;;) {
         std::deque<InputEvent> batch;
+        // The pen's repeat (WinPen.h) on this thread, which is the one on the
+        // desktop: due now, or how long the wait below may last.
+        constexpr auto kNever = (std::chrono::milliseconds::max)();
+        const auto penWait = m_Pen ? m_Pen->repeatIfDue() : kNever;
         {
             std::unique_lock<std::mutex> lock(m_QueueMutex);
-            m_QueueWake.wait(lock, [this] { return m_FollowerQuit || !m_Queue.empty(); });
+            const auto ready = [this] { return m_FollowerQuit || !m_Queue.empty(); };
+            if (penWait == kNever)
+                m_QueueWake.wait(lock, ready);
+            else if (!m_QueueWake.wait_for(lock, penWait, ready))
+                continue;
             if (m_FollowerQuit && m_Queue.empty()) break;
             batch.swap(m_Queue);
         }
@@ -1166,6 +1222,10 @@ void Win32Input::runFollower()
                     // on the new one nothing is pressed, and a key still marked
                     // down would never be released.
                     forgetHeld();
+                    // The pen is a device, whose contact outlives the switch:
+                    // lifted, and kept off any desktop but the user's.
+                    releasePen();
+                    m_PenDesktopOk = platform::isUserDesktop(desktop);
                 }
             }
         }
@@ -1307,6 +1367,7 @@ void Win32Input::injectNow(const InputEvent& event)
     case InputEvent::Type::ControllerRemoval:
         if (m_Gamepad) m_Gamepad->remove(event);
         break;
+    case InputEvent::Type::Pen: injectPen(event); break;
     }
     if (!m_AllowElevated && !event.resync) noteSwitch(event);
 }
@@ -1709,6 +1770,65 @@ void Win32Input::injectMouseMove(int deltaX, int deltaY)
     input.mi.dy = deltaY;
     input.mi.dwFlags = MOUSEEVENTF_MOVE;
     sendOne(input);
+}
+
+bool Win32Input::takesPen()
+{
+    return m_Pen && m_Pen->isOpen();
+}
+
+namespace {
+
+/// A pen event's frame, at its own position on the display.
+WinPenFrame penFrameOn(const capture::DesktopRect& display, const InputEvent& step)
+{
+    int x = display.left;
+    int y = display.top;
+    penPointOnDisplay(display.left, display.top, display.right, display.bottom, step.penX,
+                      step.penY, x, y);
+    return winPenFrame(step, x, y);
+}
+
+} // namespace
+
+void Win32Input::injectPen(const InputEvent& event)
+{
+    if (!m_Pen || !m_Pen->isOpen()) return;
+    // The repeat lifted the pen at a closed gate while the page was quiet:
+    // what PenTrack holds is gone already, and the next event starts afresh.
+    if (m_Pen->takeGateLift()) m_PenTrack.release();
+    // The gate, read now, at every event: a pen above the screen moves the
+    // pointer, and its next touch lands where it is. So a hover is held back
+    // as a click would be, on the window under the pen.
+    bool open = !m_Follow || m_PenDesktopOk;
+    if (open && penEventValid(event)) {
+        int x = 0;
+        int y = 0;
+        if (!penPointOnDisplay(m_DisplayRect.left, m_DisplayRect.top, m_DisplayRect.right,
+                               m_DisplayRect.bottom, event.penX, event.penY, x, y)) {
+            open = false;
+        } else {
+            HWND target = windowAt(POINT{x, y});
+            if (!target) target = ::GetForegroundWindow();
+            const WindowStanding& standing = cachedStanding(target, m_UnderCursor);
+            if (*gateReason(standing)) {
+                open = false;
+                m_Gated.fetch_add(1, std::memory_order_relaxed);
+                reportGate(standing, target);
+            }
+        }
+    }
+    for (const InputEvent& step : m_PenTrack.apply(event, open))
+        m_Pen->send(penFrameOn(m_DisplayRect, step));
+}
+
+void Win32Input::releasePen()
+{
+    const std::vector<InputEvent> lift = m_PenTrack.release();
+    if (!m_Pen || !m_Pen->isOpen()) return;
+    if (m_Pen->takeGateLift()) return; // lifted by the repeat already
+    for (const InputEvent& step : lift)
+        m_Pen->send(penFrameOn(m_DisplayRect, step));
 }
 
 void Win32Input::setDesktopGate(std::shared_ptr<DesktopGate> gate)

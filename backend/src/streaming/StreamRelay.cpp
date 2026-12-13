@@ -121,6 +121,15 @@ StreamRelay::StreamRelay(IMediaEngine* engine, quint16 wsPort, const QSslConfigu
             QString::fromUtf8(QJsonDocument(m).toJson(QJsonDocument::Compact)));
     });
 
+    // The owner's page is told which stream to watch — see DataChannelRelay.
+    connect(m_Shim, &IMediaEngine::feedModeOrdered, this, [this](bool feed) {
+        if (!m_WsClient || m_WsClient->state() != QAbstractSocket::ConnectedState) return;
+        m_WsClient->sendTextMessage(QString::fromUtf8(
+            QJsonDocument(QJsonObject{{QStringLiteral("type"), QStringLiteral("feedmode")},
+                                      {QStringLiteral("feed"), feed}})
+                .toJson(QJsonDocument::Compact)));
+    });
+
     // The pointer the client draws (native host, desktop mode): its shape, then
     // where it is — see DataChannelRelay for both messages. Without them a wss
     // client that asked the host to leave the picture clean drew a plain arrow
@@ -213,9 +222,9 @@ bool StreamRelay::start()
     return true;
 }
 
-void StreamRelay::notifyClientTakenOver(const QJsonObject& detail)
+void StreamRelay::notifyClientTakenOver()
 {
-    sendExitNotice("takeover", detail);
+    sendExitNotice("takeover");
 }
 
 void StreamRelay::notifyClientRevoked()
@@ -223,9 +232,9 @@ void StreamRelay::notifyClientRevoked()
     sendExitNotice("revoked");
 }
 
-void StreamRelay::notifyClientSessionEnded()
+void StreamRelay::notifyClientSessionEnded(const QJsonObject& detail)
 {
-    sendExitNotice("session-ended");
+    sendExitNotice("session-ended", detail);
 }
 
 void StreamRelay::sendExitNotice(const char* type, const QJsonObject& detail)
@@ -680,7 +689,7 @@ void StreamRelay::onWsTextMessage(const QString& message)
 
     // An invited player only gets what the owner ticked. Dropped in silence.
     if (!InputMsg::allowed(type, m_InputPolicy)) return;
-    // Somebody using the stream, for a booth's idle take-over (InputActivity).
+    // Somebody using the stream, for the idle timeout (InputActivity).
     InputActivity::noteIfActivity(type);
 
     if (type == "keydown" || type == "keyup") {

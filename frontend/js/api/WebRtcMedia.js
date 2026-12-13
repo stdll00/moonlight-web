@@ -17,7 +17,8 @@
 
 import * as iosAudioUnlock from '../audio/iosAudioUnlock.js';
 import { closeHidChannel, createHidChannel, sendHidFrame } from '../hid/hidWire.js';
-import { armAudioPlayRetry } from '../util/audioAutoplay.js';
+import { armAudioPlayRetry, armVideoPlayRetry } from '../util/audioAutoplay.js';
+import { LocalUdpCount } from '../util/LocalUdp.js';
 import { forceOpusStereo } from '../util/SdpUtils.js';
 import { openSignalingSocket } from '../net/tunnelBridge.js';
 import {
@@ -27,6 +28,8 @@ import {
     verifyHostSignature,
     extractFingerprint,
     IDENTITY_REFUSED,
+    IDENTITY_CHANGED,
+    offerNamesAnotherHost,
     KEY_REFUSED,
     HOST_KEY_MISSING,
     mayTakeUncheckedOffer,
@@ -131,6 +134,8 @@ export class WebRtcMedia {
         this.audioElement = options.audioElement || null;
         // Cleanup for the autoplay gesture retry, when play() was rejected.
         this._audioRetryCleanup = null;
+        // The same for the <video>, when the browser would not start it.
+        this._videoRetryCleanup = null;
 
         // Callbacks — set by the caller
         this.onOpen = null; // All channels/tracks open
@@ -140,9 +145,13 @@ export class WebRtcMedia {
         this.onStats = null; // (msg: object) stats/pong messages from backend
         this.onTakeover = null; // () session taken over by another device
         this.onRevoked = null; // () this device's access was revoked by the admin
-        this.onSessionEnded = null; // () the owner ended the session we were invited to
+        this.onSessionEnded = null; // (notice) the stream ended: the owner, the tray, or nobody used it
         this.onHostEnded = null; // () the host ended the stream on purpose (app closed there)
         this.onHostLost = null; // () the host side failed (Sunshine crashed, encoder died)
+        // (udpCount, iceConnected, anyCount) this pc's gathering ended (util/LocalUdp.js)
+        this.onGatheringEnd = null;
+        // () the browser would not start the <video> until a tap or a click
+        this.onVideoBlocked = null;
 
         // Stats
         this.stats = { framesReceived: 0, chunksReceived: 0, framesDropped: 0, framesAssembled: 0 };
@@ -191,6 +200,26 @@ export class WebRtcMedia {
      */
     setVideoElement(videoEl) {
         this.videoElement = videoEl;
+    }
+
+    /**
+     * The browser would not start the <video> (NotAllowedError): replay it on
+     * the next tap, click or key (util/audioAutoplay.js), and tell the view,
+     * which says so and waits for it. Armed once per element.
+     */
+    _videoPlayRefused() {
+        const el = this.videoElement;
+        if (!el || this._stopping) return;
+        // Idempotent: an element still armed gives back its own cleanup.
+        this._videoRetryCleanup = armVideoPlayRetry(el);
+        if (typeof this.onVideoBlocked === 'function') this.onVideoBlocked();
+    }
+
+    /** Drop the <video> replay's listeners, if armed (teardown, the view's cap). */
+    dropVideoRetry() {
+        const cleanup = this._videoRetryCleanup;
+        this._videoRetryCleanup = null;
+        if (cleanup) cleanup();
     }
 
     /**
@@ -386,6 +415,7 @@ export class WebRtcMedia {
             this._audioRetryCleanup();
             this._audioRetryCleanup = null;
         }
+        this.dropVideoRetry();
 
         closeHidChannel(this._hidDc);
         this._hidDc = null;
@@ -471,9 +501,25 @@ export class WebRtcMedia {
         console.log('[WebRtcMedia] ICE servers:', JSON.stringify(iceServers));
 
         this.pc = new RTCPeerConnection(config);
+        // This pc's own candidates (UDP ones, and all), judged when its gathering ends.
+        const localUdp = new LocalUdpCount();
+        const gatheringEnded = () => {
+            if (typeof this.onGatheringEnd !== 'function') return;
+            const state = this.pc ? this.pc.iceConnectionState : '';
+            this.onGatheringEnd(
+                localUdp.count,
+                state === 'connected' || state === 'completed',
+                localUdp.any,
+            );
+        };
+        this.pc.onicegatheringstatechange = () => {
+            if (this.pc && this.pc.iceGatheringState === 'complete' && localUdp.end())
+                gatheringEnded();
+        };
 
         // --- ICE candidate handler (filter TURN, prioritize UDP) ---
         this.pc.onicecandidate = (evt) => {
+            if (localUdp.see(evt.candidate)) gatheringEnded();
             if (
                 !evt.candidate ||
                 !this.signalingWs ||
@@ -540,6 +586,9 @@ export class WebRtcMedia {
                     this.videoElement.srcObject = stream;
                     this.videoElement.play().catch((e) => {
                         console.warn('[WebRtcMedia] <video> play() failed:', e.message);
+                        // The browser waits for a tap or a click (its autoplay
+                        // rule): replay it then. Anything else, as it was.
+                        if (e && e.name === 'NotAllowedError') this._videoPlayRefused();
                     });
                 } else {
                     console.warn('[WebRtcMedia] No video element set for video track');
@@ -663,7 +712,7 @@ export class WebRtcMedia {
                     } else if (msg.type === 'revoked') {
                         if (this.onRevoked) this.onRevoked();
                     } else if (msg.type === 'session-ended') {
-                        if (this.onSessionEnded) this.onSessionEnded();
+                        if (this.onSessionEnded) this.onSessionEnded(msg);
                     } else if (msg.type === 'host-ended') {
                         if (this.onHostEnded) this.onHostEnded();
                     } else if (msg.type === 'host-lost') {
@@ -765,6 +814,14 @@ export class WebRtcMedia {
         if (this._mwBind?.hostPublicKey) {
             const ok = await verifyHostSignature(this._mwBind, msg);
             if (!ok) {
+                if (offerNamesAnotherHost(this._mwBind, msg)) {
+                    // Final as well, and the page asks for a PIN (IDENTITY_CHANGED).
+                    console.error(
+                        '[MW-BIND] The host now presents another identity — asking for a PIN',
+                    );
+                    this._onError(IDENTITY_CHANGED);
+                    return;
+                }
                 // Final: see IDENTITY_REFUSED — the launch ends here, whatever
                 // transports are left in the chain.
                 console.error(

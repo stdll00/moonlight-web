@@ -23,8 +23,10 @@
 #include "../MuxRefuse.h"
 #include "../InputActivity.h"
 #include "../InputMessageCodec.h"
+#include "../InputPolicyConfig.h"
 #include "../TakeoverNotice.h"
 #include "../../server/AppSettings.h"
+#include "../../server/OwnerFeed.h"
 #include "mw/native/FeedArbiter.h"
 #include "mw/native/NativeHost.h"
 #include "CoopSessionResolver.h"
@@ -220,6 +222,26 @@ void applyPolicyToLiveGraph(const InputMsg::Policy& policy)
     push(g_State->streamRelay.data());
 }
 
+/// The server's order to the owner's page (server/OwnerFeed.h): watch the
+/// app's shared feed, or an encoder of its own. Through the relay, which
+/// outlives the session (see applyPolicyToLiveGraph), on its own thread.
+void orderFeedModeToLiveGraph(bool feed)
+{
+    if (!g_State) return;
+    auto push = [feed](auto* relay) {
+        if (!relay) return;
+        QMetaObject::invokeMethod(
+            relay,
+            [relay, feed]() {
+                if (IMediaEngine* engine = relay->mediaEngine()) emit engine->feedModeOrdered(feed);
+            },
+            Qt::QueuedConnection);
+    };
+    push(g_State->relay.data());
+    push(g_State->mediaRelay.data());
+    push(g_State->streamRelay.data());
+}
+
 /// Mouse Keys the native engine turned on, and what to put back — or let go —
 /// sent to the server as it happens: a worker that is killed holding them
 /// cannot put them back, the parent can. Straight from the engine, which lives
@@ -246,9 +268,9 @@ void relayMouseKeys(IMediaEngine* engine)
 /// stops calling back into a relay about to be destroyed), then stop + delete
 /// the relay. Exits the process once the relay graphs are gone, 3 s after this
 /// began at the latest (RelayGraphWatch).
-/// @p takeoverDetail: what a take-over notice says beyond itself (TakeoverNotice).
+/// @p endDetail: what a session-ended notice says beyond itself (TakeoverNotice).
 void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded*/,
-                     const QJsonObject& takeoverDetail = QJsonObject())
+                     const QJsonObject& endDetail = QJsonObject())
 {
     if (!g_State || g_State->exiting) return;
     g_State->exiting = true;
@@ -261,9 +283,9 @@ void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded
     if (g_State->relay) {
         DataChannelRelay* r = g_State->relay;
         g_State->relay = nullptr;
-        if (notify == 1 && r->isConnected()) r->notifyClientTakenOver(takeoverDetail);
+        if (notify == 1 && r->isConnected()) r->notifyClientTakenOver();
         if (notify == 2) r->notifyClientRevoked();
-        if (notify == 3) r->notifyClientSessionEnded();
+        if (notify == 3) r->notifyClientSessionEnded(endDetail);
         QObject::disconnect(r, &DataChannelRelay::sessionEnded, nullptr, nullptr);
         graph.watch(r, r->mediaEngine());
         if (r->mediaEngine()) {
@@ -276,9 +298,9 @@ void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded
     if (g_State->mediaRelay) {
         MediaTrackRelay* r = g_State->mediaRelay;
         g_State->mediaRelay = nullptr;
-        if (notify == 1 && r->isConnected()) r->notifyClientTakenOver(takeoverDetail);
+        if (notify == 1 && r->isConnected()) r->notifyClientTakenOver();
         if (notify == 2) r->notifyClientRevoked();
-        if (notify == 3) r->notifyClientSessionEnded();
+        if (notify == 3) r->notifyClientSessionEnded(endDetail);
         QObject::disconnect(r, &MediaTrackRelay::sessionEnded, nullptr, nullptr);
         graph.watch(r, r->mediaEngine());
         if (r->mediaEngine()) {
@@ -291,9 +313,9 @@ void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded
     if (g_State->streamRelay) {
         StreamRelay* r = g_State->streamRelay;
         g_State->streamRelay = nullptr;
-        if (notify == 1 && r->isClientConnected()) r->notifyClientTakenOver(takeoverDetail);
+        if (notify == 1 && r->isClientConnected()) r->notifyClientTakenOver();
         if (notify == 2) r->notifyClientRevoked();
-        if (notify == 3) r->notifyClientSessionEnded();
+        if (notify == 3) r->notifyClientSessionEnded(endDetail);
         QObject::disconnect(r, &StreamRelay::sessionEnded, nullptr, nullptr);
         graph.watch(r, r->mediaEngine());
         if (r->mediaEngine()) {
@@ -384,8 +406,15 @@ int runFeedWorker(const QJsonObject& cfg)
         return 1;
     }
 
-    auto* publisher =
-        new FeedPublisher(cfg["feedPipe"].toString(), cfg["feedToken"].toString().toLatin1(), qApp);
+    auto* publisher = new FeedPublisher(cfg["feedPipe"].toString(), qApp);
+    // The slots on the feed as it starts, each with its own token; later ones
+    // come and go on stdin (grant, revoke). Never logged.
+    const QJsonObject tokens = cfg["feedTokens"].toObject();
+    for (auto it = tokens.begin(); it != tokens.end(); ++it) {
+        bool ok = false;
+        const int slot = it.key().toInt(&ok);
+        if (ok) publisher->grant(slot, it.value().toString().toLatin1());
+    }
     if (!publisher->start(&why)) {
         emitEvent({{QStringLiteral("event"), QStringLiteral("response")},
                    {QStringLiteral("code"), 500},
@@ -498,11 +527,15 @@ int runFeedWorker(const QJsonObject& cfg)
     // decodes nothing else (VIDEO_FORMAT_* masks, as the owner's /start).
     p.clientVideoFormats = cfg["h264"].toBool() ? 0x000F : (0x0F00 | 0x000F);
     p.intraRefresh = true;
-    p.governorFloorPercent = cfg["governorFloorPercent"].toInt(60);
+    p.governorFloorPercent = mw::native::FeedArbiter::kFloorPercent;
     p.followDisplayShape = true;
     p.viewerAdmin = false;
+    // The host's sound, once for every guest of the feed (FeedPublisher::
+    // publishAudio), from the source the server gives its guests. Never the
+    // owner's mute: that is the owner's stream's own.
     p.muteHostAudio = false;
-    p.captureAudio = false;
+    p.captureAudio = true;
+    p.audioSource = cfg["audioSource"].toString().toStdString();
     p.portalRestoreToken = cfg["portalRestoreToken"].toString();
     mw::native::parseVideoPipeline(cfg["nativeVideoPipeline"].toString().toStdString(),
                                    p.videoPipeline);
@@ -520,6 +553,22 @@ int runFeedWorker(const QJsonObject& cfg)
             const QString cmd = msg["cmd"].toString();
             if (cmd == QLatin1String("quit") || cmd == QLatin1String("sessionEnded")) {
                 QMetaObject::invokeMethod(qApp, finish, Qt::QueuedConnection);
+            } else if (cmd == QLatin1String("grant") || cmd == QLatin1String("revoke")) {
+                // A slot joins with its own token, or leaves with it (and its
+                // subscriber is closed). The line is never logged: it carries
+                // the token.
+                const int slot = msg["slot"].toInt(-1);
+                const QByteArray token = msg["token"].toString().toLatin1();
+                const bool grant = cmd == QLatin1String("grant");
+                QMetaObject::invokeMethod(
+                    qApp,
+                    [publisher, slot, token, grant]() {
+                        if (grant)
+                            publisher->grant(slot, token);
+                        else
+                            publisher->revoke(slot);
+                    },
+                    Qt::QueuedConnection);
             } else if (cmd == QLatin1String("codec")) {
                 // A guest arrived whose browser decodes no HEVC: the feed goes
                 // H.264 for everyone, from a new worker. This one's guests are
@@ -604,6 +653,9 @@ int runStreamWorker(QCoreApplication& app)
         // And which of them the router forwards, for what the stream announces.
         if (shared) {
             mw::icemuxclient::setPublic(cfg["iceMuxPublic"].toObject());
+            // Or, the router sitting behind another one, which it forwards at
+            // its private outside address (for a browser behind that one only)
+            mw::icemuxclient::setOuterLan(cfg["iceMuxOuterLan"].toObject());
         } else {
             emitEvent({{QStringLiteral("event"), QStringLiteral("iceMux")},
                        {QStringLiteral("op"), QStringLiteral("refused")}});
@@ -864,7 +916,9 @@ int runStreamWorker(QCoreApplication& app)
     // A guest on the guests' shared feed: absent → this session captures.
     session->setSharedFeed(cfg["feedPipe"].toString(), cfg["feedToken"].toString().toLatin1(),
                            cfg["feedSlot"].toInt(-1));
-    if (!cfg["feedPipe"].toString().isEmpty()) yieldGuestWorkerToOwner();
+    // The owner on the feed (server/OwnerFeed.h) is the owner: it yields to nobody.
+    if (!cfg["feedPipe"].toString().isEmpty() && !cfg["feedOwner"].toBool(false))
+        yieldGuestWorkerToOwner();
     session->setClientPresentation(cfg["clientRefreshMilliHz"].toInt(0),
                                    cfg["clientVsync"].toBool(false),
                                    cfg["clientTearingReal"].toBool(false));
@@ -900,23 +954,24 @@ int runStreamWorker(QCoreApplication& app)
         QByteArray::fromBase64(cfg["mwBindBrowserKey"].toString().toUtf8()));
     session->setAutoMode(cfg["autoMode"].toBool(true));
     session->setWsPath(cfg["wsPath"].toString(QStringLiteral("/ws")));
-    // A shared session (invited player) arrives with the permissions the owner
-    // ticked. Absent = the owner's own session: unrestricted. This is only the
-    // starting value: the owner can move it from the sharing board at any time,
-    // and it arrives here as a "setPolicy" command on stdin.
-    if (cfg.contains(QStringLiteral("inputPolicy"))) {
-        const QJsonObject pol = cfg["inputPolicy"].toObject();
-        InputMsg::Policy policy;
-        policy.gamepad = pol["gamepad"].toBool(false);
-        policy.keyboardMouse = pol["keyboardMouse"].toBool(false);
-        policy.hid = pol["hid"].toBool(false);
+    // What this stream may send to the host, as the server's config grants it
+    // field by field (InputMsg::policyFromConfig): the owner's own stream with
+    // everything, an invited player with what the owner ticked, and a config
+    // that names no policy with nothing. This is only the starting value: the
+    // owner can move a guest's from the sharing board at any time, and it
+    // arrives here as a "setPolicy" command on stdin.
+    {
+        const InputMsg::Policy policy = InputMsg::policyFromConfig(cfg);
         session->setInputPolicy(policy);
-        qInfo() << "[StreamWorker] Input policy: gamepad=" << policy.gamepad
-                << "keyboardMouse=" << policy.keyboardMouse << "hid=" << policy.hid;
+        if (InputMsg::policyGiven(cfg))
+            qInfo() << "[StreamWorker] Input policy: gamepad=" << policy.gamepad
+                    << "keyboardMouse=" << policy.keyboardMouse << "hid=" << policy.hid;
+        else
+            qInfo() << "[StreamWorker] Input policy: none given — view only";
         // A guest let into the host's administrator windows by the owner's
         // settings file, said once: read afterwards, the log shows why this
         // invited player could drive one.
-        if (cfg["viewerAdmin"].toBool(false))
+        if (cfg["guest"].toBool(false) && cfg["viewerAdmin"].toBool(false))
             qInfo() << "[StreamWorker] administrator windows open to this invited player"
                        " (share_guests_admin_windows)";
     }
@@ -927,9 +982,7 @@ int runStreamWorker(QCoreApplication& app)
         InputMsg::Policy policy;
         policy.gamepad = false;
         policy.hid = false;
-        policy.keyboardMouse =
-            !cfg.contains(QStringLiteral("inputPolicy")) ||
-            cfg["inputPolicy"].toObject()[QStringLiteral("keyboardMouse")].toBool(false);
+        policy.keyboardMouse = InputMsg::policyFromConfig(cfg).keyboardMouse;
         session->setInputPolicy(policy);
         session->setMicRequested(false);
         qInfo() << "[StreamWorker] sign-in screen: keyboardMouse=" << policy.keyboardMouse
@@ -1014,6 +1067,14 @@ int runStreamWorker(QCoreApplication& app)
     // (The parent owns the Sunshine /cancel, keyed by this session's uniqueid.)
     // The browser's end is up: told once, whichever relay carries the stream
     // (StreamWorkerHost::viewerConnected).
+    // The stream's first picture, told once and with nothing else in it: what
+    // the server waits for after a standby is answered (server/DualSupport.h).
+    session->setFirstFrameHook([]() {
+        static bool firstFrameSent = false;
+        if (firstFrameSent) return;
+        firstFrameSent = true;
+        emitEvent({{QStringLiteral("event"), QStringLiteral("firstFrame")}});
+    });
     static bool viewerUpSent = false;
     const auto viewerUp = []() {
         if (viewerUpSent) return;
@@ -1044,8 +1105,8 @@ int runStreamWorker(QCoreApplication& app)
             relayMouseKeys(r->mediaEngine());
         });
     // Somebody used the stream since the last beat: the server keeps when, for
-    // a booth whose streams have PINs (its idle take-over). One line per beat
-    // at most, and none while nobody touches anything.
+    // the idle timeout (session_idle_timeout_minutes). One line per beat at
+    // most, and none while nobody touches anything.
     auto* activityBeat = new QTimer(qApp);
     activityBeat->setInterval(InputActivity::kReportMs);
     QObject::connect(activityBeat, &QTimer::timeout, qApp, []() {
@@ -1070,15 +1131,15 @@ int runStreamWorker(QCoreApplication& app)
             if (cmd == QLatin1String("quit")) {
                 QMetaObject::invokeMethod(qApp, []() { teardownAndExit(0); }, Qt::QueuedConnection);
             } else if (cmd == QLatin1String("takenOver")) {
-                // How it was let go, in a booth whose streams have PINs: only
-                // what a notice may carry reaches the page.
-                const QJsonObject detail = TakeoverNotice::clean(msg);
-                QMetaObject::invokeMethod(
-                    qApp, [detail]() { teardownAndExit(1, detail); }, Qt::QueuedConnection);
+                QMetaObject::invokeMethod(qApp, []() { teardownAndExit(1); }, Qt::QueuedConnection);
             } else if (cmd == QLatin1String("revoked")) {
                 QMetaObject::invokeMethod(qApp, []() { teardownAndExit(2); }, Qt::QueuedConnection);
             } else if (cmd == QLatin1String("sessionEnded")) {
-                QMetaObject::invokeMethod(qApp, []() { teardownAndExit(3); }, Qt::QueuedConnection);
+                // Why, when nobody used the stream: only what a notice may
+                // carry reaches the page.
+                const QJsonObject detail = TakeoverNotice::clean(msg);
+                QMetaObject::invokeMethod(
+                    qApp, [detail]() { teardownAndExit(3, detail); }, Qt::QueuedConnection);
             } else if (cmd == QLatin1String("micAllowed")) {
                 // The host's word on viewers' microphones (issue #69), given as
                 // this worker joined the pool and at each change: refused, the
@@ -1087,6 +1148,15 @@ int runStreamWorker(QCoreApplication& app)
                 const bool allowed = msg["allowed"].toBool(false);
                 qInfo() << "[StreamWorker] viewers' microphones allowed by the host:" << allowed;
                 MicUplink::applyHostState(allowed);
+            } else if (cmd == QLatin1String("feedMode")) {
+                // The owner's stream: which one its page should watch
+                // (server/OwnerFeed.h). A boolean or nothing — any other
+                // value is dropped unread.
+                if (const std::optional<bool> feed = OwnerFeed::orderOf(msg)) {
+                    qInfo() << "[StreamWorker] the page is told to watch"
+                            << (*feed ? "the shared feed" : "its own encoder");
+                    orderFeedModeToLiveGraph(*feed);
+                }
             } else if (cmd == QLatin1String("iceMuxTcp")) {
                 // A TCP connection the server took for this stream on a
                 // shared port: to the agent it is for, here and now

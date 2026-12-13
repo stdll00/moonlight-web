@@ -292,6 +292,8 @@ public:
     void sendMouseButton(bool down, int button, bool hold = false) override;
     void sendMouseScroll(short scrollAmount) override;
     void sendMouseHScroll(short scrollAmount) override;
+    bool supportsPen() const override;
+    void sendPen(const PenEvent& event) override;
     void sendControllerArrival(uint8_t controllerNumber, uint16_t activeGamepadMask, uint8_t type,
                                bool hasRumble) override;
     void sendControllerState(short controllerNumber, short activeGamepadMask, int buttonFlags,
@@ -522,6 +524,8 @@ private:
     /// A picture from the feed, on the subscriber's thread, borrowed for the
     /// call: the same road as one this engine encoded itself.
     void onFeedFrame(const mw::native::feed::Header& header, const uint8_t* data, size_t size);
+    /// One packet of the feed's sound, on the subscriber's thread.
+    void onFeedAudio(const mw::native::feed::Header& header, const uint8_t* data, size_t size);
     /// A control message from the feed (a later `info`, `displayFormat`,
     /// `codec`, `bye`), on this engine's thread.
     void onFeedControl(const QJsonObject& message);
@@ -571,6 +575,13 @@ private:
     /// below needs no release message of its own: it already deduplicates,
     /// and a pad update with everything at zero IS a neutralization.
     InputWatchdog* m_Watchdog = nullptr;
+
+    /// The pen as the host was told about it (PenInput.h): kept whole across
+    /// a lift by the watchdog or a change of rights, as on the GameStream
+    /// path. The lock covers the state and the events it sends, so a lift
+    /// never falls between a pen event and its record.
+    std::mutex m_PenMutex;
+    PenHostState m_Pen;
 
     std::atomic<bool> m_Connected{false};
 
@@ -661,6 +672,8 @@ private:
     /// Samples per channel of the session's Opus frames (EncoderTuning's
     /// `audioframe=`), the relays' RTP step: 240 unless the bench says 480/960.
     std::atomic<int> m_AudioSamplesPerFrame{240};
+    /// The feed's audio packets dropped for a frame size it did not announce.
+    std::atomic<int64_t> m_FeedAudioMisfits{0};
 
     // ── The guests' shared feed ─────────────────────────────────────────────
 

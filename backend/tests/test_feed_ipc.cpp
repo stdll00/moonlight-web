@@ -132,7 +132,8 @@ void run_feed_ipc_tests()
     {
         const QString name = feedpipe::newName(QStringLiteral("test"));
         const QByteArray token = feedpipe::newToken();
-        FeedPublisher pub(name, token);
+        FeedPublisher pub(name);
+        pub.grant(2, token);
         CHECK(pub.start());
         pub.setInfo(QJsonObject{{QStringLiteral("type"), QStringLiteral("info")},
                                 {QStringLiteral("codec"), QStringLiteral("HEVC")},
@@ -161,11 +162,76 @@ void run_feed_ipc_tests()
         pub.stop();
     }
 
+    SECTION("Feed pipe — each slot its own token: it counts as that slot, and once withdrawn "
+            "or replaced it lets nobody in and closes whoever came in with it");
+    {
+        const QString name = feedpipe::newName(QStringLiteral("test"));
+        const QByteArray tokenA = feedpipe::newToken();
+        const QByteArray tokenB = feedpipe::newToken();
+        CHECK(!feedpipe::sameToken(tokenA, tokenB));
+        FeedPublisher pub(name);
+        pub.grant(2, tokenA);
+        pub.grant(5, tokenB);
+        CHECK(pub.start());
+        pub.setInfo(QJsonObject{{QStringLiteral("type"), QStringLiteral("info")}});
+
+        std::atomic<int> joined{-1};
+        std::atomic<int> left{-1};
+        QObject::connect(
+            &pub, &FeedPublisher::subscriberJoined, &pub,
+            [&joined](int, int slot) { joined = slot; }, Qt::DirectConnection);
+        QObject::connect(
+            &pub, &FeedPublisher::subscriberLeft, &pub, [&left](int, int slot) { left = slot; },
+            Qt::DirectConnection);
+
+        QString why;
+        QJsonObject info;
+        // Slot 2's token, naming slot 7: it is slot 2, on its token's word.
+        FeedSubscriber a(name, tokenA, 7);
+        CHECK(a.start(3000, &info, &why));
+        CHECK(waitFor([&]() { return joined.load() == 2; }));
+        FeedSubscriber b(name, tokenB, 5);
+        CHECK(b.start(3000, &info, &why));
+        CHECK(waitFor([&]() { return joined.load() == 5; }));
+        CHECK(waitFor([&]() { return pub.subscribers() == 2; }));
+
+        // Slot 2 leaves: its subscriber is closed, the other one stays.
+        pub.revoke(2);
+        CHECK(waitFor([&]() { return left.load() == 2; }));
+        CHECK(waitFor([&]() { return pub.subscribers() == 1; }));
+        // Its token lets nobody in any more.
+        FeedSubscriber again(name, tokenA, 2);
+        CHECK(!again.start(1500, &info, &why));
+        CHECK_EQ(pub.subscribers(), 1);
+
+        // Slot 5 gets a new token: the old one's subscriber goes, the old
+        // token is refused, the new one gets in.
+        const QByteArray tokenC = feedpipe::newToken();
+        pub.grant(5, tokenC);
+        CHECK(waitFor([&]() { return left.load() == 5; }));
+        CHECK(waitFor([&]() { return pub.subscribers() == 0; }));
+        FeedSubscriber stale(name, tokenB, 5);
+        CHECK(!stale.start(1500, &info, &why));
+        FeedSubscriber c(name, tokenC, 5);
+        CHECK(c.start(3000, &info, &why));
+        CHECK(waitFor([&]() { return pub.subscribers() == 1; }));
+        // The same token given again changes nothing: its subscriber stays.
+        pub.grant(5, tokenC);
+        QThread::msleep(200);
+        CHECK_EQ(pub.subscribers(), 1);
+
+        a.stop();
+        b.stop();
+        c.stop();
+        pub.stop();
+    }
+
     SECTION("Feed pipe — pictures arrive in order, whole, with the frame's own stamps");
     {
         const QString name = feedpipe::newName(QStringLiteral("test"));
         const QByteArray token = feedpipe::newToken();
-        FeedPublisher pub(name, token);
+        FeedPublisher pub(name);
+        pub.grant(2, token);
         CHECK(pub.start());
         pub.setInfo(QJsonObject{{QStringLiteral("type"), QStringLiteral("info")}});
 
@@ -223,11 +289,98 @@ void run_feed_ipc_tests()
         pub.stop();
     }
 
+    SECTION("Feed info — the sound's frame, and only that one passed on");
+    {
+        CHECK_EQ(feedinfo::audioFrameOf(QJsonObject{{QStringLiteral("audio_frame"), 480}}), 480);
+        CHECK_EQ(feedinfo::audioFrameOf(QJsonObject{{QStringLiteral("audio_frame"), 960}}), 960);
+        // Absent, of another size, or not a number: 240, the frame of a
+        // native session left alone.
+        CHECK_EQ(feedinfo::audioFrameOf(QJsonObject{}), 240);
+        for (const QJsonValue& v : {QJsonValue(0), QJsonValue(241), QJsonValue(1920),
+                                    QJsonValue(480.5), QJsonValue(QStringLiteral("480"))})
+            CHECK_EQ(feedinfo::audioFrameOf(QJsonObject{{QStringLiteral("audio_frame"), v}}), 240);
+        // A packet of the announced frame size goes on; any other is dropped,
+        // so the browser's RTP clock never runs off.
+        CHECK(feedinfo::audioPacketFits(480, 480));
+        CHECK(!feedinfo::audioPacketFits(240, 480));
+        CHECK(!feedinfo::audioPacketFits(960, 480));
+        CHECK(!feedinfo::audioPacketFits(0, 0));
+        CHECK(!feedinfo::audioPacketFits(480, -480));
+    }
+
+    SECTION("Feed pipe — the sound arrives in order and whole, between the pictures");
+    {
+        const QString name = feedpipe::newName(QStringLiteral("test"));
+        const QByteArray token = feedpipe::newToken();
+        FeedPublisher pub(name);
+        pub.grant(2, token);
+        CHECK(pub.start());
+        pub.setInfo(QJsonObject{{QStringLiteral("type"), QStringLiteral("info")}});
+
+        std::mutex mutex;
+        std::vector<uint8_t> marks;
+        std::vector<uint32_t> frames;
+        int pictures = 0;
+        bool intact = true;
+        FeedSubscriber guest(name, token, 2);
+        guest.setFrameCallback([&](const mw::native::feed::Header&, const uint8_t*, size_t) {
+            std::lock_guard<std::mutex> lock(mutex);
+            ++pictures;
+        });
+        guest.setAudioCallback(
+            [&](const mw::native::feed::Header& h, const uint8_t* data, size_t size) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (size != 60) intact = false;
+                for (size_t i = 0; i < size; ++i)
+                    if (data[i] != data[0]) intact = false;
+                marks.push_back(data[0]);
+                frames.push_back(h.frameNumber);
+            });
+        QJsonObject info;
+        CHECK(guest.start(3000, &info, nullptr));
+        CHECK(waitFor([&]() { return pub.subscribers() == 1; }));
+
+        for (uint8_t n = 0; n < 30; ++n) {
+            const std::vector<uint8_t> packet(60, n);
+            pub.publishAudio(packet.data(), packet.size(), 480, 1000 + n);
+            if (n % 3 == 0) {
+                const std::vector<uint8_t> frame(500, n);
+                FeedPublisher::Stamps st;
+                st.frameNumber = n;
+                pub.publishFrame(frame.data(), frame.size(), n == 0, st);
+            }
+            QThread::msleep(2);
+        }
+        // Never sent: no Opus size, or a frame size the feed does not encode.
+        const std::vector<uint8_t> big(mw::native::feed::kMaxAudioPayload + 1, 99);
+        pub.publishAudio(big.data(), big.size(), 480, 0);
+        const std::vector<uint8_t> odd(60, 98);
+        pub.publishAudio(odd.data(), odd.size(), 441, 0);
+        pub.publishAudio(odd.data(), 0, 480, 0);
+        CHECK(waitFor([&]() {
+            std::lock_guard<std::mutex> lock(mutex);
+            return marks.size() == 30 && pictures == 10;
+        }));
+        QThread::msleep(50);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            CHECK_EQ(marks.size(), size_t(30));
+            bool ordered = true;
+            for (size_t i = 0; i < marks.size(); ++i)
+                if (marks[i] != i || frames[i] != 480) ordered = false;
+            CHECK(ordered);
+            CHECK(intact);
+        }
+        guest.stop();
+        pub.stop();
+    }
+
     SECTION("Feed pipe — control messages both ways: idr up, cursor down");
     {
         const QString name = feedpipe::newName(QStringLiteral("test"));
         const QByteArray token = feedpipe::newToken();
-        FeedPublisher pub(name, token);
+        FeedPublisher pub(name);
+        pub.grant(4, token);
         CHECK(pub.start());
         pub.setInfo(QJsonObject{{QStringLiteral("type"), QStringLiteral("info")}});
 
@@ -273,7 +426,8 @@ void run_feed_ipc_tests()
     {
         const QString name = feedpipe::newName(QStringLiteral("test"));
         const QByteArray token = feedpipe::newToken();
-        FeedPublisher pub(name, token);
+        FeedPublisher pub(name);
+        pub.grant(3, token);
         CHECK(pub.start());
         pub.setInfo(QJsonObject{{QStringLiteral("type"), QStringLiteral("info")}});
 
@@ -326,7 +480,8 @@ void run_feed_ipc_tests()
         for (int round = 0; round < kRounds; ++round) {
             const QString name = feedpipe::newName(QStringLiteral("test"));
             const QByteArray token = feedpipe::newToken();
-            FeedPublisher pub(name, token);
+            FeedPublisher pub(name);
+            pub.grant(2, token);
             std::atomic<bool> giveUp{false};
             // Knocking from before the pipe exists, so it gets in the moment
             // the pipe is made.

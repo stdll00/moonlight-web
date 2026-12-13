@@ -86,12 +86,16 @@ add_executable(run_tests
     test_backend_probe.cpp
     test_close_when_done_nam.cpp
     test_viewer_notices.cpp
+    test_host_translator.cpp
     test_host_os_probe.cpp
+    test_host_address_input.cpp
     test_send_backlog.cpp
     test_relay_frame_log.cpp
     test_ice_priority.cpp
+    test_ice_credentials.cpp
     test_ice_udp_drop.cpp
     test_net_classify.cpp
+    test_outer_lan_copy.cpp
     test_link_addresses.cpp
     test_audio_path_log.cpp
     test_packet_marking.cpp
@@ -99,6 +103,8 @@ add_executable(run_tests
     test_mwsr_zone_block.cpp
     test_link_loss.cpp
     test_annexb_filler.cpp
+    test_annexb_nal.cpp
+    test_mdns_self.cpp
     test_link_freeze_log.cpp
     test_host_uplink.cpp
     test_host_upload_cap.cpp
@@ -107,7 +113,7 @@ add_executable(run_tests
     test_rxbuf_section.cpp
     test_capture_key.cpp
     test_signaling_wait.cpp
-    test_single_session_hosts.cpp
+    test_dual_support.cpp
     test_stream_ends.cpp
     test_relay_graph_watch.cpp
     test_display_away_answer.cpp
@@ -122,6 +128,7 @@ add_executable(run_tests
     test_start_choice.cpp
     test_relaunch_script.cpp
     test_client_unique_id.cpp
+    test_controller_offset.cpp
     test_multiseat.cpp
     test_session_metrics.cpp
     test_error_reports.cpp
@@ -151,6 +158,7 @@ add_executable(run_tests
     test_ice_mux_tcp_core.cpp
     test_ice_mux_tcp.cpp
     test_ice_mux_ports.cpp
+    test_shared_ports_reach.cpp
     test_tcp443_guard.cpp
     test_tcp443_probe.cpp
     test_tcp443_demand.cpp
@@ -180,6 +188,8 @@ add_executable(run_tests
     test_local_request.cpp
     test_quit_server.cpp
     test_quit_signals.cpp
+    test_session_end.cpp
+    test_ending_event.cpp
     test_router_quit.cpp
     test_lan_http.cpp
     test_lan_http_pairing.cpp
@@ -200,6 +210,8 @@ add_executable(run_tests
     # Which stream worker a datagram on a shared UDP port goes to.
     ${_src}/src/network/IceMuxCore.cpp
     ${_src}/src/network/IceMux.cpp
+    # How far the shared ports reach: the STUN question and the verdict.
+    ${_src}/src/network/SharedPortsReach.cpp
     # TCP on the shared ports: the connections the server takes for a stream.
     ${_src}/src/network/IceMuxTcpCore.cpp
     ${_src}/src/network/IceMuxTcp.cpp
@@ -223,6 +235,8 @@ add_executable(run_tests
     # What the tray says about who watches this screen (A137): held notices,
     # the red dot, the recent viewers. QtCore only, without the tray itself.
     ${_src}/src/ViewerNotices.cpp
+    # Its words in the desktop's language: the catalog and what it may hold.
+    ${_src}/src/HostTranslator.cpp
     # The rules of "a session left by Remote Desktop goes back to the screen".
     ${_src}/src/streaming/RemoteDesktopReturnPolicy.cpp
     ${_src}/src/network/MdnsAdvertiser.cpp
@@ -302,6 +316,11 @@ add_executable(run_tests
     ${_src}/src/server/LocalRequest.cpp
     # A stop by signal quits as the quit route does (Unix).
     ${_src}/src/common/QuitSignals.cpp
+    # The end of the Windows session quits as the quit route does.
+    ${_src}/src/common/SessionEnd.cpp
+    # A restart told by the worker service, to a server no WM_ENDSESSION reaches.
+    ${_src}/src/common/EndingEvent.cpp
+    ${_src}/src/common/ServiceEnding.cpp
     ${_src}/src/common/LoopbackKey.cpp
     ${_src}/src/common/RendezvousId.cpp
     # The host's line to the introduction server, against a local stand-in:
@@ -459,7 +478,7 @@ find_package(Git REQUIRED)
 set(_juice ${_src}/third_party/libdatachannel/deps/libjuice)
 set(_juice_patches ${_src}/third_party/patches)
 foreach(_juice_patch libjuice-ice-tcp-passive.patch libjuice-udp-long-datagram.patch
-                     libjuice-ice-mux.patch libjuice-no-inherit.patch)
+                     libjuice-ice-mux.patch libjuice-no-inherit.patch libjuice-random.patch)
     set(_juice_proofs ${_juice_patch})
     if(_juice_patch STREQUAL "libjuice-ice-tcp-passive.patch")
         list(APPEND _juice_proofs libjuice-ice-mux.patch)
@@ -494,7 +513,11 @@ set(NO_SERVER ON CACHE BOOL "" FORCE)
 set(NO_TESTS ON CACHE BOOL "" FORCE)
 add_subdirectory(${_juice} ${CMAKE_BINARY_DIR}/libjuice EXCLUDE_FROM_ALL)
 
-add_executable(run_juice_tests test_ice_tcp_passive.c test_ice_mux.c)
+add_executable(run_juice_tests test_ice_tcp_passive.c test_ice_mux.c test_juice_random.c)
+# The hook that lets test_juice_random.c make the random source fail: in this build of the
+# library alone, never in the server's.
+target_compile_definitions(juice-static PRIVATE JUICE_TEST_RANDOM_FAIL)
+target_compile_definitions(run_juice_tests PRIVATE JUICE_TEST_RANDOM_FAIL)
 # Its private headers: the test writes STUN messages with the library's own code.
 target_include_directories(run_juice_tests PRIVATE ${_juice}/src ${_juice}/include/juice)
 target_link_libraries(run_juice_tests PRIVATE juice-static)

@@ -63,6 +63,9 @@ export class StreamViewTouch {
             }
             return;
         }
+        // The rest of the header (its back, its text, its fields) is the
+        // page's too: a tap or a finger sliding on it never reaches the host.
+        if (e.target.closest('.stream-header')) return;
         e.preventDefault();
         const newCount = e.touches.length;
 
@@ -269,6 +272,9 @@ export class StreamViewTouch {
         // bottom of the picture is reachable without pushing it any higher, and
         // black under it is what the bar's seating removes (27/10/2026).
         const typing = !!this._kbToolbar?.classList.contains('visible');
+        // Zoomed, the picture leaves its seat above the controller first: the
+        // clamp below measures it in the whole area.
+        this._seatPictureOnTouchPad?.();
         if (this.canvasArea) {
             const rect = this.canvasArea.getBoundingClientRect();
             // Displayed image size at zoom 1 (object-fit: contain letterboxes it
@@ -343,6 +349,12 @@ export class StreamViewTouch {
      */
     handleTouchMove(e) {
         if (e.target.closest('button') || e.target.closest('#stream-stats-overlay')) return;
+        // On the header: nothing for the host, and the page does not scroll
+        // under the finger, but its fields (the volume) still slide.
+        if (e.target.closest('.stream-header')) {
+            if (!e.target.closest('input, select, textarea')) e.preventDefault();
+            return;
+        }
         e.preventDefault();
         if (!this._touchActive) return;
 
@@ -609,6 +621,9 @@ export class StreamViewTouch {
             }
             return;
         }
+        // The rest of the header: nothing for the host; the page's own click
+        // still reaches its fields.
+        if (e.target.closest('.stream-header')) return;
         e.preventDefault();
         this._touchFingerCount = e.touches.length;
 

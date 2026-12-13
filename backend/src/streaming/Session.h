@@ -32,6 +32,7 @@
 #include "../backend/streambackend/IStreamBackend.h"
 #include "../backend/streambackend/HostOsProbe.h"
 
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -84,10 +85,10 @@ public:
     /// only where it can land on the right machine — see the gate in
     /// onLaunchResult — and the /start reply says which (`mic`, `mic_why`).
     void setMicRequested(bool on) { m_MicRequested = on; }
-    /// settings.json `viewer_mic_allowed` (issue #69): false refuses every
+    /// server.json `viewer_mic_allowed` (issue #69): false refuses every
     /// request, with that reason in `mic_why`.
     void setMicAllowed(bool allowed) { m_MicAllowed = allowed; }
-    /// settings.json `mic_device`: which device it plays into (MicOutput.h).
+    /// server.json `mic_device`: which device it plays into (MicOutput.h).
     void setMicDevice(const QString& device) { m_MicDevice = device; }
 
     /// Mute the host PC speakers while streaming (GameStream localAudioPlayMode).
@@ -209,7 +210,7 @@ public:
 
     /// keyboard_layout_fidelity as the server read it ("auto", "always",
     /// "never"), handed over in the worker's config: a SYSTEM worker would read
-    /// another profile's settings.json. Empty: read the file here, which is the
+    /// another profile's server.json. Empty: read the file here, which is the
     /// right one for a session in the server's own process.
     void setKeyboardLayoutFidelity(const QString& fidelity) { m_KeyboardLayoutFidelity = fidelity; }
 
@@ -285,7 +286,7 @@ public:
     /// native engine acts on it — see mw::native::SessionConfig::maxFps.
     void setMaxFps(int fps) { m_MaxFps = fps > 0 ? fps : 0; }
 
-    /// The administrator's ceilings (settings.json max_allowed_*), 0 for
+    /// The administrator's ceilings (server.json max_allowed_*), 0 for
     /// none: the launch is already held to them, and the native engine holds
     /// what moves mid-stream — a cadence step, the bitrate that follows the
     /// frame. Other engines take a rate and a bitrate at launch only.
@@ -399,6 +400,11 @@ public:
     /// read it from their own thread once they exist.
     void setInputPolicy(const InputMsg::Policy& policy) { m_InputPolicy = policy; }
 
+    /// Run on qApp's thread when the stream's first picture comes in. Tied to
+    /// the engine, so it outlives this object (which goes once /start is
+    /// answered). May run more than once: the hook keeps its own once-flag.
+    void setFirstFrameHook(std::function<void()> hook) { m_FirstFrameHook = std::move(hook); }
+
     /// Change the policy of a session that is already streaming — the owner
     /// moved this player's permissions while they were playing. Safe to call
     /// from the main thread: every write lands on the relay thread that owns
@@ -481,6 +487,7 @@ private:
     NvComputer* m_Host;
     // Ticks left before sampleHostIpTtl() stops looking for a TTL.
     int m_TtlSamplesLeft = 0;
+    std::function<void()> m_FirstFrameHook;
     int m_AppId;
     NvHTTP* m_Http;
 

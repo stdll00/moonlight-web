@@ -32,8 +32,10 @@
 #include <QJsonObject>
 #include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QMutex>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QTemporaryFile>
 #include <QHash>
 #include <QSet>
 #include <QThread>
@@ -78,7 +80,125 @@ AppSettings::AppSettings()
     }
     QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(dir);
-    m_FilePath = dir + "/settings.json";
+    m_FilePath = dir + "/" + QLatin1String(kFileName);
+    // Once per directory and process, before anything reads the file: every
+    // later instance finds server.json in place, or knows it was looked at.
+    static QMutex mutex;
+    static QSet<QString> looked;
+    const QMutexLocker lock(&mutex);
+    if (!looked.contains(dir)) {
+        looked.insert(dir);
+        migrateLegacyFile(dir + "/" + QLatin1String(kLegacyFileName), m_FilePath);
+    }
+}
+
+QStringList AppSettings::differingKeys(const QByteArray& a, const QByteArray& b)
+{
+    if (a == b) return {};
+    // An empty file reads as an empty document (readAll), so compare it as one.
+    const auto parse = [](const QByteArray& data, bool* ok) {
+        if (data.trimmed().isEmpty()) {
+            *ok = true;
+            return QJsonObject();
+        }
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(data, &err);
+        *ok = err.error == QJsonParseError::NoError && doc.isObject();
+        return doc.object();
+    };
+    bool okA = false, okB = false;
+    const QJsonObject objA = parse(a, &okA);
+    const QJsonObject objB = parse(b, &okB);
+    if (!okA || !okB) return {QStringLiteral("(not a settings document)")};
+    QSet<QString> names;
+    for (auto it = objA.begin(); it != objA.end(); ++it)
+        names.insert(it.key());
+    for (auto it = objB.begin(); it != objB.end(); ++it)
+        names.insert(it.key());
+    QStringList out;
+    for (const QString& name : names)
+        if (!objA.contains(name) || !objB.contains(name) || objA.value(name) != objB.value(name))
+            out << name;
+    out.sort();
+    return out;
+}
+
+AppSettings::Migration AppSettings::migrateLegacyFile(const QString& legacyPath,
+                                                      const QString& newPath)
+{
+    const QString legacyName = QFileInfo(legacyPath).fileName();
+    const QString newName = QFileInfo(newPath).fileName();
+    if (!QFileInfo::exists(legacyPath)) return Migration::NoLegacy;
+
+    const auto readWhole = [](const QString& path, QByteArray* out) {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) return false;
+        *out = f.readAll();
+        return f.error() == QFileDevice::NoError;
+    };
+
+    if (QFileInfo::exists(newPath)) {
+        QByteArray legacy, current;
+        if (!readWhole(legacyPath, &legacy) || !readWhole(newPath, &current))
+            return Migration::BothSame; // nothing to say that is sure
+        const QStringList keys = differingKeys(legacy, current);
+        if (keys.isEmpty()) return Migration::BothSame;
+        // Names only: the values include the rendezvous token and the
+        // administrator's password hash.
+        Logger::info(QStringLiteral("[AppSettings] %1 and %2 differ (%3): %2 is the one read, "
+                                    "%1 is no longer used")
+                         .arg(legacyName, newName, keys.join(QStringLiteral(", "))));
+        return Migration::BothDiffer;
+    }
+
+    QByteArray data;
+    bool read = false;
+    // Another process can hold the file for a moment, as in readAll().
+    for (int attempt = 0; attempt < 3 && !read; ++attempt) {
+        if (attempt > 0) QThread::msleep(15);
+        read = readWhole(legacyPath, &data);
+    }
+    if (!read) {
+        Logger::warning(QStringLiteral("[AppSettings] Could not read %1 to copy it to %2: "
+                                       "nothing copied, tried again at the next start")
+                            .arg(legacyName, newName));
+        return Migration::Failed;
+    }
+
+    QTemporaryFile tmp(newPath + QStringLiteral(".XXXXXX"));
+    if (!tmp.open() || tmp.write(data) != data.size() || !tmp.flush()) {
+        Logger::warning(QStringLiteral("[AppSettings] Could not write a copy of %1 beside it: "
+                                       "nothing copied")
+                            .arg(legacyName));
+        return Migration::Failed;
+    }
+    // The legacy file's permissions, owner's bits only: never wider than it
+    // (the file holds the rendezvous token). On Windows the copy, made in the
+    // same directory, inherits the same access list the legacy file did.
+    const QFileDevice::Permissions ownerOnly = QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                               QFileDevice::ReadUser | QFileDevice::WriteUser;
+    tmp.setPermissions(QFile::permissions(legacyPath) & ownerOnly);
+    // Renamed onto newPath only if nothing is there: another process doing
+    // the same at the same moment made the same copy.
+    if (!tmp.rename(newPath)) {
+        if (QFileInfo::exists(newPath)) return Migration::BothSame;
+        Logger::warning(
+            QStringLiteral("[AppSettings] Could not create %1: nothing copied").arg(newName));
+        return Migration::Failed;
+    }
+    tmp.setAutoRemove(false);
+
+    QByteArray back;
+    if (!readWhole(newPath, &back) || back != data) {
+        Logger::warning(QStringLiteral("[AppSettings] %1 does not read back as the copy of %2")
+                            .arg(newName, legacyName));
+        return Migration::Failed;
+    }
+    Logger::info(QStringLiteral("[AppSettings] %1 copied to %2 (%3 bytes): %2 is read from now on, "
+                                "%1 is kept as it was")
+                     .arg(legacyName, newName)
+                     .arg(data.size()));
+    return Migration::Copied;
 }
 
 void AppSettings::setFileOverride(const QString& path)
@@ -89,6 +209,39 @@ void AppSettings::setFileOverride(const QString& path)
 QString AppSettings::fileOverride()
 {
     return g_FileOverride;
+}
+
+QString AppSettings::fileOverrideProblem(const QString& path)
+{
+    const QFileInfo info(path);
+    if (path.isEmpty() || info.isDir())
+        return QStringLiteral("--config needs a file path, got \"%1\"").arg(path);
+    const QString shown = QDir::toNativeSeparators(info.absoluteFilePath());
+    if (!info.exists())
+        return QStringLiteral("--config: %1 does not exist. Create it (an empty file starts from "
+                              "the defaults), or start without --config")
+            .arg(shown);
+    // A FIFO would block the start and a device could be read without end.
+    if (!info.isFile()) return QStringLiteral("--config needs a file path, got \"%1\"").arg(path);
+    // A file that is there but does not parse would read as empty, and the
+    // first write (seedDocumentedDefaults at startup) would replace what
+    // someone wrote with the defaults. A managed file is written by hand or by
+    // a tool: say where it is broken and leave it alone.
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return QStringLiteral("--config: cannot read %1: %2").arg(shown, file.errorString());
+    const QByteArray raw = file.readAll();
+    if (raw.trimmed().isEmpty()) return {};
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+    if (err.error != QJsonParseError::NoError)
+        return QStringLiteral("--config: %1 is not a JSON object (%2 at offset %3)")
+            .arg(shown, err.errorString())
+            .arg(err.offset);
+    if (!doc.isObject())
+        return QStringLiteral("--config: %1 is not a JSON object (not an object at offset 0)")
+            .arg(shown);
+    return {};
 }
 
 // ── Low-level helpers ──────────────────────────────────────────────────────────
@@ -131,7 +284,7 @@ QJsonObject AppSettings::readAll(bool* complete) const
 
     if (!opened) {
         if (!QFileInfo::exists(m_FilePath)) return {};
-        Logger::warning("[AppSettings] Could not read " + m_FilePath +
+        Logger::warning("[AppSettings] Could not read " + QFileInfo(m_FilePath).fileName() +
                         ": settings are not saved until it can be read again");
         *complete = false;
         t_LastReadIncomplete = true;
@@ -150,14 +303,15 @@ QJsonObject AppSettings::readAll(bool* complete) const
     if (!copy.open(QIODevice::WriteOnly) || copy.write(data) != data.size() || !copy.flush()) {
         copy.close();
         QFile::remove(aside);
-        Logger::warning("[AppSettings] " + m_FilePath +
+        Logger::warning("[AppSettings] " + QFileInfo(m_FilePath).fileName() +
                         " is not valid and could not be kept aside: settings are not saved");
         *complete = false;
         t_LastReadIncomplete = true;
         return {};
     }
     copy.close();
-    Logger::warning("[AppSettings] " + m_FilePath + " is not valid: kept as " + aside +
+    Logger::warning("[AppSettings] " + QFileInfo(m_FilePath).fileName() +
+                    " is not valid: kept as " + QFileInfo(aside).fileName() +
                     ", settings start from the defaults");
     return {};
 }
@@ -167,7 +321,7 @@ void AppSettings::writeAll(const QJsonObject& obj)
     const bool incomplete = t_LastReadIncomplete;
     t_LastReadIncomplete = false;
     if (incomplete) {
-        Logger::warning("[AppSettings] Not writing " + m_FilePath +
+        Logger::warning("[AppSettings] Not writing " + QFileInfo(m_FilePath).fileName() +
                         ": its last read failed, and the write would replace what it holds");
         return;
     }
@@ -181,14 +335,15 @@ void AppSettings::writeAll(const QJsonObject& obj)
     // over this one, so the path never holds anything but a complete document.
     QSaveFile file(m_FilePath);
     if (!file.open(QIODevice::WriteOnly)) {
-        Logger::warning("[AppSettings] Failed to write " + m_FilePath);
+        Logger::warning("[AppSettings] Failed to write " + QFileInfo(m_FilePath).fileName());
         return;
     }
     file.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
     // commit() is where the rename happens; without it the destructor cancels
     // the write and the file is silently left untouched.
     if (!file.commit())
-        Logger::warning("[AppSettings] Failed to write " + m_FilePath + ": " + file.errorString());
+        Logger::warning("[AppSettings] Failed to write " + QFileInfo(m_FilePath).fileName() +
+                        ": error " + QString::number(int(file.error())));
 }
 
 // ── HTTP port ──────────────────────────────────────────────────────────────────
@@ -227,6 +382,13 @@ void AppSettings::setHttpsPort(quint16 port)
     QJsonObject obj = readAll();
     obj["https_port"] = static_cast<int>(port);
     writeAll(obj);
+}
+
+void AppSettings::keepListenerPorts(quint16 activeHttp, bool httpFromCli, quint16 activeHttps,
+                                    bool httpsFromCli)
+{
+    if (!httpsFromCli && activeHttps > 0 && httpsPort(0) != activeHttps) setHttpsPort(activeHttps);
+    if (!httpFromCli && httpPort(0) != activeHttp) setHttpPort(activeHttp);
 }
 
 // ── Video codec ────────────────────────────────────────────────────────────────
@@ -507,7 +669,7 @@ void AppSettings::seedDocumentedDefaults()
         if (fidelity.isBool()) {
             const QString moved =
                 fidelity.toBool() ? QStringLiteral("always") : QStringLiteral("auto");
-            Logger::info(QString("settings.json: keyboard_layout_fidelity %1 -> \"%2\"")
+            Logger::info(QString("server.json: keyboard_layout_fidelity %1 -> \"%2\"")
                              .arg(fidelity.toBool() ? "true" : "false", moved));
             obj["keyboard_layout_fidelity"] = moved;
             changed = true;
@@ -524,16 +686,50 @@ void AppSettings::seedDocumentedDefaults()
         obj["share_in_booth_mode"] = false;
         changed = true;
     }
-    if (!obj.contains("booth_stream_pin")) {
-        obj["booth_stream_pin"] = false;
+    // 0.5.0's stream PIN is gone: several devices share a stream by
+    // multi_session_enabled now. Its keys leave the file, said once; nothing
+    // of them is carried over, the new key being a decision of its own.
+    {
+        const bool wasOn = obj.value("booth_stream_pin").toBool(false);
+        bool dropped = false;
+        for (const char* key :
+             {"booth_stream_pin", "booth_join_level", "booth_takeover_idle_minutes"}) {
+            if (!obj.contains(QLatin1String(key))) continue;
+            obj.remove(QLatin1String(key));
+            dropped = true;
+        }
+        if (dropped) {
+            Logger::info(
+                QString("%1: booth_stream_pin, booth_join_level and "
+                        "booth_takeover_idle_minutes removed — several devices share a stream "
+                        "with multi_session_enabled now%2")
+                    .arg(QFileInfo(m_FilePath).fileName(),
+                         wasOn ? QStringLiteral(" (booth_stream_pin was on; "
+                                                "multi_session_enabled is off until set)")
+                               : QString()));
+            changed = true;
+        }
+    }
+    if (!obj.contains("multi_session_enabled")) {
+        obj["multi_session_enabled"] = false;
         changed = true;
     }
-    if (!obj.contains("booth_join_level")) {
-        obj["booth_join_level"] = QStringLiteral("viewer");
+    if (!obj.contains("multi_session_pin")) {
+        obj["multi_session_pin"] = QString();
+        changed = true;
+    } else {
+        const QJsonValue pin = obj.value("multi_session_pin");
+        if (!(pin.isString() && (pin.toString().isEmpty() || isMultiSessionPin(pin.toString()))))
+            // Never the value itself: it may be the PIN with a typo.
+            Logger::warning(QFileInfo(m_FilePath).fileName() +
+                            ": multi_session_pin is not six digits — read as no PIN");
+    }
+    if (!obj.contains("multi_session_level")) {
+        obj["multi_session_level"] = QStringLiteral("full");
         changed = true;
     }
-    if (!obj.contains("booth_takeover_idle_minutes")) {
-        obj["booth_takeover_idle_minutes"] = kBoothTakeoverIdleMinutes;
+    if (!obj.contains("session_idle_timeout_minutes")) {
+        obj["session_idle_timeout_minutes"] = kSessionIdleTimeoutMinutes;
         changed = true;
     }
     if (!obj.contains("stream_worker_enabled")) {
@@ -582,7 +778,7 @@ void AppSettings::seedDocumentedDefaults()
     // moved to each browser's Settings → Video codec, where it is chosen per
     // device — the one on Ethernet — rather than for every browser at once.
     if (obj.contains("native_video_codec")) {
-        Logger::info(QString("settings.json: native_video_codec=%1 dropped — PyroWave is "
+        Logger::info(QString("server.json: native_video_codec=%1 dropped — PyroWave is "
                              "chosen per browser now (Settings → Video codec)")
                          .arg(obj.value("native_video_codec").toString()));
         obj.remove("native_video_codec");
@@ -795,7 +991,7 @@ int readLimit(const QJsonObject& obj, const char* key)
         n = limitNumber(v.toString());
     }
     if (n < 0) {
-        Logger::warning(QString("settings.json: %1 is not a whole number from 0 to %2 — no limit")
+        Logger::warning(QString("server.json: %1 is not a whole number from 0 to %2 — no limit")
                             .arg(QLatin1String(key))
                             .arg(AppSettings::kLimitMax));
         return 0;
@@ -843,12 +1039,12 @@ AppSettings::StreamLimits AppSettings::streamLimits() const
         const QString text =
             res.isDouble() ? QString::number(res.toDouble(), 'f', 0) : res.toString();
         if (!parseStreamResolution(text, &limits.width, &limits.height))
-            Logger::warning(QString("settings.json: max_allowed_stream_resolution \"%1\" is not "
+            Logger::warning(QString("server.json: max_allowed_stream_resolution \"%1\" is not "
                                     "WIDTHxHEIGHT (\"1920x1080\", \"1920\", \"0x1440\", \"0\") — "
                                     "no limit")
                                 .arg(text));
     } else if (!res.isUndefined() && !res.isNull()) {
-        Logger::warning("settings.json: max_allowed_stream_resolution is not WIDTHxHEIGHT — "
+        Logger::warning("server.json: max_allowed_stream_resolution is not WIDTHxHEIGHT — "
                         "no limit");
     }
     // Encoders take even sides.
@@ -1184,31 +1380,50 @@ bool AppSettings::shareInBoothMode() const
     return readAll().value("share_in_booth_mode").toBool(false);
 }
 
-bool AppSettings::boothStreamPin() const
+bool AppSettings::multiSessionEnabled() const
 {
-    // Only a real true: letting another device end someone's stream is a decision.
-    return readAll().value("booth_stream_pin").toBool(false);
+    // Only a real true: letting other devices onto someone's stream is a decision.
+    return readAll().value("multi_session_enabled").toBool(false);
 }
 
-QString AppSettings::boothJoinLevel() const
+bool AppSettings::isMultiSessionPin(const QString& pin)
 {
-    // Whatever is not one of the four reads as the least a guest can do.
+    if (pin.size() != 6) return false;
+    for (const QChar& c : pin)
+        if (c < QLatin1Char('0') || c > QLatin1Char('9')) return false;
+    return true;
+}
+
+QString AppSettings::multiSessionPin() const
+{
+    // Six digits or no PIN at all: a value that is neither never becomes a
+    // PIN nobody can type, nor a weaker one.
+    const QJsonValue v = readAll().value("multi_session_pin");
+    return v.isString() && isMultiSessionPin(v.toString()) ? v.toString() : QString();
+}
+
+QString AppSettings::multiSessionLevel() const
+{
+    // Absent: the default, full. Present but not one of the four: the least a
+    // device can do, so a typo never gives more than was meant.
     static const QStringList levels = {QStringLiteral("viewer"), QStringLiteral("gamer"),
                                        QStringLiteral("desktop"), QStringLiteral("full")};
-    const QString level = readAll().value("booth_join_level").toString();
+    const QJsonObject obj = readAll();
+    if (!obj.contains("multi_session_level")) return QStringLiteral("full");
+    const QString level = obj.value("multi_session_level").toString();
     return levels.contains(level) ? level : QStringLiteral("viewer");
 }
 
-int AppSettings::boothTakeoverIdleMinutes() const
+int AppSettings::sessionIdleTimeoutMinutes() const
 {
     // A whole number from 0 to the cap. 0 is a decision (never); anything the
     // file holds that is not a whole number in range reads as the default, so
-    // a typo never turns the escape off nor sets it to a few seconds.
-    const QJsonValue v = readAll().value("booth_takeover_idle_minutes");
-    if (!v.isDouble()) return kBoothTakeoverIdleMinutes;
+    // a typo never turns the timeout off nor sets it to a few seconds.
+    const QJsonValue v = readAll().value("session_idle_timeout_minutes");
+    if (!v.isDouble()) return kSessionIdleTimeoutMinutes;
     const double d = v.toDouble();
-    if (!(d >= 0.0 && d <= kBoothTakeoverIdleMaxMinutes) || d != std::floor(d))
-        return kBoothTakeoverIdleMinutes;
+    if (!(d >= 0.0 && d <= kSessionIdleTimeoutMaxMinutes) || d != std::floor(d))
+        return kSessionIdleTimeoutMinutes;
     return static_cast<int>(d);
 }
 
@@ -1709,7 +1924,7 @@ void AppSettings::setUpnpEnabled(bool enabled)
 
 bool AppSettings::internetAccessEnabled() const
 {
-    // Off on a LAN-only instance whatever the file says: a settings.json
+    // Off on a LAN-only instance whatever the file says: a server.json
     // carried over from an install that had it on must open nothing here.
     if (mw::edition::lanOnly()) return false;
     QJsonObject obj = readAll();
@@ -1891,7 +2106,7 @@ QString AppSettings::domain() const
     const QString uid = uniqueId();
     const QString retired = uid.isEmpty() ? baseDomain : (uid + QLatin1Char('.') + baseDomain);
 
-    // A valid FQDN in settings.json that is NOT that retired name belongs to
+    // A valid FQDN in server.json that is NOT that retired name belongs to
     // the user: they own the zone and the certificate, and we serve it as-is.
     QJsonObject obj = readAll();
     QString stored = obj.value("domain").toString();
@@ -2282,8 +2497,8 @@ void AppSettings::migrateHostApps()
                                     {"source", "user"}});
         }
         obj.remove("gamescope_apps");
-        Logger::info(QStringLiteral("settings.json: %1 gamescope app(s) moved to host_apps")
-                         .arg(old.size()));
+        Logger::info(
+            QStringLiteral("server.json: %1 gamescope app(s) moved to host_apps").arg(old.size()));
         changed = true;
     }
     // An entry written in by hand, without the server's fields: given them.

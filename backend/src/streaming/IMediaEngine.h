@@ -78,7 +78,7 @@ enum class KeyboardMode
 
 /**
  * When the characters of the client's layout win over key positions — the
- * owner's choice, keyboard_layout_fidelity in settings.json.
+ * owner's choice, keyboard_layout_fidelity in server.json.
  */
 enum class LayoutFidelity
 {
@@ -237,7 +237,8 @@ public:
     /// barrel buttons (issue #50): a GameStream host with Sunshine's pen
     /// extension (LI_FF_PEN_TOUCH_EVENTS), which Wolf speaks too. Told to the
     /// page in inputcaps as `pen`; until then the page sends none, and its pen
-    /// stays the mouse. The native host has no pen of its own yet.
+    /// stays the mouse. The native host takes one where its platform can make
+    /// a pen (IInputSink::takesPen).
     virtual bool supportsPen() const { return false; }
     /// One pen event, already bounded (InputMsg::readPen). Ignored by an
     /// engine that does not support a pen.
@@ -475,6 +476,10 @@ signals:
     void audioSampleReady(QByteArray data);
 
     void stageChanged(int stage);
+    /// The session's first video frame came in (the time
+    /// firstFrameArrivalSteadyMs() reports). Once per session, from whichever
+    /// thread delivers frames: connect with a queued connection.
+    void firstFrameArrived();
     void connectionStarted();
     void connectionFailed(const QString& error);
     void connectionTerminated(int errorCode);
@@ -552,6 +557,11 @@ signals:
     /// Forwarded to the browser, which comes back in that codec the way its
     /// own codec fallback does.
     void sharedFeedCodecChanged(QString codec);
+
+    /// The server's order to the owner's page (server/OwnerFeed.h): watch the
+    /// app's shared feed (@p feed true) or an encoder of its own. A boolean and
+    /// nothing else; the page switches the way it switches quality.
+    void feedModeOrdered(bool feed);
 
 protected:
     /// Written once by the session thread at stream start, read on every

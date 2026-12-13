@@ -43,6 +43,7 @@ import {
     sourceBadge,
 } from './GamepadRemapDialog.js';
 import { padKey, padName, isAutoMapped } from '../stream/gamepadMapping.js';
+import { idleEndBody } from './MultiSessionText.js';
 
 const HEIGHTS = [720, 1080, 1440];
 
@@ -298,11 +299,18 @@ export class PlayerJoinView {
     }
 
     /** The owner stopped the session mid-stream (or before we could join). */
-    renderEnded() {
+    /**
+     * The stream this guest was invited to ended. A stream nobody used for the
+     * idle time (@p notice: {reason: 'idle', idle_minutes}) says so in place
+     * of the host stopping it.
+     * @param {any} [notice] the end notice, if the stream sent one
+     */
+    renderEnded(notice) {
+        const idle = idleEndBody(notice);
         this._shell(
             `
             <h1>${escapeHtml(t('player.endedTitle'))}</h1>
-            <p>${escapeHtml(t('player.endedBody'))}</p>
+            <p>${escapeHtml(idle || t('player.endedBody'))}</p>
             <p class="player-muted">${escapeHtml(t('player.endedHint'))}</p>
         `,
             'unplugged',
@@ -461,15 +469,10 @@ export class PlayerJoinView {
         // because pressing Join then wakes a machine nobody is sitting at.
         const app = this.info.app_name || '';
         const willLaunch = this.info.cold_start === true;
-        // A native host's guests watch one picture, at the height its owner
-        // picked: nothing to choose here, only to know.
-        const fixedHeight = [720, 1080, 1440].includes(Number(this.info.feed_height))
-            ? Number(this.info.feed_height)
-            : 0;
-        // Or left to Auto, which follows the guests' screens (issue #67): this
-        // one's screen goes along with the join, and still nothing to choose.
+        // A native host's guests watch one picture, in Auto, which follows
+        // their screens (issue #67): this one's screen goes along with the
+        // join, and there is nothing to choose here, only to know.
         const feedAuto = this.info.feed_height === 0 && this.info.shared_feed === true;
-        if (fixedHeight) this._quality = fixedHeight;
         if (feedAuto) this._quality = 'auto';
 
         this._shell(`
@@ -488,11 +491,9 @@ export class PlayerJoinView {
                         : ''
                 }
                 ${
-                    fixedHeight || feedAuto
+                    feedAuto
                         ? `<p class="player-hint player-quality-fixed">${escapeHtml(
-                              feedAuto
-                                  ? t('player.qualityAutoHint')
-                                  : t('player.qualityFixed', { height: fixedHeight }),
+                              t('player.qualityAutoHint'),
                           )}</p>`
                         : `
                 <div class="player-quality">

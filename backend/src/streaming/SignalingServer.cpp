@@ -25,6 +25,7 @@ extern "C" {
 #include "Limelight.h"
 }
 #include "IMediaEngine.h"
+#include "IceCredentials.h"
 #include "IceMuxClient.h"
 #include "IceUdpDrop.h"
 #include "InputActivity.h"
@@ -465,6 +466,10 @@ void SignalingServer::beginIce(bool isInternet, bool clientIsLocal)
     if ((!m_ForceIceTcp || muxTcp) && mw::icemuxclient::available()) {
         if (auto shared = mw::icemuxclient::openAgent(muxTcp)) {
             config.iceSharedSockets = std::move(*shared);
+            // The shared ports route by the credentials openAgent() drew and
+            // told the server: those are the agent's, given once
+            config.iceUfrag.reset();
+            config.icePwd.reset();
             muxed = true;
             qInfo() << "[SignalingServer] ICE on the server's shared"
                     << (muxTcp ? "UDP and TCP" : "UDP")
@@ -480,12 +485,19 @@ void SignalingServer::beginIce(bool isInternet, bool clientIsLocal)
     // number, with the rules of a stream's own hole below (no internal
     // address to a public peer, the LAN candidate to a peer of our network).
     // None forwarded: the candidates go out as they are, as without a hole.
+    // The router behind another one forwards them at its private outside
+    // address: copies there too, for a browser behind that same outer router
+    // only (RelayBase::setOuterLanCopies).
+    m_Relay->setOuterLanCopies({}, {}, {}, {});
     if (muxed) {
         const mw::icemuxclient::Public forwarded = mw::icemuxclient::publicPorts();
         const bool any = !forwarded.ip.empty() && !forwarded.ports.empty();
         if (any)
             m_Relay->setSharedPublicPorts(forwarded.ip, forwarded.ports, forwarded.tcpPorts,
                                           forwarded.tcp443);
+        const mw::icemuxclient::OuterLan outer = mw::icemuxclient::outerLan();
+        if (!any && !outer.ip.empty())
+            m_Relay->setOuterLanCopies(outer.ip, outer.house, outer.ports, outer.tcpPorts);
         m_Relay->setForceHostCandidatePublic(any);
         m_Relay->setSuppressIPv6Candidates(any);
         m_Relay->setEmitLanHostCandidate(any && clientIsLocal);
@@ -647,6 +659,17 @@ void SignalingServer::onWsTextMessage(const QString& message)
         } else {
             m_SignalingComplete = true;
             qInfo() << "[SignalingServer] SDP answer set successfully";
+            // The candidates the answer carries, if any, are the browser's
+            // too (RelayBase::noteRemoteCandidate)
+            size_t from = 0;
+            while (from < answer.size()) {
+                size_t end = answer.find('\n', from);
+                if (end == std::string::npos) end = answer.size();
+                if (answer.compare(from, 12, "a=candidate:") == 0)
+                    m_Relay->noteRemoteCandidate(answer.substr(from, end - from),
+                                                 "[SignalingServer]");
+                from = end + 1;
+            }
         }
     } else if (type == "ice") {
         QString candidate = msg["candidate"].toString();
@@ -664,6 +687,8 @@ void SignalingServer::onWsTextMessage(const QString& message)
         }
 
         m_Relay->addRemoteCandidate(candidate.toStdString(), mid.toStdString());
+        // A browser behind the same outer router shows it here
+        m_Relay->noteRemoteCandidate(candidate.toStdString(), "[SignalingServer]");
     } else if (type == "fallback-ws-request") {
         if (m_WsFallbackActive) {
             qWarning()
@@ -1042,7 +1067,7 @@ void SignalingServer::handleWsFallbackInput(const QString& message)
     // The fallback path bypasses the relay's own switch, so it has to apply the
     // same policy — read from the relay so the two can never drift apart.
     if (m_Relay && !InputMsg::allowed(type, m_Relay->inputPolicy())) return;
-    // Somebody using the stream, for a booth's idle take-over (InputActivity).
+    // Somebody using the stream, for the idle timeout (InputActivity).
     InputActivity::noteIfActivity(type);
 
     // Same input handling as DataChannelRelay::onInputMessage
@@ -1270,6 +1295,10 @@ rtc::Configuration SignalingServer::buildIceConfig(bool isInternet, bool mapped,
     const uint16_t upnpMappedPort = mapped ? mediaPort : 0;
     rtc::Configuration config;
     config.iceTransportPolicy = rtc::TransportPolicy::All;
+    // The agent's credentials, drawn here for each connection (IceCredentials.h)
+    const mw::ice::Credentials credentials = mw::ice::newCredentials();
+    config.iceUfrag = credentials.ufrag;
+    config.icePwd = credentials.pwd;
 
     // forceMediaTransport defaults to false (libdatachannel default).
     // When true, it forces DTLS-SRTP (media transport) even for

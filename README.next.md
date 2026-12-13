@@ -9,6 +9,8 @@
 
 # Moonlight‑Web
 
+**English** · [日本語](README.ja.md)
+
 **Stream your PC games from any browser.**\
 Install it on the gaming PC — it captures and encodes that machine **itself**, no second streaming server to set up.\
 Nothing to install on the client either: just a URL, from your LAN or from anywhere.\
@@ -39,7 +41,7 @@ Moonlight‑Web turns your gaming PC into a stream, and **any device with a mode
 - 🌐 **WebRTC transport** (DataChannels + RTP media tracks), direct, UDP first with an automatic TCP fallback; WSS on the host's direct address.
 - 🔊 **Opus audio**, adaptive jitter buffer, stereo.
 - 🎙️ **Your microphone on the host** (opt‑in, Settings → *Send my microphone*): your voice reaches the host's games and chat apps as a microphone, with a mute button in the stream. "MoonlightWeb Microphone" on Linux, a virtual cable such as VB‑CABLE on Windows; for the PC MoonlightWeb runs on ([details](docs/wiki/05-Streaming-and-Transports.md#54-audio-path)). Off until you pick one; the host can refuse viewers' microphones (Admin, or `--allow-viewer-microphone off`).
-- ⌨️🖱️🎮 **Full input**: keyboard, mouse (pointer‑lock), touch trackpad, **Xbox/PS gamepads** with rumble, and an **on‑screen controller** on a touch screen. On a Wolf or Apollo host, a **pen draws with its pressure and tilt**; Sunshine takes the same pen messages, not tested yet. A phone's keyboard types into every window of a Windows host, classic consoles included. On Windows it reaches the lock screen and UAC prompts too, and **Ctrl+Alt+Del** works from the touch keyboard bar (Ctrl, Alt, then Del), and its Win key latches like Shift, Ctrl and Alt, for Win+L or Win+R. A Windows PC with no mouse plugged in shows its pointer in the stream too, and its games see a mouse; with no keyboard, they see one in gaming mode. **Racing wheels, flight sticks and RC radios** too, as an Xbox pad or sent to the game as themselves, force feedback included ([see below](#controllers)).
+- ⌨️🖱️🎮 **Full input**: keyboard, mouse (pointer‑lock), touch trackpad, **Xbox/PS gamepads** with rumble, and an **on‑screen controller** on a touch screen. On a Wolf or Apollo host, a **pen draws with its pressure and tilt**; Sunshine takes the same pen messages, not tested yet. **MoonlightWeb's own host takes the pen too**: on Linux, it draws with its pressure and tilt (tried with a simulated pen in Chrome under GNOME on Wayland; the eraser and the barrel buttons not yet). A phone's keyboard types into every window of a Windows host, classic consoles included. On Windows it reaches the lock screen and UAC prompts too, and **Ctrl+Alt+Del** works from the touch keyboard bar (Ctrl, Alt, then Del), and its Win key latches like Shift, Ctrl and Alt, for Win+L or Win+R. A Windows PC with no mouse plugged in shows its pointer in the stream too, and its games see a mouse; with no keyboard, they see one in gaming mode. **Racing wheels, flight sticks and RC radios** too, as an Xbox pad or sent to the game as themselves, force feedback included ([see below](#controllers)).
 - 🤝 **Pairs with other hosts too** — Sunshine/Apollo, Wolf, MultiSeat: [see below](#other-hosts-it-can-pair-with). mDNS discovery, PIN pairing, multi‑host.
 - 🌍 **Internet access** opt‑in, at a `stream.moonlightweb.top/「id」` address, with nothing published in your name.
 - 🪄 **Video Enhancement** (bonus): GPU upscaling & sharpening in the browser.
@@ -168,7 +170,7 @@ The native engine streams **the machine MoonlightWeb runs on**. Moonlight‑Web 
 
 > ⚠️ MultiSeat's per‑seat stream path is **not yet tested end to end**: provisioning a seat needs a free Windows session the bench cannot offer.
 
-Using MoonlightWeb only as a front end? Set `"native_host_enabled": false` in [`settings.json`](#advanced-config--settingsjson) to hide this machine's card.
+Using MoonlightWeb only as a front end? Set `"native_host_enabled": false` in [`server.json`](#advanced-config--serverjson) to hide this machine's card.
 
 ---
 
@@ -192,7 +194,7 @@ Each player row gives **a link and a 6‑digit PIN**. Send them separately: the 
 | A **Viewer** just watches and listens. | **Full control** hands over the keyboard and mouse. |
 
 - **The level can change mid‑game**, and keys held by the guest are released. Permissions are enforced by the server, and clipboard sync is off for guests.
-- **Administrator windows** of a Windows host (an elevated console, a game run as administrator) stay closed to guests unless you open them in `settings.json` ([how, and the risk](docs/wiki/06-Security.md#64c-invited-players-and-administrator-windows)).
+- **Administrator windows** of a Windows host (an elevated console, a game run as administrator) stay closed to guests unless you open them in `server.json` ([how, and the risk](docs/wiki/06-Security.md#64c-invited-players-and-administrator-windows)).
 - **One invitation, one machine.** The first device to enter the PIN owns the link; any other attempt is refused and shown on the board.
 - **Regenerate** issues a new link and PIN and disconnects the old one.
 - **The link's address**: Automatic (your entry link, or the LAN when the PC has no internet access), or pinned per host from the board to the LAN, Tailscale or another network.
@@ -366,7 +368,7 @@ It controls: admin **PIN**, active **sessions**, HTTP/HTTPS **ports**, **transpo
 1. **Detects your public IP** over STUN (ours first, `stream.moonlightweb.top:3478`, then Google/Cloudflare) and reports CGNAT or double NAT. A LAN stream uses no STUN at all.
 2. **Opens ports on the router via UPnP**: one or two that every stream shares (one per stream slot when *One shared port for streams* is off), up to four for the entry link's tunnel, and TCP 443 only while a browser on a network that lets nothing else out needs it ([details](docs/wiki/05-Streaming-and-Transports.md#one-port-for-every-stream-ice_udp_mux)). The two peers see each other's public IP.
 
-Nothing is published: **no DNS record, no certificate, no web port opened**, and port 80 stays closed. Turning it off closes the entry link at once, the next streams announce no public address and the router ports are given back; all of them are removed when MoonlightWeb quits.
+Nothing is published: **no DNS record, no certificate**, and port 80 stays closed. Turning it off closes the entry link at once, the next streams announce no public address and the router ports are given back; all of them are removed when MoonlightWeb quits.
 
 **Remote access.** Your PC keeps one outgoing connection to an introduction server and is reached at `https://stream.moonlightweb.top/「id」` (shown on the admin page and in the tray). Visitors still need the access PIN.
 
@@ -426,17 +428,19 @@ Paired hosts get their input AES‑128‑GCM encrypted over **ENet**, as GameStr
 
 ---
 
-## Advanced config — `settings.json`
+## Advanced config — `server.json`
 
-Most settings live in the UI and are stored **server‑side** in `settings.json`:
+Most settings live in the UI and are stored **server‑side** in `server.json`:
 
 | OS | Path |
 |---|---|
-| **Windows** | `%APPDATA%\MoonlightWeb\MoonlightWeb\settings.json` |
-| **macOS** | `~/Library/Application Support/MoonlightWeb/MoonlightWeb/settings.json` |
-| **Linux** | `~/.local/share/MoonlightWeb/MoonlightWeb/settings.json` |
+| **Windows** | `%APPDATA%\MoonlightWeb\MoonlightWeb\server.json` |
+| **macOS** | `~/Library/Application Support/MoonlightWeb/MoonlightWeb/server.json` |
+| **Linux** | `~/.local/share/MoonlightWeb/MoonlightWeb/server.json` |
 
-Notable keys not exposed in the UI: `domain` (custom FQDN), `cert_pem` / `cert_key` (your own cert, path or env‑var name), `audio_time_stretch`, `latency_flag_enabled`, `keyboard_layout_fidelity`, `keyboard_debug`, `http_port` / `https_port`, `stun_server`, `update_relay_enabled`, `session_metrics_enabled`, `session_location_enabled`, `metrics_consent`, `native_host_enabled`, `share_guests_admin_windows`, `share_in_booth_mode`, `booth_stream_pin`, `remember_me_days`, and the administrator's ceilings `max_allowed_frame_rate`, `max_allowed_bitrate` (Mbps) and `max_allowed_stream_resolution` (`"1920x1080"`), which no viewer's Settings can go above (`0` = none; also `moonlightweb --max-allowed-frame-rate 60` and its siblings).\
+Until 0.5.0 this file was named `settings.json`. At its first start 0.5.1 copies it to `server.json`, which it reads from then on, and leaves `settings.json` as it was.
+
+Notable keys not exposed in the UI: `domain` (custom FQDN), `cert_pem` / `cert_key` (your own cert, path or env‑var name), `audio_time_stretch`, `latency_flag_enabled`, `keyboard_layout_fidelity`, `keyboard_debug`, `http_port` / `https_port`, `stun_server`, `update_relay_enabled`, `session_metrics_enabled`, `session_location_enabled`, `metrics_consent`, `native_host_enabled`, `share_guests_admin_windows`, `share_in_booth_mode`, `multi_session_enabled` (several devices on one stream) with `multi_session_level`, `multi_session_pin` and `session_idle_timeout_minutes`, `remember_me_days`, and the administrator's ceilings `max_allowed_frame_rate`, `max_allowed_bitrate` (Mbps) and `max_allowed_stream_resolution` (`"1920x1080"`), which no viewer's Settings can go above (`0` = none; also `moonlightweb --max-allowed-frame-rate 60` and its siblings).\
 Restart the server after a manual edit. Every key is described in the [settings reference](docs/wiki/07-Settings-Reference.md).
 
 `keyboard_layout_fidelity` (default `"auto"`) decides when the host types the character **your** layout produced rather than the key's position. `"auto"` types your characters in the desktop mouse mode (`azerty` on an AZERTY board shows `azerty` on a QWERTY host) and plays gaming mode by key positions, so movement keys and weapon slots stay put; `"always"` keeps your characters in games too; `"never"` sends positions everywhere, as Moonlight does. Every key stays a real key press. The **MoonlightWeb host** corrects every key, AltGr and a Mac's Option layer included; a **Sunshine Windows host** corrects letters; Sunshine macOS, Linux and Wolf hosts stay positional. A shortcut keeps its letter (Ctrl+A is the host's A) and sends any other key by position (Ctrl+1 stays Ctrl+1), as the numeric keypad always does. A `true` or `false` from 0.4.0 becomes `"always"` or `"auto"`.
@@ -475,7 +479,7 @@ The admin sessions list can show a city and country, looked up by sending the **
 
 ### SSL — your own domain & certificate
 
-On the LAN the server uses a **self‑signed** certificate. For a real name and certificate, set them in `settings.json`:
+On the LAN the server uses a **self‑signed** certificate. For a real name and certificate, set them in `server.json`:
 
 ```json
 {

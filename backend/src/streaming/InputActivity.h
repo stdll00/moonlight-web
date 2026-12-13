@@ -19,8 +19,8 @@
 
 // Whether somebody is using a stream: a key, the mouse, a finger, a pad.
 //
-// A booth whose streams have PINs (booth_stream_pin, issue #68) lets a stream
-// nobody used for a while be taken over without its PIN. "Used" is read here,
+// A stream nobody used for a while may be ended (session_idle_timeout_minutes,
+// issue #68). "Used" is read here,
 // on the messages the host acts on, after the input policy let them through:
 // a view-only guest's presses never count, and neither does what a page sends
 // on its own (heartbeats, keyframe requests, link reports, the held-input
@@ -32,14 +32,27 @@
 // input path, nothing more.
 
 #include <QString>
+#include <QtGlobal>
 
 #include <atomic>
+#include <chrono>
 
 namespace InputActivity {
 
 /// How often the worker tells the server, at most: the idle time it serves is
 /// counted in minutes.
 constexpr int kReportMs = 30 * 1000;
+
+/// The server's clock for the idle time, in ms: steady, so that a wall clock
+/// set back or forward neither keeps a stream nor ends it early. Read by the
+/// server only, as it hears of a stream or of its input, never taken from a
+/// worker or a page.
+inline qint64 monotonicMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 /// Whether a message of this type is a person acting on the host. A list, so
 /// that a type added later is not activity until it is named here.
