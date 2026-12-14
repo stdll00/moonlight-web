@@ -19,6 +19,7 @@
 
 #include "FrameSentSink.h"
 #include "IMediaEngine.h"
+#include "NativeTouch.h"
 
 #include "mw/native/FpsStep.h"
 #include "mw/native/HidPassthrough.h"
@@ -45,6 +46,7 @@ struct Header;
 
 class FeedPublisher;
 class FeedSubscriber;
+class FeedInputUplink;
 class InputWatchdog;
 
 /**
@@ -185,6 +187,9 @@ public:
         /// chose it (Advanced) — see SessionConfig::videoPipeline. Auto unless
         /// a choice was made; ignored off Windows.
         mw::native::VideoPipeline videoPipeline = mw::native::VideoPipeline::Auto;
+        /// This stream starts again after a crash — see SessionConfig::
+        /// cpuAfterCrash. False unless the server says so.
+        bool cpuAfterCrash = false;
         /// The bench's keys from the settings file, as the server read them at
         /// /start (AppSettings::nativeTuning): the way to a session the
         /// environment cannot reach. Taken only when MW_NATIVE_TUNING is absent
@@ -208,6 +213,11 @@ public:
         QByteArray feedToken;
         /// The guest's slot on the share board, for the feed's log.
         int feedSlot = -1;
+        /// A guest of a GameStream host's feed (the server's config says so,
+        /// never the pipe): no session on this machine, its input goes up the
+        /// pipe for the feed to play on that host (FeedInputUplink). The
+        /// feed's `info` must say the same, or the guest does not join.
+        bool feedInputUplink = false;
         /// SessionConfig::intraRefreshRequired and ::governorFloorPercent —
         /// the feed's own two.
         bool intraRefreshRequired = false;
@@ -294,6 +304,10 @@ public:
     void sendMouseHScroll(short scrollAmount) override;
     bool supportsPen() const override;
     void sendPen(const PenEvent& event) override;
+    bool supportsTouch() const override;
+    void sendTouch(const TouchMessage& message) override;
+    void noteTouchMessage(TouchFate fate) override;
+    void noteTouchCaps(bool touch) const override;
     void sendControllerArrival(uint8_t controllerNumber, uint16_t activeGamepadMask, uint8_t type,
                                bool hasRumble) override;
     void sendControllerState(short controllerNumber, short activeGamepadMask, int buttonFlags,
@@ -583,6 +597,14 @@ private:
     std::mutex m_PenMutex;
     PenHostState m_Pen;
 
+    /// The page's fingers as the host was told about them (NativeTouch.h):
+    /// open while the session takes input, every contact cancelled by the
+    /// watchdog and at stop, never resumed.
+    NativeTouchForward m_Touch;
+    /// What became of the page's touch, in counts: one line at the stream's
+    /// end, then zero again.
+    NativeTouchTally m_TouchTally;
+
     std::atomic<bool> m_Connected{false};
 
     /// Producer→consumer bookkeeping, mirroring MoonlightShim's so the relays'
@@ -681,6 +703,11 @@ private:
     FeedPublisher* m_Publisher = nullptr;
     /// A guest's end of the feed's pipe; null for every other engine.
     std::unique_ptr<FeedSubscriber> m_Subscriber;
+    /// A GameStream host's guest: its input, up the pipe. Set before the
+    /// session is said started and kept to the end (detached once the pipe
+    /// goes), so the relay's and the watchdog's threads may read it freely.
+    std::atomic<FeedInputUplink*> m_Uplink{nullptr};
+    std::unique_ptr<FeedInputUplink> m_UplinkOwned;
     /// StartParams::fpsLimit and bitrateLimitKbps.
     int m_FpsLimit = 0;
     int m_BitrateLimitKbps = 0;

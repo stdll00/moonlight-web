@@ -27,6 +27,7 @@
 #include <memory>
 
 #include "PenInput.h"
+#include "TouchInput.h"
 #include "mw/native/HostKeyboardLayout.h"
 
 class FrameSentSink;
@@ -243,6 +244,30 @@ public:
     /// One pen event, already bounded (InputMsg::readPen). Ignored by an
     /// engine that does not support a pen.
     virtual void sendPen(const PenEvent& event) { Q_UNUSED(event); }
+
+    /// Whether this host takes fingers as touch contacts (issue #70): a
+    /// GameStream host with Sunshine's touch extension (the pen's own flag,
+    /// LI_FF_PEN_TOUCH_EVENTS), or the native host where its platform can make
+    /// a touch screen (IInputSink::takesTouch). Told to the page in inputcaps
+    /// as `touch`; until then, and on any other host, the page's fingers stay
+    /// its mouse gestures.
+    virtual bool supportsTouch() const { return false; }
+    /// One page touch message, already bounded (InputMsg::readTouch). Ignored
+    /// by an engine that does not support touch.
+    virtual void sendTouch(const TouchMessage& message) { Q_UNUSED(message); }
+
+    /// What became of one touch message from the page, before sendTouch().
+    enum class TouchFate
+    {
+        NoTouch,
+        Unreadable,
+        Passed
+    };
+    /// Counts only, for the engine's end-of-stream line: one call per page
+    /// touch message, and one per inputcaps sent with its `touch` value.
+    /// Nothing by default.
+    virtual void noteTouchMessage(TouchFate fate) { Q_UNUSED(fate); }
+    virtual void noteTouchCaps(bool touch) const { Q_UNUSED(touch); }
 
     virtual void sendControllerArrival(uint8_t controllerNumber, uint16_t activeGamepadMask,
                                        uint8_t type, bool hasRumble) = 0;
@@ -559,9 +584,10 @@ signals:
     void sharedFeedCodecChanged(QString codec);
 
     /// The server's order to the owner's page (server/OwnerFeed.h): watch the
-    /// app's shared feed (@p feed true) or an encoder of its own. A boolean and
+    /// app's shared feed (@p feed true) or an encoder of its own; with @p cut,
+    /// this stream ends first (the host takes one session). Two booleans and
     /// nothing else; the page switches the way it switches quality.
-    void feedModeOrdered(bool feed);
+    void feedModeOrdered(bool feed, bool cut);
 
 protected:
     /// Written once by the session thread at stream start, read on every

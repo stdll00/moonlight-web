@@ -172,6 +172,18 @@ function decodeBase64Url(text) {
     return decodeBase64(padded + '='.repeat((4 - (padded.length % 4)) % 4));
 }
 
+/**
+ * @p body with the stream PIN in it when there is one: a new object, @p body
+ * itself never written to.
+ * @param {object|undefined} body
+ * @param {string|null|undefined} pin
+ * @returns {object|undefined}
+ */
+function withPin(body, pin) {
+    if (!pin) return body;
+    return { ...(body || {}), pin };
+}
+
 export class BackendClient {
     /**
      * Told when a Stop or stop-session was refused for this browser's key
@@ -611,7 +623,18 @@ export class BackendClient {
               ];
     }
 
-    static async launchApp(hostId, appId, streamingSettings = {}) {
+    /**
+     * POST /start. @p extra is what goes with this one request only, never
+     * with the settings a stream keeps: `pin`, the stream join PIN the
+     * person just typed (four digits), and `sameStream`, a start this page
+     * makes again on its own for the stream it had (the server lets it go
+     * on the pass the PIN left).
+     * @param {string} hostId
+     * @param {number} appId
+     * @param {object} [streamingSettings]
+     * @param {{pin?: string, sameStream?: boolean}} [extra]
+     */
+    static async launchApp(hostId, appId, streamingSettings = {}, extra = {}) {
         const body = {
             appId,
             client_uniqueid: this.clientUniqueId(),
@@ -639,6 +662,8 @@ export class BackendClient {
             mwsr_map: mwsrMapWanted(),
             ...streamingSettings,
         };
+        if (extra && typeof extra.pin === 'string' && extra.pin) body.pin = extra.pin;
+        if (extra && extra.sameStream === true) body.same_stream = true;
         const proof = await this._launchProof(hostId, startProofFields(hostId, body));
         if (proof) body.launch_proof = proof;
         const result = await this.post(
@@ -792,11 +817,11 @@ export class BackendClient {
      * launchApp is made again from its start, so nothing of the first launch
      * is replayed.
      */
-    static async launchAppKeepingLine(hostId, appId, streamingSettings = {}) {
+    static async launchAppKeepingLine(hostId, appId, streamingSettings = {}, extra = {}) {
         const launchPaths = `/api/hosts/${hostId}/`;
         const before = notCarriedSoFar('POST', launchPaths);
         try {
-            return await this.launchApp(hostId, appId, streamingSettings);
+            return await this.launchApp(hostId, appId, streamingSettings, extra);
         } catch (e) {
             const notCarried =
                 e?.statusCode === 502 && notCarriedSoFar('POST', launchPaths) > before;
@@ -805,7 +830,7 @@ export class BackendClient {
                 '[MW] The line dropped under the launch — asking once more on the new one',
             );
             await lineReady();
-            return this.launchApp(hostId, appId, streamingSettings);
+            return this.launchApp(hostId, appId, streamingSettings, extra);
         }
     }
 
@@ -844,28 +869,43 @@ export class BackendClient {
      * says which host and app the guest's arrival should start.
      * @param {number} slot
      * @param {{host_uuid?: string, app_id?: number, ttl_secs?: number}} [target]
+     * @param {string|null} [pin] the stream PIN, when the server asks it to share
      */
-    static async shareActivate(slot, target) {
+    static async shareActivate(slot, target, pin) {
         console.log(
             "[Share] Whatever opens on this PC's main screen shows on a stream of it, " +
                 'to everyone watching',
         );
-        return this._sharePostProven('activate', slot, target);
+        return this._sharePostProven('activate', slot, withPin(target, pin));
     }
     /**
      * The link and PIN of a share that is already live, for an owner reopening
      * the board. Answers {available:false} when the backend restarted since:
      * only the digests are persisted.
+     * @param {number} slot
+     * @param {string|null} [pin] the stream PIN, when the server asks it to share
      */
-    static async shareCredentials(slot) {
-        return this._sharePostProven('credentials', slot);
+    static async shareCredentials(slot, pin) {
+        return this._sharePostProven('credentials', slot, withPin(undefined, pin));
     }
     /**
      * Move a player's input permissions. Accepted at any time — the backend
      * carries the change down to a running stream rather than freezing it.
+     * @param {number} slot
+     * @param {object} permissions
+     * @param {string|null} [pin] the stream PIN, when the server asks it to share
      */
-    static async sharePermissions(slot, permissions) {
-        return this._sharePostProven('permissions', slot, permissions);
+    static async sharePermissions(slot, permissions, pin) {
+        return this._sharePostProven('permissions', slot, withPin(permissions, pin));
+    }
+    /**
+     * The stream PIN, typed before the sharing board opens: resolves when it
+     * is the right one (or none is asked), rejects with the server's 401/429.
+     * Nothing is handed out: each request of the board asks it again.
+     * @param {string} pin
+     */
+    static async shareCheckPin(pin) {
+        return this.post('/api/share/pin-check', { pin });
     }
     /**
      * A board request that hands out a guest's way in — a link and PIN, or the
@@ -886,9 +926,14 @@ export class BackendClient {
         }
         return this.post(`/api/share/slots/${slot}/${action}`, payload);
     }
-    /** How long this invitation lives; 0 is unlimited. */
-    static async shareTtl(slot, ttlSecs) {
-        return this.post(`/api/share/slots/${slot}/ttl`, { ttl_secs: ttlSecs });
+    /**
+     * How long this invitation lives; 0 is unlimited.
+     * @param {number} slot
+     * @param {number} ttlSecs
+     * @param {string|null} [pin] the stream PIN, when the server asks it to share
+     */
+    static async shareTtl(slot, ttlSecs, pin) {
+        return this.post(`/api/share/slots/${slot}/ttl`, withPin({ ttl_secs: ttlSecs }, pin));
     }
     /** Label a player row. An empty name restores the default "Player N". */
     static async shareRename(slot, name) {
@@ -916,18 +961,53 @@ export class BackendClient {
         const body = {};
         if (appId > 0) body.app_id = appId;
         if (pin) body.pin = pin;
-        const challenge = await this.post('/api/share/owner-proof', {});
-        if (challenge?.nonce) {
-            // The proof's action keeps its historical name (OwnerProof).
-            const sig = await signBoothProof(
-                challenge.host_id,
-                challenge.nonce,
-                'booth_join',
-                hostUuid,
-            );
-            if (sig) body.owner_proof = { nonce: challenge.nonce, sig };
-        }
+        // The proof's action keeps its historical name (OwnerProof).
+        const proof = await this._boothProof(hostUuid, 'booth_join');
+        if (proof) body.owner_proof = proof;
         return this.post(`/api/hosts/${encodeURIComponent(hostUuid)}/join`, body);
+    }
+
+    /**
+     * This browser's key over a fresh challenge, for @p action on
+     * @p hostUuid's stream; null where it has no key (the server then says
+     * what it needs).
+     * @param {string} hostUuid
+     * @param {string} action
+     * @returns {Promise<{nonce: string, sig: string}|null>}
+     */
+    static async _boothProof(hostUuid, action) {
+        const challenge = await this.post('/api/share/owner-proof', {});
+        if (!challenge?.nonce) return null;
+        const sig = await signBoothProof(challenge.host_id, challenge.nonce, action, hostUuid);
+        return sig ? { nonce: challenge.nonce, sig } : null;
+    }
+
+    // In a booth, whoever started the stream on a host sets what the devices
+    // that join it may do: the next ones, and each one already there.
+
+    /**
+     * The levels on this browser's stream of @p hostUuid.
+     * → {default_level, ceiling, seats: [{slot, label, level, streaming}]}
+     * @param {string} hostUuid
+     */
+    static async joinedLevels(hostUuid) {
+        return this.get(`/api/hosts/${encodeURIComponent(hostUuid)}/joined`);
+    }
+
+    /**
+     * Set the level of the device on seat @p slot, or, with no slot, of the
+     * devices that join next; signed like a join. → what joinedLevels says.
+     * @param {string} hostUuid
+     * @param {string} level viewer, gamer, desktop or full
+     * @param {number|null} [slot]
+     */
+    static async setJoinedLevel(hostUuid, level, slot = null) {
+        /** @type {Record<string, unknown>} */
+        const body = { level };
+        const proof = await this._boothProof(hostUuid, 'joined_level');
+        if (proof) body.owner_proof = proof;
+        const base = `/api/hosts/${encodeURIComponent(hostUuid)}/joined`;
+        return this.post(Number.isInteger(slot) ? `${base}/${slot}/level` : `${base}/level`, body);
     }
 
     // Player side: no session cookie, no admin key — the mw_player cookie the
@@ -952,7 +1032,10 @@ export class BackendClient {
      *  @param {{screen?: string|null, tv?: boolean, degrade?: number}} [screen]
      *  for Auto: this screen's "WxH" in device pixels and whether it is a TV's
      *  (guestScreen); and, for a step of the guest's congestion ladder
-     *  (stream/GuestLadder.js), the step its leg relaunches at, 0 to 8. */
+     *  (stream/GuestLadder.js), the step its leg relaunches at, 0 to 8.
+     *  @param {boolean} [mic] a device that joined the owner's stream asks for
+     *  its microphone, as the owner's launch does (`mic_enabled`); the host
+     *  ignores it from an invitation's guest. */
     static async playerJoin(
         token,
         height,
@@ -962,6 +1045,7 @@ export class BackendClient {
         udpBlocked,
         reconnectOf,
         screen,
+        mic,
     ) {
         /** @type {Record<string, unknown>} */
         const body = { token };
@@ -978,6 +1062,7 @@ export class BackendClient {
         if (reconnectOf) body.reconnect_of = reconnectOf;
         // A step of the ladder, on any rung: the backend works the picture out.
         if (screen && Number.isInteger(screen.degrade)) body.degrade = screen.degrade;
+        if (mic === true) body.mic = true;
         // As launchApp's: a guest's browser decodes through a gap too, and a
         // native host then gives their stream the owner's refresh wave.
         body.ride_out_loss = RIDE_OUT_LOSS && decoderRidesOutGaps();
@@ -1223,6 +1308,26 @@ export class BackendClient {
     }
     static async clearPin() {
         return this.post('/api/admin/pin/clear');
+    }
+    /**
+     * The stream join PIN, for this machine's administrator: {enabled, pin},
+     * the code only while it is asked. 404 where the server has none to show,
+     * 403 for anyone else.
+     * @returns {Promise<{enabled: boolean, pin?: string}>}
+     */
+    static async getJoinPin() {
+        return this.get('/api/admin/join-pin');
+    }
+    /**
+     * Ask for the stream join PIN, or stop asking for it. Answers as getJoinPin.
+     * @param {boolean} on
+     */
+    static async setJoinPinEnabled(on) {
+        return this.post('/api/admin/join-pin', { enabled: on === true });
+    }
+    /** A new stream join PIN. Answers as getJoinPin. */
+    static async regenerateJoinPin() {
+        return this.post('/api/admin/join-pin/regenerate', {});
     }
     static async getAuthStatus() {
         const status = await this.get('/api/auth/status');

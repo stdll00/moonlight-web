@@ -137,6 +137,7 @@ add_executable(run_tests
     test_input_watchdog.cpp
     test_clipboard_sensitivity.cpp
     test_input_pen.cpp
+    test_input_touch.cpp
     test_keyboard_layout.cpp
     test_native_capabilities_json.cpp
     test_edition.cpp
@@ -170,6 +171,7 @@ add_executable(run_tests
     test_privileged_place.cpp
     test_control_channel.cpp
     test_feed_ipc.cpp
+    test_feed_uplink.cpp
     test_cert_manager.cpp
     test_update_checker.cpp
     test_mic_uplink.cpp
@@ -365,6 +367,8 @@ add_executable(run_tests
     ${_src}/src/streaming/FeedInfo.cpp
     ${_src}/src/streaming/FeedPublisher.cpp
     ${_src}/src/streaming/FeedSubscriber.cpp
+    # A GameStream host's guest: its input up the feed's pipe.
+    ${_src}/src/streaming/FeedInputUplink.cpp
     ${_src}/src/common/Logger.cpp
     # Where a process with more rights than its user writes its own files.
     ${_src}/src/common/PrivilegedPlace.cpp

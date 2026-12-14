@@ -868,6 +868,11 @@ void run_request_guard_tests()
     // The tray's Disconnect (issue #42), on every path.
     CHECK(lockedByNoAdmin("POST", "/api/server/stream-disconnect"));
     CHECK(!lockedByNoAdmin("GET", "/api/server/stream-activity"));
+    // The stream join PIN: never changed in a booth; its read is its route's
+    // to refuse to all but the command line (JoinPinRoutes).
+    CHECK(lockedByNoAdmin("POST", "/api/admin/join-pin"));
+    CHECK(lockedByNoAdmin("POST", "/api/admin/join-pin/regenerate"));
+    CHECK(!lockedByNoAdmin("GET", "/api/admin/join-pin"));
     CHECK(lockedByNoAdmin("POST", "/api/hosts/scan"));
     CHECK(lockedByNoAdmin("DELETE", "/api/hosts/uuid-1"));
     CHECK(lockedByNoAdmin("POST", "/api/hosts/uuid-1/name"));
@@ -944,7 +949,31 @@ void run_request_guard_tests()
         CHECK(!lockedByNoAdmin("POST", "/api/share/owner-proof", share));
         CHECK(lockedByNoAdmin("POST", "/api/auth/validate", share));
         CHECK(lockedByNoAdmin("POST", "/api/hosts/manual", share));
+
+        // The level the owner of a booth's stream gives the devices that join
+        // it: these two shapes exactly, a seat named by plain digits.
+        CHECK(!lockedByNoAdmin("POST", "/api/hosts/uuid-1/joined/level", share));
+        CHECK(!lockedByNoAdmin("POST", "/api/hosts/uuid-1/joined/8/level", share));
+        CHECK(!lockedByNoAdmin("POST", "/api/hosts/uuid-1/joined/2/level", share));
+        CHECK(!lockedByNoAdmin("GET", "/api/hosts/uuid-1/joined", share));
+        for (const char* path :
+             {"/api/hosts/uuid-1/joined", "/api/hosts/uuid-1/joined/x",
+              "/api/hosts/uuid-1/joined/1/x", "/api/hosts/uuid-1/joined/1/level/x",
+              "/api/hosts/uuid-1/joined/level/x", "/api/hosts/uuid-1/joined/+1/level",
+              "/api/hosts/uuid-1/joined/-1/level", "/api/hosts/uuid-1/joined/01/level",
+              "/api/hosts/uuid-1/joined/1%2F/level", "/api/hosts/uuid-1/joined/99999999999/level",
+              "/api/hosts/uuid-1/joined/100/level", "/api/hosts/uuid-1/joined/ 1/level",
+              "/api/hosts/uuid-1/joined/1 /level", "/api/hosts/uuid-1/joined/%31/level",
+              "/api/hosts/uuid-1/joined/\xd9\xa1/level"})
+            CHECK(lockedByNoAdmin("POST", QString::fromUtf8(path), share));
     }
+    CHECK(RequestGuard::isSeatNumber(QStringLiteral("0")));
+    CHECK(RequestGuard::isSeatNumber(QStringLiteral("8")));
+    CHECK(RequestGuard::isSeatNumber(QStringLiteral("12")));
+    for (const char* bad : {"", "01", "+1", "-1", "1 ", " 1", "100", "1a", "%31", "1.0"})
+        CHECK(!RequestGuard::isSeatNumber(QString::fromLatin1(bad)));
+    // Arabic-Indic digit one: a digit to Unicode, not an ASCII one.
+    CHECK(!RequestGuard::isSeatNumber(QString(QChar(0x0661))));
 
     SECTION("RequestGuard — this machine, not a host session over the public domain");
 
@@ -1064,6 +1093,11 @@ void run_request_guard_tests()
     CHECK(localChannelRoute("GET", "/api/settings/streaming"));
     CHECK(localChannelRoute("POST", "/api/settings/streaming"));
     CHECK(localChannelRoute("POST", "/api/admin/pin/generate"));
+    // The stream join PIN's command-line verbs.
+    CHECK(localChannelRoute("GET", "/api/admin/join-pin"));
+    CHECK(localChannelRoute("POST", "/api/admin/join-pin"));
+    CHECK(localChannelRoute("POST", "/api/admin/join-pin/regenerate"));
+    CHECK(!localChannelRoute("GET", "/api/admin/join-pin/regenerate"));
     CHECK(localChannelRoute("POST", "/api/admin/password"));
     CHECK(localChannelRoute("POST", "/api/system/restart"));
     CHECK(localChannelRoute("POST", "/api/system/quit"));

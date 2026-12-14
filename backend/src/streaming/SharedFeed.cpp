@@ -23,6 +23,9 @@
 
 #include <QDebug>
 #include <QJsonObject>
+#include <QRandomGenerator>
+
+#include <utility>
 
 SharedFeed::SharedFeed(QString edition, QObject* parent)
     : QObject(parent)
@@ -34,6 +37,13 @@ SharedFeed::SharedFeed(QString edition, QObject* parent)
         qInfo() << "[SharedFeed] no guest for" << kIdleStopMs / 1000 << "s — the feed stops";
         stopWorker();
     });
+    m_EmptyTimer.setSingleShot(true);
+    connect(&m_EmptyTimer, &QTimer::timeout, this, [this]() {
+        if (!m_Worker) return;
+        qInfo() << "[SharedFeed] no device on the feed's pipe for" << feedcount::kEmptyStopMs / 1000
+                << "s — the feed stops";
+        stopWorker();
+    });
     m_RestartTimer.setSingleShot(true);
     connect(&m_RestartTimer, &QTimer::timeout, this, [this]() {
         if (!watched() || m_Worker) return;
@@ -43,6 +53,18 @@ SharedFeed::SharedFeed(QString edition, QObject* parent)
     connect(&m_AutoTimer, &QTimer::timeout, this, [this]() { reconsider(); });
     m_NetTimer.setSingleShot(true);
     connect(&m_NetTimer, &QTimer::timeout, this, [this]() { applyShared(); });
+    // The owner's stream did not end in time (a page that never cut: an old
+    // one, a tab asleep, an order the window held back): the feed is given up
+    // on for this share, and the owner's stream stays as it is.
+    m_HoldTimer.setSingleShot(true);
+    connect(&m_HoldTimer, &QTimer::timeout, this, [this]() {
+        if (m_Held) giveUp("the owner's stream did not end in time for the feed");
+    });
+    m_CutTimer.setSingleShot(true);
+    connect(&m_CutTimer, &QTimer::timeout, this, [this]() {
+        m_CutDue = true;
+        launchHeld();
+    });
     m_Clock.start();
 }
 
@@ -63,14 +85,30 @@ bool SharedFeed::enabled(bool setting)
 #endif
 }
 
-bool SharedFeed::acquire(const Spec& asked, int slot, Ticket& out)
+bool SharedFeed::hostFeed() const
+{
+    return m_Spec.backendType != NativeHostBackend::typeName();
+}
+
+void SharedFeed::setRights(int slot, bool gamepad, bool keyboardMouse)
+{
+    auto it = m_SlotGrants.find(slot);
+    if (it == m_SlotGrants.end()) return;
+    const QString rights = sharedfeedrules::rightsFor(gamepad, keyboardMouse);
+    if (it->rights == rights) return;
+    it->rights = rights;
+    // A feed launched later has them on its configuration line.
+    if (m_Worker && hostFeed() && m_SlotTokens.contains(slot))
+        m_Worker->sendControl(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("rights")},
+                                          {QStringLiteral("slot"), slot},
+                                          {QStringLiteral("rights"), rights}});
+}
+
+bool SharedFeed::acquire(const Spec& spec, int slot, Ticket& out)
 {
     if (m_Failed) return false;
-    // The shared stream's codec is the server's, fixed for the feed's life: a
-    // guest that decodes no HEVC still takes it to H.264 (below).
-    Spec spec = asked;
-    if (spec.shared)
-        spec.h264 = spec.h264 || SharedStream::feedPicture(spec.base, false, spec.aspectRatio).h264;
+    // What it may send, before its token is drawn or said to the feed.
+    m_SlotGrants.insert(slot, Grant{spec.rights, spec.plainHttp});
     // Its wish, not yet weighed: only once its browser has the stream (G1).
     // On the shared stream its network is read once, by the request that
     // opened its stream: a later rung of the same slot does not change it.
@@ -112,13 +150,15 @@ bool SharedFeed::acquire(const Spec& asked, int slot, Ticket& out)
             return false;
         }
         stopWorker();
-    } else if (m_Worker && spec.h264 && !m_Spec.h264) {
+    } else if (SharedStream::feedCodecFor(m_Worker, m_Spec.h264, spec.h264) ==
+               SharedStream::FeedCodec::ToH264) {
         // A guest whose browser decodes no HEVC: the whole feed goes H.264,
         // which every browser decodes, and stays there until it stops — never
         // two feeds. The guests already on it are told by the feed itself;
         // their pages come back the way a codec fallback does, into the new
-        // one. One keyframe for everyone, once.
-        if (!others.isEmpty()) {
+        // one. One keyframe for everyone, once. The owner on it is told the
+        // same way, and comes back on an encoder of its own.
+        if (!others.isEmpty() || !m_Riders.isEmpty()) {
             qInfo() << "[SharedFeed] slot" << slot << "decodes no HEVC — the feed goes H.264,"
                     << others.size() << "guest(s) on it rejoin";
             retireForCodec(QStringLiteral("h264"));
@@ -132,6 +172,8 @@ bool SharedFeed::acquire(const Spec& asked, int slot, Ticket& out)
         // it as it is, above): once switched, it stays so until it stops.
         m_Spec = spec;
         m_Pipe = feedpipe::newName(m_Edition);
+        // A worker the host refused keeps the old pipe's name, not this one.
+        m_Leaving.clear();
         // A new pipe: the tokens of slots no longer on it go with the old one,
         // its riders' included (their streams ended with it).
         m_Riders.clear();
@@ -155,7 +197,12 @@ bool SharedFeed::acquire(const Spec& asked, int slot, Ticket& out)
             noteWant();
             applyShared();
         }
-        if (!launch(false)) {
+        if (m_Spec.holdForCut && hostFeed()) {
+            // A host of one session, where the owner streams: its stream
+            // ends first, and the feed opens its session after it.
+            m_Guests.insert(slot);
+            hold("its owner's stream is cut first");
+        } else if (!launch(false)) {
             m_SlotTokens.remove(slot);
             return false;
         }
@@ -171,15 +218,58 @@ bool SharedFeed::acquire(const Spec& asked, int slot, Ticket& out)
     return true;
 }
 
-bool SharedFeed::join(const QString& hostUuid, int appId, int slot, Ticket& out)
+bool SharedFeed::join(const QString& hostUuid, int appId, int slot, Ticket& out, bool h264,
+                      bool plainHttp)
 {
-    // A running shared feed of that very app, not given up on, and not between
-    // two workers: anything else, the owner keeps its own encoder.
-    if (!m_Worker || m_Failed || relaunchDue() || !m_Spec.shared || hostUuid.isEmpty() ||
-        m_Spec.hostUuid != hostUuid || m_Spec.appId != appId || m_Guests.contains(slot))
+    return joinAs(sharedfeedrules::JoinBy::Switch, hostUuid, appId, slot, out, h264, plainHttp);
+}
+
+bool SharedFeed::joinAfterCut(const QString& hostUuid, int appId, int slot, Ticket& out,
+                              bool plainHttp)
+{
+    // A GameStream host's feed is H.264 (the server's guest path): nothing
+    // to switch.
+    return joinAs(sharedfeedrules::JoinBy::Cut, hostUuid, appId, slot, out, true, plainHttp);
+}
+
+void SharedFeed::ownerCut()
+{
+    if (!m_Held || m_CutDue || m_CutTimer.isActive()) return;
+    m_CutTimer.start(kCutSettleMs);
+}
+
+bool SharedFeed::joinAs(sharedfeedrules::JoinBy by, const QString& hostUuid, int appId, int slot,
+                        Ticket& out, bool h264, bool plainHttp)
+{
+    // The shared feed of that very app, not given up on: running and not
+    // between two workers for the switch; a held one, or one on its way back,
+    // only for a cut's ticket. Anything else, the owner keeps its own encoder.
+    sharedfeedrules::JoinState state;
+    state.running = !m_Worker.isNull();
+    state.held = m_Held;
+    state.relaunching = m_RestartTimer.isActive() || m_Resizing;
+    state.failed = m_Failed;
+    state.shared = m_Spec.shared;
+    state.hostFeed = hostFeed();
+    state.sameApp = !hostUuid.isEmpty() && m_Spec.hostUuid == hostUuid && m_Spec.appId == appId;
+    state.guestSlot = m_Guests.contains(slot);
+    if (!sharedfeedrules::joinable(state, by)) return false;
+    // An owner whose browser decodes no HEVC: the feed goes H.264 as it does
+    // for such a guest (acquire) — its guests come back into the new one —
+    // and the owner keeps its own encoder this time; the switch asks again
+    // later, onto a feed it decodes.
+    if (SharedStream::feedCodecFor(state.running, m_Spec.h264, h264) ==
+        SharedStream::FeedCodec::ToH264) {
+        qInfo() << "[SharedFeed] the owner decodes no HEVC — the feed goes H.264,"
+                << m_Guests.size() << "guest(s) on it rejoin";
+        retireForCodec(QStringLiteral("h264"));
         return false;
+    }
     m_Riders.insert(slot);
     m_IdleTimer.stop();
+    // A GameStream host's feed plays the owner's input as its own stream did:
+    // all of it, said with the token (drawn just below).
+    if (hostFeed()) m_SlotGrants.insert(slot, Grant{QStringLiteral("full"), plainHttp});
     out.pipe = m_Pipe;
     out.token = tokenFor(slot);
     out.launch = m_Launch;
@@ -189,18 +279,23 @@ bool SharedFeed::join(const QString& hostUuid, int appId, int slot, Ticket& out)
 void SharedFeed::release(int slot)
 {
     // Its token lets nobody in any more, and closes whoever came in with it.
-    if (m_SlotTokens.remove(slot) && m_Worker)
+    // Whichever door goes first (a stream detached, a guest stopped), the
+    // second finds nothing left to give back.
+    m_SlotGrants.remove(slot);
+    m_Wants.remove(slot);
+    const sharedfeedrules::Released gone =
+        sharedfeedrules::releasePlace(m_SlotTokens, m_Guests, m_Riders, slot);
+    if (gone.revoke && m_Worker)
         m_Worker->sendControl(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("revoke")},
                                           {QStringLiteral("slot"), slot}});
-    m_Wants.remove(slot);
-    const bool rider = m_Riders.remove(slot);
-    const bool guest = m_Guests.remove(slot);
-    if (!guest && !rider) return;
+    if (!gone.guest && !gone.rider) return;
     // Auto does not go down for a guest leaving (I67-baisse B): the feed keeps
     // its height until the last one goes, and then stops.
     if (m_Guests.isEmpty()) m_AutoTimer.stop();
-    if (!watched() && m_Worker) m_IdleTimer.start(kIdleStopMs);
-    if (!guest) return;
+    if (!gone.watchedAfter && m_Worker) m_IdleTimer.start(kIdleStopMs);
+    // Held, and nobody waits for it any more: no session is ever opened.
+    if (!gone.watchedAfter && m_Held) unhold();
+    if (!gone.guest) return;
     // The last device on the Internet gone: back to this network's picture
     // after the delay, if none comes back.
     applyShared();
@@ -218,15 +313,24 @@ void SharedFeed::dropRiders()
 
 QByteArray SharedFeed::tokenFor(int slot)
 {
-    QByteArray& token = m_SlotTokens[slot];
-    if (!token.isEmpty()) return token;
-    token = feedpipe::newToken();
+    // A slot that gave its place back holds none: a new one, never the old.
+    bool drawn = false;
+    const QByteArray token =
+        sharedfeedrules::tokenOf(m_SlotTokens, slot, [] { return feedpipe::newToken(); }, &drawn);
+    if (!drawn) return token;
     // A running feed learns it now; a feed (re)launched later has it on its
     // configuration line. Never logged.
-    if (m_Worker)
-        m_Worker->sendControl(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("grant")},
-                                          {QStringLiteral("slot"), slot},
-                                          {QStringLiteral("token"), QString::fromLatin1(token)}});
+    // On a GameStream host's feed, what it may send goes with it, always said.
+    if (m_Worker) {
+        const Grant grant = m_SlotGrants.value(slot);
+        QJsonObject line =
+            hostFeed()
+                ? sharedfeedrules::grantFor(token, true, grant.rights, grant.plainHttp).toObject()
+                : QJsonObject{{QStringLiteral("token"), QString::fromLatin1(token)}};
+        line.insert(QStringLiteral("cmd"), QStringLiteral("grant"));
+        line.insert(QStringLiteral("slot"), slot);
+        m_Worker->sendControl(line);
+    }
     return token;
 }
 
@@ -241,6 +345,7 @@ void SharedFeed::guestConnected(int slot)
 void SharedFeed::reset()
 {
     m_SlotTokens.clear();
+    m_SlotGrants.clear();
     m_Guests.clear();
     m_Riders.clear();
     m_Wants.clear();
@@ -253,52 +358,148 @@ void SharedFeed::reset()
     m_Net = SharedStream::FeedNetwork();
     m_Failed = false;
     m_Failures = 0;
+    unhold();
+    m_Leaving.clear();
     stopWorker();
+    emit guestsChanged();
+}
+
+void SharedFeed::hold(const char* why)
+{
+    m_Held = true;
+    m_CutDue = false;
+    m_CutTimer.stop();
+    m_RestartTimer.stop();
+    // Its owner's stream is cut: the session it opens next asks the host
+    // nothing more about two sessions.
+    m_Spec.beside = false;
+    // A GameStream host's feed starts as a plain child of this process: its
+    // guests' workers, started now, open its pipe as such.
+    m_Launch = StreamWorkerHost::Launch::Plain;
+    m_HoldTimer.start(kHoldMs);
+    qInfo() << "[SharedFeed] held:" << why << "—" << m_Guests.size() << "guest(s) wait";
+}
+
+void SharedFeed::launchHeld()
+{
+    if (!m_Held || !m_CutDue || m_Leaving) return;
+    m_Held = false;
+    m_CutDue = false;
+    m_HoldTimer.stop();
+    if (!watched()) return;
+    qInfo() << "[SharedFeed] the owner's stream ended — the feed opens its session for"
+            << m_Guests.size() << "guest(s)";
+    if (!launch(true)) giveUp("its worker could not be started");
+}
+
+void SharedFeed::unhold()
+{
+    m_Held = false;
+    m_CutDue = false;
+    m_HoldTimer.stop();
+    m_CutTimer.stop();
+}
+
+void SharedFeed::giveUp(const char* why)
+{
+    unhold();
+    m_Failed = true;
+    qWarning() << "[SharedFeed]" << why << "— given up on for this share, its" << m_Guests.size()
+               << "guest(s) take their own way";
+    const QSet<int> guestSlots = m_Guests;
+    m_Guests.clear();
+    dropRiders();
+    emit failedForGood(guestSlots);
     emit guestsChanged();
 }
 
 bool SharedFeed::launch(bool relaunch)
 {
-    QJsonObject cfg;
+    const bool onHost = hostFeed();
+    // A GameStream host's feed reaches it as a guest's worker does, with
+    // the same fields: on the configuration line alone, never logged.
+    QJsonObject cfg = onHost ? m_Spec.hostFields : QJsonObject();
     cfg[QStringLiteral("role")] = QStringLiteral("feed");
-    cfg[QStringLiteral("backendType")] = QStringLiteral("native");
+    cfg[QStringLiteral("backendType")] = m_Spec.backendType;
     cfg[QStringLiteral("hostUuid")] = m_Spec.hostUuid;
     cfg[QStringLiteral("appId")] = m_Spec.appId;
-    // The display by its key, resolved here: the worker does not read the
-    // settings file the display cards are numbered in.
-    QString why;
-    cfg[QStringLiteral("displayKey")] = NativeHostBackend::displayKeyForApp(m_Spec.appId, &why);
-    if (!why.isEmpty())
-        qWarning() << "[SharedFeed] no display for app" << m_Spec.appId << ":" << why;
-    cfg[QStringLiteral("width")] = m_Spec.width;
-    cfg[QStringLiteral("height")] = m_Spec.height;
-    cfg[QStringLiteral("fps")] = 60;
-    cfg[QStringLiteral("bitrateKbps")] = m_Spec.bitrateKbps;
-    cfg[QStringLiteral("h264")] = m_Spec.h264;
+    if (onHost) {
+        // The feed's own client id on the host, new at each launch: nothing
+        // ties two launches together. Never logged, never given to a page.
+        QByteArray id(16, Qt::Uninitialized);
+        QRandomGenerator::system()->fillRange(reinterpret_cast<quint32*>(id.data()), 4);
+        cfg[QStringLiteral("feedUniqueId")] = QString::fromLatin1(id.toHex());
+    } else {
+        // The display by its key, resolved here: the worker does not read the
+        // settings file the display cards are numbered in.
+        QString why;
+        cfg[QStringLiteral("displayKey")] = NativeHostBackend::displayKeyForApp(m_Spec.appId, &why);
+        if (!why.isEmpty())
+            qWarning() << "[SharedFeed] no display for app" << m_Spec.appId << ":" << why;
+    }
+    // 60 frames a second, or the administrator's rate on the shared stream
+    // (its base; any other feed's holds no limit).
+    SharedStream::FeedPicture picture;
+    picture.width = m_Spec.width;
+    picture.height = m_Spec.height;
+    picture.fps = SharedStream::capped(m_Spec.base, false).fps;
+    const QJsonObject video = SharedStream::feedVideo(picture, m_Spec.bitrateKbps, m_Spec.h264);
+    for (auto it = video.begin(); it != video.end(); ++it)
+        cfg.insert(it.key(), it.value());
     cfg[QStringLiteral("feedPipe")] = m_Pipe;
-    // Each slot's own token (never logged); later ones go by grant/revoke.
-    QJsonObject tokens;
-    for (auto it = m_SlotTokens.cbegin(); it != m_SlotTokens.cend(); ++it)
-        tokens[QString::number(it.key())] = QString::fromLatin1(it.value());
-    cfg[QStringLiteral("feedTokens")] = tokens;
-    cfg[QStringLiteral("nativeVideoPipeline")] = m_Spec.videoPipeline;
-    cfg[QStringLiteral("nativeTuning")] = m_Spec.tuning;
-    cfg[QStringLiteral("portalRestoreToken")] = m_Spec.portalToken;
-    cfg[QStringLiteral("audioSource")] = m_Spec.audioSource;
+    // Each slot's own token (never logged), exactly those drawn so far; later
+    // ones go by grant/revoke.
+    cfg[QStringLiteral("feedTokens")] =
+        sharedfeedrules::tokensLine(m_SlotTokens, m_SlotGrants, onHost);
+    if (!onHost) {
+        cfg[QStringLiteral("nativeVideoPipeline")] = m_Spec.videoPipeline;
+        cfg[QStringLiteral("nativeTuning")] = m_Spec.tuning;
+        cfg[QStringLiteral("portalRestoreToken")] = m_Spec.portalToken;
+        cfg[QStringLiteral("audioSource")] = m_Spec.audioSource;
+    }
 
     auto* worker = new StreamWorkerHost(this);
     connect(worker, &StreamWorkerHost::exited, worker, &QObject::deleteLater);
     connect(worker, &StreamWorkerHost::responseReady, this,
             [this, worker](int code, const QJsonObject& body) {
                 if (worker != m_Worker) return;
-                if (code == 200)
+                // Only the first answer of a feed launched beside the owner's
+                // stream says whether the host takes a second session.
+                const bool beside = std::exchange(m_Spec.beside, false);
+                if (code == 200) {
                     qInfo().noquote()
                         << "[SharedFeed] feed up:" << body.value(QStringLiteral("feed")).toString();
-                else
-                    qWarning() << "[SharedFeed] the feed did not start (" << code
-                               << "):" << body.value(QStringLiteral("error")).toString();
+                    onPipe(m_OnPipe.up());
+                    if (hostFeed()) {
+                        m_SessionUp.start();
+                        emit sessionUp();
+                    }
+                    return;
+                }
+                qWarning() << "[SharedFeed] the feed did not start (" << code
+                           << "):" << body.value(QStringLiteral("error")).toString();
+                if (!beside || !hostFeed() || !watched()) return;
+                // The host would not open a session beside the owner's: it
+                // takes one. Not a death: the feed waits for the owner's cut,
+                // under the same pipe once this worker has left it.
+                disconnect(worker, &StreamWorkerHost::ended, this, nullptr);
+                m_Worker.clear();
+                m_EmptyTimer.stop();
+                m_Leaving = worker;
+                connect(worker, &StreamWorkerHost::exited, this, [this, worker]() {
+                    if (m_Leaving != worker) return;
+                    m_Leaving.clear();
+                    launchHeld();
+                });
+                worker->requestQuit();
+                hold("the host refused a second session");
+                emit refusedBeside();
+                emit guestsChanged();
             });
     connect(worker, &StreamWorkerHost::ended, this, [this, worker]() { onEnded(worker); });
+    // The devices on its pipe, from this worker while it is the feed's alone.
+    connect(worker, &StreamWorkerHost::feedSubscribers, this,
+            [this, worker](int count) { onPipe(m_OnPipe.report(worker, m_Worker.data(), count)); });
     // A relaunch runs exactly as the feed its guests are waiting for did: the
     // pipe answers to that user only.
     const bool started = relaunch ? worker->startAs(cfg, m_Launch) : worker->start(cfg);
@@ -308,8 +509,11 @@ bool SharedFeed::launch(bool relaunch)
         return false;
     }
     m_Worker = worker;
+    m_OnPipe.launched();
+    m_EmptyTimer.stop();
     m_Launch = worker->launch();
     m_RunningFor.start();
+    m_SessionUp.invalidate();
     // The network this feed runs for, which a rebuild is weighed against.
     m_LiveInternet = m_Spec.shared && !m_Spec.lan;
     qInfo() << "[SharedFeed]" << (relaunch ? "relaunched" : "launched") << "the feed of app"
@@ -334,7 +538,7 @@ void SharedFeed::applyShared()
         SharedStream::feedPicture(m_Spec.base, internet, m_Spec.aspectRatio);
     const int kbps = SharedStream::bitrateKbps(
         mw::guestprofile::autoBitrateKbps(p.height, m_Spec.aspectRatio, !internet),
-        SharedStream::fixedKbps(m_Spec.base));
+        m_Spec.base.maxKbps);
     if (p.height != m_Spec.height || p.width != m_Spec.width || kbps != m_Spec.bitrateKbps ||
         internet == m_Spec.lan) {
         m_Spec.height = p.height;
@@ -414,13 +618,14 @@ void SharedFeed::rebuild(const char* why)
     StreamWorkerHost* worker = m_Worker.data();
     m_Worker.clear();
     m_IdleTimer.stop();
+    m_EmptyTimer.stop();
     // Its end is asked for: not a death to count.
     disconnect(worker, &StreamWorkerHost::ended, this, nullptr);
     m_Resizing = true;
     // The pipe is the old worker's name until it is gone.
     connect(worker, &StreamWorkerHost::exited, this, [this]() {
         m_Resizing = false;
-        if (!m_Worker && watched() && !m_Failed) launch(true);
+        if (!m_Worker && watched() && !m_Failed && !m_Held) launch(true);
     });
     worker->requestQuit();
 }
@@ -430,6 +635,7 @@ void SharedFeed::retireForCodec(const QString& codec)
     StreamWorkerHost* worker = m_Worker.data();
     m_Worker.clear();
     m_IdleTimer.stop();
+    m_EmptyTimer.stop();
     m_RestartTimer.stop();
     // Its guests leave it; they come back to the new feed, one by one. Its
     // riders' streams end with it: those pages come back on encoders of
@@ -453,9 +659,11 @@ void SharedFeed::retireForCodec(const QString& codec)
 void SharedFeed::stopWorker()
 {
     m_IdleTimer.stop();
+    m_EmptyTimer.stop();
     m_RestartTimer.stop();
     // A rebuild waiting for its minute dies with the feed.
     m_AutoTimer.stop();
+    m_SessionUp.invalidate();
     StreamWorkerHost* worker = m_Worker.data();
     m_Worker.clear();
     if (!worker) return;
@@ -468,7 +676,14 @@ void SharedFeed::onEnded(StreamWorkerHost* worker)
 {
     if (worker != m_Worker) return;
     m_Worker.clear();
-    if (!watched()) return;
+    m_EmptyTimer.stop();
+    m_SessionUp.invalidate();
+    if (!m_OnPipe.relaunch(watched())) {
+        if (watched())
+            qInfo()
+                << "[SharedFeed] the feed ended with no device on its pipe — not launched again";
+        return;
+    }
     // A feed that ran a good while before it died starts the count again: it
     // is a crash, not a feed that cannot run.
     if (m_RunningFor.isValid() && m_RunningFor.elapsed() >= kHealthyMs) m_Failures = 0;
@@ -488,4 +703,16 @@ void SharedFeed::onEnded(StreamWorkerHost* worker)
     qWarning() << "[SharedFeed] the feed died (" << m_Failures << "of" << kMaxFailures
                << ") — relaunched in" << delayMs << "ms under the same pipe";
     m_RestartTimer.start(delayMs);
+}
+
+void SharedFeed::onPipe(feedcount::Act act)
+{
+    switch (act) {
+    case feedcount::Act::ArmStop:
+        // Never put off by a count: armed once, it runs out.
+        if (m_Worker && !m_EmptyTimer.isActive()) m_EmptyTimer.start(feedcount::kEmptyStopMs);
+        break;
+    case feedcount::Act::CancelStop: m_EmptyTimer.stop(); break;
+    case feedcount::Act::Nothing: break;
+    }
 }

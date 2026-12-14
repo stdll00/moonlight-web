@@ -25,7 +25,9 @@
 #include <QString>
 
 #include <functional>
+#include <optional>
 
+class JoinedLevels;
 class MultiSessionPin;
 class OwnerProof;
 class RestRouter;
@@ -60,10 +62,12 @@ struct JoinRoutesDeps
     };
     /// The owner stream of @p hostUuid, on @p appId when one is named (>0).
     std::function<Stream(const QString& hostUuid, int appId)> ownerStream;
-    /// multi_session_pin: empty when none is set (AppSettings::multiSessionPin).
+    /// The stream join PIN: empty while none is asked (AppSettings::multiSessionPin).
     std::function<QString()> pin;
-    /// The level everyone on a stream has (AppSettings::multiSessionLevel).
-    std::function<QString()> level;
+    /// multi_session_level (AppSettings::multiSessionLevel): in booth mode the
+    /// most a device that joins gets, read again at each use. Outside booth
+    /// mode a device that joins has every input, whatever it says.
+    std::function<QString()> ceiling;
     /// Milliseconds since the epoch, for the proofs' challenges.
     std::function<qint64()> nowMs;
 };
@@ -74,11 +78,28 @@ ShareManager::Permissions multiSessionPermissionsFor(const QString& level);
 /// The opaque digest a joined seat's holder goes by: never the session's token.
 QString multiSessionHolderOf(const QString& sessionToken);
 
+/// What the sharing board's writes answer a session that joined the stream on
+/// @p hostUuid: in booth mode (@p booth), whatever its level,
+/// 403 {error:"joined_booth"}; otherwise below the "full" level,
+/// 403 {error:"joined_level"}. On any host's seat when @p hostUuid is empty (a
+/// row bound to no host yet). nullopt otherwise, a session without a joined
+/// seat included. Read from @p share on every request.
+std::optional<HttpResponse> joinedLevelRefusal(ShareManager& share, const QString& sessionToken,
+                                               const QString& hostUuid, bool booth);
+
 /// POST /api/hosts/:id/join — {app_id?, pin?, owner_proof} (issue #68): a
 /// device already signed in joins the stream someone else is watching on that
 /// host. Only while multi_session_enabled is on (HttpRequest::multiSession), to
 /// a signed-in session that proves its pairing key for that action on that
-/// host, and with multi_session_pin when one is set. The PIN only ever travels
-/// in the POST body, never in a URL, a log or an answer.
+/// host, and with the stream join PIN while it is on. The PIN only ever travels
+/// in the POST body, never in a URL, a log or an answer. Its seat has every
+/// input, or in booth mode the level of @p levels.
+///
+/// In booth mode only, for the one who started the stream on that host:
+///   GET  /api/hosts/:id/joined              → {default_level, ceiling, seats}
+///   POST /api/hosts/:id/joined/level        {level, owner_proof}: the next ones
+///   POST /api/hosts/:id/joined/:slot/level  {level, owner_proof}: one seat, live
+/// The level is never above multi_session_level; the proof is made for the
+/// action "joined_level" on that host.
 void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin& pins,
-                        OwnerProof& proofs, JoinRoutesDeps deps);
+                        OwnerProof& proofs, JoinedLevels& levels, JoinRoutesDeps deps);

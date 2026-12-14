@@ -58,7 +58,12 @@ void run_input_policy_tests()
 
     CHECK(!tv.unrestricted());
     // Hence no microphone (and no clipboard, Session.cpp), even on this machine.
-    CHECK(!MicUplink::refusal(true, tv.unrestricted(), true).empty());
+    for (const MicSender who :
+         {MicSender::Owner, MicSender::JoinedDevice, MicSender::InvitedPlayer}) {
+        const std::string sender =
+            MicUplink::senderRefusal(who, tv.gamepad, tv.keyboardMouse, tv.plainHttp);
+        CHECK(!MicUplink::refusal(true, sender, true).empty());
+    }
     // A TV without a keyboard in its policy still has none.
     Policy padOnly = tv;
     padOnly.keyboardMouse = false;
@@ -92,10 +97,11 @@ void run_input_policy_tests()
 
     SECTION("InputActivity — somebody using the stream, for the idle timeout");
 
-    // A person: keys, the mouse (a finger comes as the mouse), a pad.
-    for (const char* t :
-         {"keydown", "keyup", "textinput", "secureattention", "clipboardpaste", "mousemove",
-          "mousedown", "mouseup", "mousewheel", "mousehwheel", "gamepad", "gamepadconnect"})
+    // A person: keys, the mouse (a finger comes as the mouse), a pen as a pen,
+    // fingers as touch contacts, a pad.
+    for (const char* t : {"keydown", "keyup", "textinput", "secureattention", "clipboardpaste",
+                          "mousemove", "mousedown", "mouseup", "mousewheel", "mousehwheel", "pen",
+                          "touch", "gamepad", "gamepadconnect"})
         CHECK(InputActivity::isActivity(QString::fromLatin1(t)));
     // What a page sends on its own, and the held-input state it repeats while
     // something is down: never somebody using the stream.

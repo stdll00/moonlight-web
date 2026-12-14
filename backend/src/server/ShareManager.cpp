@@ -389,6 +389,30 @@ int ShareManager::boothSeatOf(const QString& hostUuid, const QString& holder)
     return -1;
 }
 
+bool ShareManager::holdsSeatBelowFull(const QString& hostUuid, const QString& holder)
+{
+    return holdsSeat(hostUuid, holder, true);
+}
+
+bool ShareManager::holdsJoinedSeat(const QString& hostUuid, const QString& holder)
+{
+    return holdsSeat(hostUuid, holder, false);
+}
+
+bool ShareManager::holdsSeat(const QString& hostUuid, const QString& holder, bool belowFullOnly)
+{
+    if (holder.isEmpty()) return false;
+    pruneExpired();
+    // Every seat, not the first one found: the most restrictive decides.
+    for (int slot = kFirstSlot; slot <= kLastSlot; ++slot) {
+        const Activation& a = m_Slots[slot].activation;
+        if (!a.live() || !a.booth || !constantTimeEquals(a.holder, holder)) continue;
+        if (!hostUuid.isEmpty() && a.hostUuid != hostUuid) continue;
+        if (!belowFullOnly || a.permissions.accessLevel() != QLatin1String("full")) return true;
+    }
+    return false;
+}
+
 bool ShareManager::reissueBound(int slot, QString& outToken, QString& outCookie)
 {
     pruneExpired();
@@ -570,6 +594,22 @@ void ShareManager::deactivateForHost(const QString& hostUuid, EndReason reason)
                          .arg(hostUuid, QLatin1String(reasonName(reason))));
         save();
     }
+}
+
+int ShareManager::deactivateUnjoined(EndReason reason)
+{
+    int count = 0;
+    for (int slot = kFirstSlot; slot <= kLastSlot; ++slot) {
+        const Activation& act = m_Slots[slot].activation;
+        if (!act.live() || act.booth || !act.cookieHashes.isEmpty()) continue;
+        Logger::info(QStringLiteral("[Share] Slot %1 revoked (%2)")
+                         .arg(slot)
+                         .arg(QLatin1String(reasonName(reason))));
+        clearActivation(slot, reason);
+        ++count;
+    }
+    if (count > 0) save();
+    return count;
 }
 
 QString ShareManager::opening(int slot)

@@ -67,6 +67,13 @@ bool sameScreen(int appA, const QString& screenA, int appB, const QString& scree
     return !screenA.isEmpty() && screenA == screenB;
 }
 
+bool joinOffered(const QString& sessionToken)
+{
+    // The join route's own test (JoinRoutes.cpp, session_required), so the
+    // page never offers a Join that route turns down.
+    return !sessionToken.isEmpty();
+}
+
 int joinableStream(const QList<Candidate>& streams, int appId, const QString& screen)
 {
     for (const Reach wanted : {Reach::OwnerSlot, Reach::GuestSlot}) {
@@ -240,6 +247,14 @@ const char* whyName(Why why)
     case Why::ReconnectRefused: return "reconnect-refused";
     }
     return "unknown";
+}
+
+Action startAction(const QJsonObject& body, bool standby)
+{
+    if (standby) return Action::Standby;
+    if (!body.value(QStringLiteral("reconnect_of")).toString().isEmpty()) return Action::Reconnect;
+    if (body.value(QStringLiteral("transport_index")).toInt(0) > 0) return Action::Fallback;
+    return Action::Fresh;
 }
 
 const char* actionName(Action action)

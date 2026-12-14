@@ -199,6 +199,16 @@ void RelayBase::stopMic()
     if (m_Mic) m_Mic->stop();
 }
 
+void RelayBase::revokeMic(const std::string& why)
+{
+    if (m_Mic) m_Mic->revoke(why);
+}
+
+void RelayBase::sendMicOffIfRevoked()
+{
+    if (m_Mic && m_Mic->revoked()) sendMicOff(QString::fromStdString(m_Mic->revokedWhy()));
+}
+
 std::string RelayBase::micOpusFmtp() const
 {
     std::string fmtp = "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1";
@@ -395,9 +405,12 @@ QByteArray RelayBase::micOffMessage(const QString& why)
 QByteArray RelayBase::inputCapsMessage(const InputMsg::Policy& policy, const IMediaEngine* engine)
 {
     const bool pen = InputMsg::penCaps(policy, engine && engine->supportsPen());
+    const bool touch = InputMsg::touchCaps(policy, engine && engine->supportsTouch());
+    if (engine) engine->noteTouchCaps(touch);
     return QJsonDocument(QJsonObject{{QStringLiteral("type"), QStringLiteral("inputcaps")},
                                      {QStringLiteral("keyboardMouse"), policy.keyboardMouse},
-                                     {QStringLiteral("pen"), pen}})
+                                     {QStringLiteral("pen"), pen},
+                                     {QStringLiteral("touch"), touch}})
         .toJson(QJsonDocument::Compact);
 }
 

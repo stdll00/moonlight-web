@@ -4,11 +4,10 @@
  *
  * Several devices on one stream (multi_session_enabled, issue #68), the page's
  * side. Pinned down: the words of a refused join, of a stream nobody used and
- * of a Stop that only left; the server's video in one line; the join window,
+ * of a Stop that only left; the join window,
  * which never ends anybody's stream and asks for six digits only when the
  * server asks for its PIN; the join itself, signed and sent to the host's own
- * route; and a joined device's way back to its app list, through the tunnel
- * too.
+ * route; and the seat a joined device's stream opens on.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
@@ -20,11 +19,6 @@ vi.mock('../js/util/pairingCrypto.js', async (importOriginal) => ({
     ...(await importOriginal()),
     signBoothProof: vi.fn(async () => 'SIG'),
 }));
-const tunnel = vi.hoisted(() => ({ id: null }));
-vi.mock('../js/net/tunnelBridge.js', async (importOriginal) => ({
-    ...(await importOriginal()),
-    tunnelHostId: () => tunnel.id,
-}));
 
 import {
     idleEndBody,
@@ -32,16 +26,9 @@ import {
     joinErrorText,
     joinedEndToast,
     leftStreamText,
-    serverVideoText,
 } from '../js/ui/MultiSessionText.js';
 import { showMultiSessionJoinDialog } from '../js/ui/MultiSessionJoinDialog.js';
-import {
-    backToApps,
-    guestPageAddress,
-    joinedHere,
-    rememberJoin,
-    takeAppsToast,
-} from '../js/util/JoinedSeat.js';
+import { seatTokenOf } from '../js/util/JoinedSeat.js';
 import { BackendClient } from '../js/api/BackendClient.js';
 import { signBoothProof } from '../js/util/pairingCrypto.js';
 
@@ -79,6 +66,10 @@ describe('what a refused join says', () => {
         expect(joinErrorText(refusal(409, { error: 'no_stream' })).text).toBe(
             'multiSession.streamEnded',
         );
+        expect(joinErrorText(refusal(403, { error: 'session_required' }))).toEqual({
+            text: 'multiSession.signInFirst',
+            lockoutSeconds: 0,
+        });
         for (const code of ['pairing_key_required', 'owner_proof_required', 'owner_proof_refused'])
             expect(joinErrorText(refusal(403, { error: code })).text).toBe(
                 'multiSession.needsPairing',
@@ -143,36 +134,6 @@ describe('a Stop that only left the stream', () => {
     });
 });
 
-describe("the server's video in one line", () => {
-    it('names the size, the rate, the codec and the bitrate', () => {
-        expect(
-            serverVideoText({
-                video_codec: 'h264',
-                stream_height: 1080,
-                stream_width: 0,
-                stream_fps: 60,
-                stream_bitrate_auto: true,
-                stream_bitrate: 0,
-            }),
-        ).toBe('1080p · settings.fpsSuffix {"fps":60} · H.264 · multiSession.bitrateAuto');
-        expect(
-            serverVideoText({
-                video_codec: 'av1',
-                stream_height: 1440,
-                stream_width: 2560,
-                stream_fps: 120,
-                stream_bitrate_auto: false,
-                stream_bitrate: 40000,
-            }),
-        ).toBe('2560×1440 · settings.fpsSuffix {"fps":120} · AV1 · 40 settings.bitrateUnit');
-        // Whatever else: the server's defaults read as H.264 and its own bitrate.
-        expect(serverVideoText({ video_codec: 'pyrowave' })).toBe(
-            'H.264 · multiSession.bitrateAuto',
-        );
-        expect(serverVideoText(null)).toBe('H.264 · multiSession.bitrateAuto');
-    });
-});
-
 describe('the join window', () => {
     /** @type {{el: HTMLElement, close: () => void} | null} */
     let win = null;
@@ -232,6 +193,24 @@ describe('the join window', () => {
         expect(document.querySelector('.ms-join .pairing-instruction i')).toBeNull();
     });
 
+    it('offers no Join and no PIN to a PC with no session, and says why', () => {
+        // The server's join_offered false: its join route would answer
+        // session_required, so there is nothing to press.
+        const el = open({ joinOffered: false, pinRequired: true });
+        expect(q('.ms-join .pairing-instruction').textContent).toBe(
+            'multiSession.inUseSignIn {"owner":"LAPTOP-SAM","app":"Elden Ring"}',
+        );
+        expect(el.querySelector('.ms-join-btn')).toBeNull();
+        expect(el.querySelector('.player-pin-input')).toBeNull();
+        expect([...el.querySelectorAll('button')].map((b) => b.textContent)).toEqual([
+            'common.close',
+        ]);
+        q('.ms-join-cancel').click();
+        expect(onCancel).toHaveBeenCalled();
+        expect(onJoin).not.toHaveBeenCalled();
+        expect(document.querySelector('.ms-join-overlay')).toBeNull();
+    });
+
     it('joins without a PIN where the server asks for none', async () => {
         open();
         expect(joinBtn().disabled).toBe(false);
@@ -241,24 +220,26 @@ describe('the join window', () => {
         expect(document.querySelector('.ms-join-overlay')).toBeNull();
     });
 
-    it("asks for the server's six digits where it asks for its PIN", async () => {
+    it("asks for the server's four digits where it asks for its PIN", async () => {
         open({ pinRequired: true });
         expect(q('.ms-join .pairing-instruction').textContent).toContain('multiSession.inUsePin');
         expect(joinBtn().disabled).toBe(true);
-        expect(type('48a19').value).toBe('481 9');
+        const input = type('48a1');
+        expect(input.value).toBe('481');
+        expect(input.maxLength).toBe(4);
         expect(joinBtn().disabled).toBe(true);
-        type('481902');
+        type('4819');
         expect(joinBtn().disabled).toBe(false);
         joinBtn().click();
         await flush();
-        expect(onJoin).toHaveBeenCalledWith('481902');
+        expect(onJoin).toHaveBeenCalledWith('4819');
     });
 
     it('says what the server refused, and stays shut through a lockout', async () => {
         vi.useFakeTimers();
         onJoin.mockRejectedValueOnce(refusal(429, { error: 'rate_limited', lockout_seconds: 2 }));
         open({ pinRequired: true });
-        type('111111');
+        type('1111');
         joinBtn().click();
         await vi.advanceTimersByTimeAsync(0);
         expect(q('.ms-join-msg').textContent).toBe('multiSession.tooManyTries {"s":2}');
@@ -291,12 +272,12 @@ describe('the join', () => {
                     ? { nonce: 'N', host_id: 'HID' }
                     : { status: 'ok', slot: 8, url: '/p/tok' },
             );
-        const answer = await BackendClient.joinStream('host-A', 7, '481902');
+        const answer = await BackendClient.joinStream('host-A', 7, '4819');
         expect(answer.url).toBe('/p/tok');
         expect(signBoothProof).toHaveBeenCalledWith('HID', 'N', 'booth_join', 'host-A');
         expect(post).toHaveBeenLastCalledWith('/api/hosts/host-A/join', {
             app_id: 7,
-            pin: '481902',
+            pin: '4819',
             owner_proof: { nonce: 'N', sig: 'SIG' },
         });
     });
@@ -312,49 +293,15 @@ describe('the join', () => {
     });
 });
 
-describe("a joined device's way back", () => {
-    let assign;
-    beforeEach(() => {
-        sessionStorage.clear();
-        tunnel.id = null;
-        assign = vi.fn();
-        vi.stubGlobal('location', { assign, pathname: '/p/tok' });
-    });
-    afterEach(() => vi.unstubAllGlobals());
-
-    it('knows its own guest page, and no other', () => {
-        rememberJoin('/p/tok', 'Gaming PC');
-        expect(joinedHere('tok')).toEqual({ token: 'tok', host: 'Gaming PC' });
-        expect(joinedHere('other')).toBeNull();
-        expect(joinedHere('')).toBeNull();
-        // Nothing remembered for anything but a guest page.
-        sessionStorage.clear();
-        rememberJoin('https://elsewhere/p/tok', 'X');
-        expect(joinedHere('tok')).toBeNull();
-    });
-
-    it('goes back to the app list once, with what it has to say', () => {
-        rememberJoin('/p/tok', 'Gaming PC');
-        backToApps('multiSession.streamEndedToast');
-        expect(assign).toHaveBeenCalledWith('/');
-        expect(joinedHere('tok')).toBeNull();
-        expect(takeAppsToast()).toBe('multiSession.streamEndedToast');
-        expect(takeAppsToast()).toBe('');
-    });
-
-    it('says nothing after its own Leave', () => {
-        rememberJoin('/p/tok', 'Gaming PC');
-        sessionStorage.setItem('mw-joined-seat-toast', 'stale');
-        backToApps();
-        expect(takeAppsToast()).toBe('');
-    });
-
-    it("goes through the introduction server's address on a tunnel", () => {
-        expect(guestPageAddress('/p/tok')).toBe('/p/tok');
-        tunnel.id = 'abc123';
-        expect(guestPageAddress('/p/t%2Bk')).toBe('/abc123#t=t%2Bk');
-        rememberJoin('/p/tok', 'Gaming PC');
-        backToApps('x');
-        expect(assign).toHaveBeenCalledWith('/abc123');
+describe("a joined device's seat", () => {
+    it("reads the seat's token from the join's answer, and nothing else", () => {
+        expect(seatTokenOf('/p/tok')).toBe('tok');
+        expect(seatTokenOf('/p/t%2Bk')).toBe('t+k');
+        expect(seatTokenOf('/p/')).toBe('');
+        expect(seatTokenOf('https://elsewhere/p/tok')).toBe('');
+        expect(seatTokenOf('/apps')).toBe('');
+        expect(seatTokenOf(undefined)).toBe('');
+        // A broken escape is no token.
+        expect(seatTokenOf('/p/%E0%A4%A')).toBe('');
     });
 });

@@ -44,6 +44,7 @@ class SignalingServer;
 class StreamRelay;
 class IMediaEngine;
 class MicUplink;
+enum class MicSender : int; // MicUplink.h
 
 class StreamSession : public QObject
 {
@@ -90,6 +91,9 @@ public:
     void setMicAllowed(bool allowed) { m_MicAllowed = allowed; }
     /// server.json `mic_device`: which device it plays into (MicOutput.h).
     void setMicDevice(const QString& device) { m_MicDevice = device; }
+    /// Who the microphone would come from (MicUplink::senderRefusal): the
+    /// owner unless the worker's config says a guest.
+    void setMicSender(MicSender who) { m_MicSender = who; }
 
     /// Mute the host PC speakers while streaming (GameStream localAudioPlayMode).
     /// true (default) → host muted; false → audio also plays on the host.
@@ -244,6 +248,10 @@ public:
     /// admin chose it (AppSettings::nativeVideoPipeline): "auto", "d3d11" or
     /// "d3d12". Only the native engine acts on it; empty or unknown is auto.
     void setNativeVideoPipeline(const QString& pipeline) { m_NativeVideoPipeline = pipeline; }
+
+    /// This stream starts again after a crash of the one it replaces: a Linux
+    /// native session encodes it on the CPU (SessionConfig::cpuAfterCrash).
+    void setCpuAfterCrash(bool cpuAfterCrash) { m_CpuAfterCrash = cpuAfterCrash; }
 
     /// The bench's engine knobs from the settings file (AppSettings::
     /// nativeTuning), read by the server, which owns that file: a SYSTEM
@@ -530,6 +538,8 @@ private:
     bool m_MicRequested = false;
     bool m_MicAllowed = true;
     QString m_MicDevice;
+    /// MicSender::Owner, the enum's 0 (MicUplink.h).
+    MicSender m_MicSender{};
     /// Started when the gate let the microphone in; the relay holds it from
     /// then on, and this session (which deletes itself once streaming) lets go.
     std::shared_ptr<MicUplink> m_Mic;
@@ -666,6 +676,8 @@ private:
     /// See setNativeVideoPipeline. Empty — a parent that predates the setting —
     /// is auto, the engine's own table.
     QString m_NativeVideoPipeline;
+    /// See setCpuAfterCrash.
+    bool m_CpuAfterCrash = false;
 
     /// See setNativeTuning. Empty — a parent that predates it, or no knob.
     QString m_NativeTuning;
@@ -676,6 +688,10 @@ private:
     QString m_FeedPipe;
     QByteArray m_FeedToken;
     int m_FeedSlot = -1;
+    /// A guest of a GameStream host's feed: the native engine takes its
+    /// pictures, but the host is that GameStream host (keyboard mode
+    /// included), and nothing is asked of that host. Set by start().
+    bool m_FeedUplink = false;
 
     /// The client's screen at /start — see setClientPresentation.
     int m_ClientRefreshMilliHz = 0;

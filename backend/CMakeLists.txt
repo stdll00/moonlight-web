@@ -377,6 +377,7 @@ add_executable(mw-server
     src/server/ShareManager.cpp
     src/server/GuestProfile.cpp
     src/server/MultiSessionPin.cpp
+    src/server/StartPin.cpp
     src/server/MultiSessionGate.cpp
     src/server/OwnerProof.cpp
     src/server/SessionPool.cpp
@@ -397,6 +398,7 @@ add_executable(mw-server
     src/server/LauncherDetect.cpp
     src/server/routes/ShareRoutes.cpp
     src/server/routes/JoinRoutes.cpp
+    src/server/routes/JoinPinRoutes.cpp
     src/server/routes/SystemRoutes.cpp
     src/server/routes/LogRoutes.cpp
     src/server/routes/ErrorRoutes.cpp
@@ -514,6 +516,8 @@ add_executable(mw-server
     src/streaming/IceMuxHandles.cpp
     src/streaming/FeedInfo.cpp
     src/streaming/FeedPublisher.cpp
+    src/streaming/FeedInputReplay.cpp
+    src/streaming/FeedInputUplink.cpp
     src/streaming/FeedSubscriber.cpp
     src/streaming/SharedFeed.cpp
     src/streaming/NativeBench.cpp
@@ -883,12 +887,25 @@ if(MW_BUILD_TESTS)
         tests/test_api_csrf.cpp
         tests/test_share_manager.cpp
         tests/test_multi_session_pin.cpp
+        tests/test_start_pin.cpp
         tests/test_join_routes.cpp
+        tests/test_join_pin_routes.cpp
         tests/test_multi_session_gate.cpp
         tests/test_multi_session_end.cpp
-        tests/test_multi_session_video.cpp
         tests/test_shared_stream.cpp
         tests/test_owner_feed.cpp
+        # A subscriber's input on the feed's pipe: read whole, within its
+        # ranges and its rights, or its sender closed alone.
+        tests/test_feed_input.cpp
+        src/streaming/FeedPublisher.cpp
+        # A GameStream host's feed: each subscriber's input checked once more
+        # and played, what it holds let go of when it goes, the app never ended.
+        tests/test_feed_replay.cpp
+        src/streaming/FeedInputReplay.cpp
+        # Which hosts the guests' feed opens for (the native host and a plain
+        # GameStream host), and what its configuration says and keeps out
+        # of a worker's arguments.
+        tests/test_shared_feed_sunshine.cpp
         tests/test_idle_sweep.cpp
         # The guard on the ViGEmBus install notice: header-only pure logic, so
         # it verifies here without a driver, a network or the native module.
@@ -925,9 +942,14 @@ if(MW_BUILD_TESTS)
         # Several devices on one stream (issue #68): the buckets every try at
         # multi_session_pin is held to. Pure Qt Core, like the share links.
         src/server/MultiSessionPin.cpp
+        # The same PIN when a stream starts, and the pass that spares a
+        # fallback or a restart of that stream from typing it again.
+        src/server/StartPin.cpp
         # And the join route, driven through the router as the server
         # registers it.
         src/server/routes/JoinRoutes.cpp
+        # The stream join PIN's admin and command-line routes.
+        src/server/routes/JoinPinRoutes.cpp
         # The quitting state its join refuses on (common/QuitSignals.h).
         src/common/QuitSignals.cpp
         # Who may start, stop or join where someone else streams.
@@ -958,7 +980,7 @@ if(MW_BUILD_TESTS)
         src/common/PrivilegedPlace.cpp
     )
     set_target_properties(mw-security-tests PROPERTIES AUTOMOC ON)
-    target_include_directories(mw-security-tests PRIVATE src tests)
+    target_include_directories(mw-security-tests PRIVATE src tests native-host/include)
     # The driver packages the installer bundles, re-hashed against their pins.
     target_compile_definitions(mw-security-tests PRIVATE
         MW_INSTALLER_DRIVERS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/installer/drivers")

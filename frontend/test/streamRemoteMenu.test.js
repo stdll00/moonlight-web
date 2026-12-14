@@ -199,6 +199,7 @@ describe('a TV remote in a stream', () => {
         });
 
         opener.focus();
+        expect(StreamView.isLocalKeyboardTarget(opener)).toBe(true);
         P._openControlsHelp.call(v);
         document.querySelector('.stream-panel [data-close-panel]').click();
 

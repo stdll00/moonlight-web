@@ -179,6 +179,7 @@ import { shortcutsGridHtml, shortcutsTitle } from '../util/shortcutsHelp.js';
 import { Icons } from './icons.js';
 import { ShareMenu } from './ShareMenu.js';
 import { GuestPresence } from './SharePresence.js';
+import { JoinedPeople } from './JoinedPeople.js';
 import { idleEndBody, leftStreamText } from './MultiSessionText.js';
 import { noticeDialog } from './ConfirmDialog.js';
 import { openSupportPage, showSupportButton } from '../util/supportNudge.js';
@@ -196,6 +197,7 @@ import { StreamViewKeyboard } from './StreamViewKeyboard.js';
 import { StreamViewTouch } from './StreamViewTouch.js';
 import { StreamViewTouchPad } from './StreamViewTouchPad.js';
 import { StreamViewPen } from './StreamViewPen.js';
+import { StreamViewNativeTouch } from './StreamViewNativeTouch.js';
 import { StreamViewFullscreen } from './StreamViewFullscreen.js';
 import { flushClientLog, refreshClientLog, serverDiag } from '../util/ClientLog.js';
 import { scheduleErrorTrail } from '../util/ErrorTrail.js';
@@ -765,6 +767,12 @@ export class StreamView {
         // there is no Share menu and no seamless quality switch — changing
         // resolution means leaving and rejoining.
         this._playerMode = opts.playerMode === true;
+        // A device that joined another device's stream (multi_session_enabled,
+        // issue #68) sits on a guest's seat — it leaves, never stops — and has
+        // the owner's bar and its own settings otherwise. _guestUi: an
+        // invitation's guest, with only what its join screen gave it.
+        this._joined = this._playerMode && opts.joined === true;
+        this._guestUi = this._playerMode && !this._joined;
         // ── A TV on plain HTTP (issue #42) ──────────────────────────────────
         // Signed in by the code it showed, never paired with a PIN: no browser
         // key, so no MW-BIND (the host sends it an unsigned offer). It shares
@@ -779,7 +787,7 @@ export class StreamView {
         // it costs more than 8ms per frame, measured after a 10s warm-up. The
         // owner's adaptive ladder (a share of their own frame budget) would make
         // the answer depend on the visitor's link instead of on the GPU.
-        this._enhancerProfile = this._playerMode
+        this._enhancerProfile = this._guestUi
             ? { fixedBudgetMs: 8, warmupMs: 10000, noRecovery: true }
             : {};
         /** Called when the owner ended the shared session (backend notice). */
@@ -787,6 +795,8 @@ export class StreamView {
         this._shareMenu = null;
         /** @type {GuestPresence|null} a guest's header count (issue #47) */
         this._presence = null;
+        /** @type {JoinedPeople|null} a booth owner's People button (issue #68) */
+        this._joinedPeople = null;
         this._shareExitOverlay = null;
         this._stallPopinOverlay = null;
         // A TV remote's menu (long press of OK), the press being held for it,
@@ -814,6 +824,13 @@ export class StreamView {
         // There the finger is the pointer, and the host's is hidden (issue
         // #61). Not on a TV: its remote steers the host's pointer and needs it.
         this._touchScreenPointer = new TouchScreenPointer(this._touchScreen && !IS_TV);
+        // Native touch (issue #70): the fingers go to the host as touch, once
+        // it says it takes touch (StreamViewNativeTouch.js). Touch Screen Mode
+        // above stays on under it, for a host that takes none. Never on a TV.
+        this._nativeTouch = opts.nativeTouch === true && !IS_TV;
+        this._touchSupported = false;
+        /** @type {import('../stream/TouchInput.js').NativeTouches | null} */
+        this._nativeTouches = null;
         // iOS/iPadOS never grants the pointer lock: there a refusal is final,
         // and the mouse turns to relative look (A23). Elsewhere a refusal is
         // a moment (Chrome right after Escape), and the next click asks again.
@@ -1763,7 +1780,7 @@ export class StreamView {
             const ceiling = ladderRung(this._enhancerCeiling);
             const kind = this._enhancerCeiling.startsWith('gl-') ? 'webgl' : 'webgpu';
             const start =
-                !this._playerMode && ceiling !== 'off' ? rememberedRung(kind, ceiling) : null;
+                !this._guestUi && ceiling !== 'off' ? rememberedRung(kind, ceiling) : null;
             if (start) {
                 this._enhancerStart = start;
                 this._videoEnhancementAlgo = rendererAlgo(start.rung, kind);
@@ -2007,6 +2024,7 @@ export class StreamView {
             this._stopEdgeTurn();
             this._releaseAllPhysKeys();
             this._penLift();
+            this._nativeTouchCancel();
         };
         // Regaining window focus (Alt-Tab back from another app) may leave the
         // pointer over the streamed picture without a mousemove — re-apply the
@@ -2024,16 +2042,21 @@ export class StreamView {
         // ── Touch event handlers (mobile) ─────────────────────────────────
         // Without the pen's touches either, when the pen goes to the host as a
         // pen: an event that was the pen's alone never reaches them.
+        // The pen's touches first, then native touch's fingers (#70): what is
+        // left is the gestures'.
         this._onTouchStart = (e) => {
-            const t = this._touchesBesidePen(e);
+            const p = this._touchesBesidePen(e);
+            const t = p && this._touchesBesideNative(p);
             if (t) this.handleTouchStart(this._touchesBesidePad(t));
         };
         this._onTouchMove = (e) => {
-            const t = this._touchesBesidePen(e);
+            const p = this._touchesBesidePen(e);
+            const t = p && this._touchesBesideNative(p);
             if (t) this.handleTouchMove(this._touchesBesidePad(t));
         };
         this._onTouchEnd = (e) => {
-            const t = this._touchesBesidePen(e);
+            const p = this._touchesBesidePen(e);
+            const t = p && this._touchesBesideNative(p);
             if (t) this.handleTouchEnd(this._touchesBesidePad(t));
         };
 
@@ -2180,6 +2203,10 @@ export class StreamView {
         /** @type {(() => void) | null} */
         this._fsBarOutStop = null;
         this._fsBarWired = false;
+        // A mouse over the brought-down header holds it (_watchFsBarMouse).
+        /** @type {HTMLElement | null} */
+        this._fsBarMouseHeader = null;
+        this._fsBarMouseIn = false;
         // Out of fullscreen too, the handle and not the header by default
         // (#83, StreamViewFullscreen._syncWinBar), and whether the handle's
         // last press was a slide, not a tap.
@@ -2218,6 +2245,7 @@ export class StreamView {
                 this._stopEdgeTurn();
                 this._releaseAllPhysKeys();
                 this._penLift();
+                this._nativeTouchCancel();
                 this._touchPadLetGo();
                 this._noteHiddenAfterError(performance.now());
             }
@@ -2266,6 +2294,7 @@ export class StreamView {
         // freeze, so a restored page would resume in a dead state anyway.
         this._onPageHide = () => {
             this._stopEdgeTurn();
+            this._nativeTouchCancel();
             this._onBeforeUnload();
         };
 
@@ -4763,8 +4792,9 @@ export class StreamView {
             this._revealStreamControls();
             // After the reveal: the controls it adds can change the bar's height.
             this._positionStatsOverlay();
-            // Show keyboard shortcuts slide (5s auto-hide)
-            this._showShortcutsSlide();
+            // Show keyboard shortcuts slide (5s auto-hide). Not over native
+            // touch (#70): its fingers are the host's, with no gesture to learn.
+            if (!this._nativeTouch) this._showShortcutsSlide();
             if (first) this._maybeShowMultiSeatInputNotice();
         }
         // The picture's real size is only known now, and the host's pointer is
@@ -4886,7 +4916,32 @@ export class StreamView {
         this._mountMicButton();
         this._mountShareMenu();
         this._mountGuestPresence();
+        this._mountJoinedPeople();
         this._mountSupportButton();
+        // The buttons above now sit on the bar: the mark gives up what no
+        // longer fits beside them (streamBrandFit.js).
+        this._positionGamingOverlay();
+    }
+
+    /**
+     * In a booth where devices may join a stream, the People button of
+     * whoever started this one: what the devices that join it may do. Never
+     * on a device that joined, never outside a booth; the server answers for
+     * the rest (JoinedPeople.mount). Idempotent.
+     */
+    _mountJoinedPeople() {
+        if (this._playerMode || this._plainHttp || this._joinedPeople || !this._rootEl) return;
+        if (!BackendClient.adminLocked || !BackendClient.multiSession || !this.host?.uuid) return;
+        const header = /** @type {HTMLElement} */ (this._rootEl.querySelector('.stream-header'));
+        if (!header) return;
+        const quitBtn = /** @type {HTMLElement} */ (this._rootEl.querySelector('#btn-stream-quit'));
+        const people = new JoinedPeople(header, quitBtn, this.host.uuid);
+        this._joinedPeople = people;
+        people.mount().then((mounted) => {
+            if (!mounted && this._joinedPeople === people) this._joinedPeople = null;
+            // The People button comes later than the others: fit the mark again.
+            else if (mounted && this._joinedPeople === people) this._positionGamingOverlay();
+        });
     }
 
     /**
@@ -4914,13 +4969,13 @@ export class StreamView {
      *
      * A <button>, not a link: this overlay is a trackpad, and its touch layer
      * lets only buttons through. It opens the page in a new tab, so the stream
-     * keeps running in this one. Never for a guest, never in booth mode,
-     * never on a phone or a tablet. Idempotent.
+     * keeps running in this one. Never for an invitation's guest, never in
+     * booth mode, never on a phone or a tablet. Idempotent.
      */
     _mountSupportButton() {
         if (
             this._supportBtn ||
-            this._playerMode ||
+            this._guestUi ||
             this._plainHttp ||
             BackendClient.adminLocked ||
             // A phone or a tablet, at any size: a finger over a game is too
@@ -4949,11 +5004,12 @@ export class StreamView {
 
     /**
      * A share guest's controller button: check the pad, remap it, or switch
-     * to another one. Guests only — the owner maps every pad from Settings —
-     * and only when the invitation allows a gamepad. Idempotent.
+     * to another one. An invitation's guests only — the owner, and a device
+     * that joined, map every pad from Settings — and only when the invitation
+     * allows a gamepad. Idempotent.
      */
     _mountGamepadButton() {
-        if (!this._playerMode || !this._gamepadAllowed || this._padBtn || !this._rootEl) return;
+        if (!this._guestUi || !this._gamepadAllowed || this._padBtn || !this._rootEl) return;
         const header = /** @type {HTMLElement | null} */ (
             this._rootEl.querySelector('.stream-header')
         );
@@ -4967,6 +5023,8 @@ export class StreamView {
         btn.setAttribute('aria-label', t('stream.gamepadButton'));
         btn.addEventListener('click', (e) => {
             e.stopPropagation();
+            // With no real pad, a guest's button is the on-screen controller.
+            if (this._padButtonTogglesTouchPad()) return;
             // The on-screen controller is no pad the dialog can show.
             const gm = this._gamepadManager;
             this._openGamepadDialog((!gm?.hasVirtual() && gm?.forwardedKey()) || this._padKey);
@@ -5136,12 +5194,20 @@ export class StreamView {
 
     /**
      * Grow the owner's Share menu in this view's own header. Idempotent, and a
-     * no-op for a guest (nothing to share) or when the backend has session
-     * sharing switched off — mount() then answers false and the button never
-     * appears.
+     * no-op for an invitation's guest (nothing to share), for a device that
+     * joined below the full level or joined a booth's stream (the host refuses
+     * it the board), or when the backend has session sharing switched off —
+     * mount() then answers false and the button never appears. Outside a
+     * booth, a device that joined at the full level shares the host it joined,
+     * as its owner does.
      */
     _mountShareMenu() {
-        if (this._playerMode || this._plainHttp || this._shareMenu || !this._rootEl) return;
+        if (this._guestUi || this._plainHttp || this._shareMenu || !this._rootEl) return;
+        if (
+            this._joined &&
+            (BackendClient.adminLocked || !(this._gamepadAllowed && this._mouseAllowed))
+        )
+            return;
         const header = /** @type {HTMLElement} */ (this._rootEl.querySelector('.stream-header'));
         const quitBtn = /** @type {HTMLElement} */ (this._rootEl.querySelector('#btn-stream-quit'));
         if (!header || !quitBtn) return;
@@ -8633,7 +8699,7 @@ export class StreamView {
     /** Keep the ladder's verdict for this device's next session (owner only:
      *  a guest's ladder follows its own fixed rule). */
     _rememberEnhancer(kind, rung, recoverAfterMs) {
-        if (this._playerMode) return;
+        if (this._guestUi) return;
         // A verdict from a rung on trial would follow the viewer back down to a
         // size where it means nothing: the memory holds no size.
         if (this.autoCeilingOnTrial && this.autoCeilingOnTrial()) return;
@@ -8748,6 +8814,9 @@ export class StreamView {
             // Whether the host takes a pen as a pen (issue #50). Absent from
             // an older relay's: the pen stays the mouse, or a finger.
             this._setPenSupported(msg.pen === true);
+            // Whether it takes fingers as touch (#70): false as well for a
+            // viewer without the mouse. Absent from an older relay's.
+            this._setTouchSupported(msg.touch === true);
             return;
         }
         if (msg.type === 'micoff') {
@@ -8805,8 +8874,10 @@ export class StreamView {
         }
         if (msg.type === 'feedmode') {
             // The owner's stream, its app shared: watch the shared feed or an
-            // encoder of its own. A boolean, or nothing.
-            if (typeof msg.feed === 'boolean' && this.onFeedMode) this.onFeedMode(msg.feed);
+            // encoder of its own. A boolean, or nothing; with cut, the host
+            // takes one session and this stream must end first.
+            if (typeof msg.feed === 'boolean' && this.onFeedMode)
+                this.onFeedMode(msg.feed, msg.cut === true);
             return;
         }
         if (msg.type === 'cursor') {
@@ -9844,6 +9915,7 @@ export class StreamView {
         this._bindPointerRaw();
         // After the raw path: the pen takes its raw reports by the same switch.
         this._bindPen();
+        this._bindNativeTouch();
         this.streamEl.addEventListener('contextmenu', this._onContextMenu);
         // Touch events (mobile): bound to the WHOLE overlay so the entire
         // screen acts as a laptop trackpad, not just the canvas rectangle.
@@ -11451,6 +11523,8 @@ export class StreamView {
             }
             // A stroke still open is lifted on the host before the pen goes.
             this._unbindPen();
+            // So are the contacts still down, native touch's (#70).
+            this._unbindNativeTouch();
             if (this._onPointerRaw) {
                 this.inputEl.removeEventListener('pointerrawupdate', this._onPointerRaw);
                 this._onPointerRaw = null;
@@ -11707,7 +11781,7 @@ export class StreamView {
     /**
      * True when a keystroke belongs to the page, not the game: a text field, or
      * anything inside a dialog layered over the stream (the share popin, the
-     * sharing board). The whole surface is a keyboard capture, so without this
+     * sharing board, a booth's People window). The whole surface is a keyboard capture, so without this
      * exclusion typing a guest's name or copying a PIN sends the chord to the
      * host and does nothing here.
      */
@@ -11716,7 +11790,8 @@ export class StreamView {
         if (!el || typeof el.closest !== 'function') return false;
         return !!el.closest(
             'input, textarea, select, [contenteditable="true"], ' +
-                '.share-popin-overlay, .share-board-overlay, .gamepad-remap-overlay, .stream-help-btn',
+                '.share-popin-overlay, .share-board-overlay, .gamepad-remap-overlay, ' +
+                '.ms-people-overlay, .stream-help-btn',
         );
     }
 
@@ -13468,7 +13543,9 @@ export class StreamView {
         // A pen held still on the glass sends nothing either: the beat keeps
         // the host from lifting it (StreamViewPen.js).
         const penDown = !!(this._penStroke && this._penStroke.contact);
-        const hasState = held.size > 0 || buttonsHeld.size > 0 || padActive || penDown;
+        // Nor does a finger held still on native touch (#70).
+        const touchDown = !!(this._nativeTouches && this._nativeTouches.anyDown);
+        const hasState = held.size > 0 || buttonsHeld.size > 0 || padActive || penDown || touchDown;
         if (!force && !hasState && !this._lastBeatHadState) return;
         this._lastBeatHadState = hasState;
 
@@ -14227,6 +14304,7 @@ export class StreamView {
             touch: IS_TOUCH_DEVICE,
             touchScreen: this._touchScreen,
             touchPad: this._touchPadAvailable(),
+            nativeTouch: this._nativeTouch,
             isMac: /Mac/.test(navigator.platform),
             remote: RemoteNav.isActive(),
         };
@@ -15689,6 +15767,10 @@ export class StreamView {
             this._presence.destroy();
             this._presence = null;
         }
+        if (this._joinedPeople) {
+            this._joinedPeople.destroy();
+            this._joinedPeople = null;
+        }
         if (this._shareExitOverlay) {
             this._shareExitOverlay.remove();
             this._shareExitOverlay = null;
@@ -15860,6 +15942,7 @@ for (const Mixin of [
     StreamViewTouch,
     StreamViewTouchPad,
     StreamViewPen,
+    StreamViewNativeTouch,
     StreamViewFullscreen,
 ]) {
     for (const name of Object.getOwnPropertyNames(Mixin.prototype)) {

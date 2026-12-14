@@ -173,11 +173,12 @@ MediaTrackRelay::MediaTrackRelay(IMediaEngine* engine, QObject* parent)
     });
 
     // The owner's page is told which stream to watch — see DataChannelRelay.
-    connect(m_Shim, &IMediaEngine::feedModeOrdered, this, [this](bool feed) {
+    connect(m_Shim, &IMediaEngine::feedModeOrdered, this, [this](bool feed, bool cut) {
         if (m_Stopping.load() || !m_InputDc) return;
         const QByteArray j =
             QJsonDocument(QJsonObject{{QStringLiteral("type"), QStringLiteral("feedmode")},
-                                      {QStringLiteral("feed"), feed}})
+                                      {QStringLiteral("feed"), feed},
+                                      {QStringLiteral("cut"), cut}})
                 .toJson(QJsonDocument::Compact);
         try {
             m_InputDc->send(std::string(j.constData(), j.size()));
@@ -528,7 +529,8 @@ void MediaTrackRelay::createTracksAndChannels()
                 }
 
                 sendHidCaps();
-                sendInputCaps(); // see DataChannelRelay
+                sendInputCaps();       // see DataChannelRelay
+                sendMicOffIfRevoked(); // see DataChannelRelay
 
                 // Start periodic stats timer on the relay's own thread: this
                 // callback runs on a libdatachannel thread and QTimer::start()
@@ -927,6 +929,9 @@ void MediaTrackRelay::onInputMessage(const std::string& message)
     } else if (type == "pen") {
         // As DataChannelRelay: to a host that takes a pen, under the mouse's rights.
         InputMsg::sendPen(*m_Shim, msg);
+    } else if (type == "touch") {
+        // As DataChannelRelay: to a host that takes touch, under the mouse's rights.
+        InputMsg::sendTouch(*m_Shim, msg);
     } else if (type == "secureattention") {
         // Ctrl+Alt+Suppr: the one combination a browser can never deliver — the
         // OS running the viewer eats it first — so it arrives as a message of

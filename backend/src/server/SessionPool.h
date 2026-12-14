@@ -70,12 +70,25 @@ public:
         // sessionToken above. What decides whether another device may end it.
         StreamOwner owner;
         int appId = 0; ///< app this slot streams — players resume into it
+        // An owner's stream: its size as it started, the administrator's
+        // ceilings held (0: the host's own). The shared stream of the devices
+        // that join it starts from it (SharedStream::ownerBase). Zero on a
+        // guest's seat and a free slot.
+        int videoHeight = 0;
+        int videoWidth = 0;
         // A guest's seat: the owner of the stream it shows (MultiSessionGate::
         // streamOwnerOf), set as its stream starts. Unknown on the owner's slots.
         StreamOwner streamOwner;
         // The screen this stream captures, as its start found it (captureKey
         // in main.cpp): empty where the host runs one app at a time.
         QString screenKey;
+        // Whether the request that started this stream came from this network
+        // (AuthManager::fromThisLan, from its peer's address, never a header),
+        // and was a TV on plain HTTP: written at each start of the slot,
+        // false when free. Whether an owner's stream can ride its app's feed
+        // after a cut (OwnerFeed::ridesAfterCut).
+        bool fromThisLan = false;
+        bool lanHttp = false;
 
         // Multi-backend routing. Unused by the GameStream path; filled once
         // seats come from MultiSeat or Wolf.

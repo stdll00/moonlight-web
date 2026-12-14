@@ -51,6 +51,8 @@ export function joinErrorText(err) {
                 lockoutSeconds: 0,
             };
         }
+        case 'pin_required':
+            return { text: t('multiSession.pinRequired'), lockoutSeconds: 0 };
         case 'rate_limited':
             return {
                 text: t('multiSession.tooManyTries', { s: lockout || 30 }),
@@ -60,6 +62,8 @@ export function joinErrorText(err) {
             return { text: t('multiSession.roomFull'), lockoutSeconds: 0 };
         case 'no_stream':
             return { text: t('multiSession.streamEnded'), lockoutSeconds: 0 };
+        case 'session_required':
+            return { text: t('multiSession.signInFirst'), lockoutSeconds: 0 };
         case 'pairing_key_required':
         case 'owner_proof_required':
         case 'owner_proof_refused':
@@ -67,6 +71,28 @@ export function joinErrorText(err) {
         default:
             return { text: (err && err.message) || t('launch.failed'), lockoutSeconds: 0 };
     }
+}
+
+/**
+ * Whether a refused /start is the server asking for its stream join PIN, or
+ * refusing the one sent: 401 pin_required or pin_invalid, 429 rate_limited.
+ * @param {any} err a BackendError
+ * @returns {boolean}
+ */
+export function isStartPinAnswer(err) {
+    const code = err && err.responseBody && err.responseBody.error;
+    if (!err) return false;
+    if (err.statusCode === 401) return code === 'pin_required' || code === 'pin_invalid';
+    return err.statusCode === 429 && code === 'rate_limited';
+}
+
+/**
+ * Whether a refused /start asks for the stream join PIN, none having been sent.
+ * @param {any} err a BackendError
+ * @returns {boolean}
+ */
+export function isStartPinRequired(err) {
+    return !!err && err.statusCode === 401 && err.responseBody?.error === 'pin_required';
 }
 
 /**
@@ -118,33 +144,4 @@ export function leftStreamText(result) {
     const n = result.others_on_stream;
     if (!Number.isInteger(n) || n < 1) return t('multiSession.leftOthers');
     return n === 1 ? t('multiSession.leftOne') : t('multiSession.leftMany', { count: n });
-}
-
-/** The codecs by the names a person reads. */
-export const CODEC_NAMES = { h264: 'H.264', hevc: 'HEVC', av1: 'AV1' };
-
-/**
- * The server's video for every device on one stream (multi_session_video,
- * GET /api/settings/streaming), in one line: "1080p · 60 fps · H.264 ·
- * automatic bitrate".
- * @param {any} video
- * @returns {string}
- */
-export function serverVideoText(video) {
-    const v = video || {};
-    const parts = [];
-    const width = Number(v.stream_width) || 0;
-    const height = Number(v.stream_height) || 0;
-    if (width > 0 && height > 0) parts.push(`${width}×${height}`);
-    else if (height > 0) parts.push(`${height}p`);
-    const fps = Number(v.stream_fps) || 0;
-    if (fps > 0) parts.push(t('settings.fpsSuffix', { fps }));
-    parts.push(CODEC_NAMES[v.video_codec] || CODEC_NAMES.h264);
-    const kbps = Number(v.stream_bitrate) || 0;
-    parts.push(
-        v.stream_bitrate_auto === false && kbps > 0
-            ? `${Math.round(kbps / 1000)} ${t('settings.bitrateUnit')}`
-            : t('multiSession.bitrateAuto'),
-    );
-    return parts.join(' · ');
 }

@@ -26,7 +26,12 @@
  */
 import { t } from '../i18n/i18n.js';
 import { touchEnabled, watchTouchEnabled, detectTv } from '../util/BrowserDetect.js';
-import { TouchPadState, pictureSeat } from '../stream/TouchPadState.js';
+import {
+    TouchPadState,
+    pictureSeat,
+    TOUCH_PAD_DEFAULT_SCALE,
+    TOUCH_PAD_DEFAULT_OPACITY,
+} from '../stream/TouchPadState.js';
 import { Icons } from './icons.js';
 import { placeGamepadButton } from './streamBarButtons.js';
 import { TouchPadView } from './TouchPadView.js';
@@ -56,18 +61,31 @@ function physicalPadPresent() {
     return Array.from(pads).some(Boolean);
 }
 
+/**
+ * What the gamepad button in the stream's header does. A guest with no real pad
+ * and the on-screen controller on offer gets it straight away, in its default
+ * mode, and the next press hides it again; everyone else gets the controller
+ * dialog.
+ * @param {{ guestUi: boolean, touchPadAvailable: boolean, physicalPad: boolean }} state
+ * @returns {'toggle' | 'dialog'}
+ */
+export function padButtonAction({ guestUi, touchPadAvailable, physicalPad }) {
+    return guestUi && touchPadAvailable && !physicalPad ? 'toggle' : 'dialog';
+}
+
 export class StreamViewTouchPad {
     /**
      * What this viewer's settings say, with the defaults of a viewer who never
-     * opened them.
+     * opened them: the same as Settings gives (touchPadSettings), a guest's
+     * controller included.
      * @this {StreamViewInstance}
      */
     _touchPadPref(name) {
         const prefs = this._touchPadPrefs || {};
         const defaults = {
             mode: 'auto',
-            scale: 1,
-            opacity: 1,
+            scale: TOUCH_PAD_DEFAULT_SCALE,
+            opacity: TOUCH_PAD_DEFAULT_OPACITY,
             vibrate: true,
             outside: 'mouse',
             style: 'xbox',
@@ -115,7 +133,9 @@ export class StreamViewTouchPad {
         if (!this._stopTouchWatch) {
             this._stopTouchWatch = watchTouchEnabled((on) => this._onTouchEnabledChanged(on));
         }
-        if (!this._touchPadBtn && !this._playerMode) this._mountTouchPadButton();
+        // The owner's button, and a joined device's: an invitation's guest
+        // reaches it from its controller dialog instead.
+        if (!this._touchPadBtn && !this._guestUi) this._mountTouchPadButton();
         if (!this._touchPadHandle) this._mountTouchPadHandle();
         this._syncTouchPad();
         if (this._gamepadManager && !this._touchPadStartQueued) {
@@ -326,12 +346,31 @@ export class StreamViewTouchPad {
     }
 
     /**
+     * The header's gamepad button, for a guest with no real pad: the on-screen
+     * controller is shown or hidden, without the dialog and without changing
+     * what is remembered for the next visit. False when the dialog is the
+     * answer (padButtonAction).
+     * @this {StreamViewInstance}
+     * @returns {boolean}
+     */
+    _padButtonTogglesTouchPad() {
+        const action = padButtonAction({
+            guestUi: this._guestUi === true,
+            touchPadAvailable: !!this._gamepadManager && this._touchPadAvailable(),
+            physicalPad: physicalPadPresent(),
+        });
+        if (action !== 'toggle') return false;
+        this._toggleTouchPad();
+        return true;
+    }
+
+    /**
      * A guest's way to it in their controller dialog: first in the list of pads,
      * since it is one to them. The owner has a button of their own.
      * @this {StreamViewInstance}
      */
     _touchPadDialogEntry() {
-        if (!this._playerMode || !this._touchPadAvailable() || !this._gamepadManager) return null;
+        if (!this._guestUi || !this._touchPadAvailable() || !this._gamepadManager) return null;
         return {
             label: t('settings.touchPad'),
             active: this._gamepadManager.hasVirtual(),

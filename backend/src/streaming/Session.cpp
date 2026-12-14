@@ -172,6 +172,26 @@ void StreamSession::start()
         return;
     }
 
+    // A guest of a GameStream host's shared feed: the feed holds the one
+    // session on that host, and this one asks nothing of it — no launch, no
+    // resume, and so nothing to quit or cancel. Only a GameStream host has
+    // such a feed; another backend's guest is refused rather than guessed at.
+    if (!m_FeedPipe.isEmpty() && m_Backend->type() != QLatin1String("native")) {
+        if (m_Backend->type() != QLatin1String("gamestream")) {
+            m_Respond(HttpResponse::error(409, "This host has no shared stream"));
+            emit sessionFailed("No shared stream on this host");
+            deleteLater();
+            return;
+        }
+        m_FeedUplink = true;
+        qInfo() << "[Session] Joining a GameStream host's shared stream (slot" << m_FeedSlot
+                << "): nothing asked of the host";
+        MediaDescriptor media;
+        media.type = MediaType::GameStreamRtsp;
+        onLaunchResult(true, BackendError{}, media);
+        return;
+    }
+
     // Start the app without force-quitting other sessions.
     //
     // Sunshine supports concurrent sessions (e.g. iOS + Moonlight-QT on the same
@@ -611,7 +631,8 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
     // names a display and carries no URL at all, so validating one would
     // reject every native launch — which is exactly what it did until this
     // check was scoped to the media type it belongs to.
-    if (media.type == MediaType::GameStreamRtsp) {
+    // A feed's guest dials nothing: the feed holds the RTSP session.
+    if (media.type == MediaType::GameStreamRtsp && !m_FeedUplink) {
         const QString sessionUrl = media.gameStream.rtspSessionUrl;
         if (!QUrl(sessionUrl).isValid()) {
             m_Respond(HttpResponse::error(502, "Invalid RTSP URL: " + sessionUrl));
@@ -624,7 +645,8 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
 
     // Session is now live on the host for this uniqueid: remember it so a later
     // reconnect (reload) resumes instead of relaunching. Cleared in quit().
-    s_ActiveUniqueIds.insert(effectiveUniqueId());
+    // A feed's guest has none of its own on the host.
+    if (!m_FeedUplink) s_ActiveUniqueIds.insert(effectiveUniqueId());
 
     // ── Media engine selection ───────────────────────────────────────────────
     // The single place a media engine is chosen. Adding one means a case here
@@ -682,14 +704,22 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
     // this is the one place that knows them.
     std::function<void()> startEngine;
 
-    if (media.type == MediaType::NativeHost) {
+    // A guest of a GameStream host's shared feed takes its pictures and sound
+    // from the feed's pipe as a native host's guest does, and sends its input
+    // up it: the feed plays it on that host, which is not this machine.
+    // Everything else about this session stays the GameStream host's.
+    const bool feedUplink = m_FeedUplink && media.type != MediaType::NativeHost;
+    if (media.type == MediaType::NativeHost || feedUplink) {
         auto* native = new NativeMediaEngine(this);
         m_Engine = native;
 
         NativeMediaEngine::StartParams nativeParams;
+        nativeParams.feedInputUplink = feedUplink;
         nativeParams.displayId = media.nativeHost.displayId;
-        m_VirtualDisplayGpu = media.nativeHost.virtualDisplayGpu;
-        m_PreviousPrimaryGpu = media.nativeHost.previousPrimaryGpu;
+        if (!feedUplink) {
+            m_VirtualDisplayGpu = media.nativeHost.virtualDisplayGpu;
+            m_PreviousPrimaryGpu = media.nativeHost.previousPrimaryGpu;
+        }
         nativeParams.width = m_StreamWidth;
         nativeParams.height = m_StreamHeight;
         nativeParams.fps = m_StreamFps;
@@ -749,6 +779,8 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
         // does not know leaves Auto in place rather than guessing.
         mw::native::parseVideoPipeline(m_NativeVideoPipeline.toStdString(),
                                        nativeParams.videoPipeline);
+        // Back after a crash: this one stream on the CPU (Linux).
+        nativeParams.cpuAfterCrash = m_CpuAfterCrash;
         // The bench's knobs from the settings file, when someone added them.
         nativeParams.tuningSpec = m_NativeTuning;
         // A guest on the shared feed: the pictures come down its pipe.
@@ -793,20 +825,26 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
     // and that sink is the host's default output during the stream — volume
     // keys pressed on the host mid-stream silently attenuate every client and
     // the value persists. Normalize it back to 100% at each stream start.
-    if (hostIsSelf) {
+    // Not for a feed's guest: the stream it joins is already running, and the
+    // host's volume is its owner's to set.
+    if (hostIsSelf && !m_FeedUplink) {
         HostAudioSink::ensureFullVolume();
     }
 
     // The viewer's microphone plays into THIS machine's virtual microphone, so
     // it is only worth anything when the streamed host is this machine: a
     // remote Sunshine would never hear it (GameStream carries no microphone),
-    // and the voice would come out on the wrong PC. Same gate as the clipboard
-    // otherwise: the owner's, never an invited player's. Every transport
-    // carries it: the WebRTC ones on the audio track, the WebSocket one as
-    // frames on its socket.
+    // and the voice would come out on the wrong PC. Then who sends it
+    // (MicUplink::senderRefusal): the owner, as for the clipboard, or a device
+    // that joined the owner's stream at a level that drives something; never
+    // an invited player. Every transport carries it: the WebRTC ones on the
+    // audio track, the WebSocket one as frames on its socket.
     if (m_MicRequested) {
-        std::string why = MicUplink::refusal(hostIsHere, m_InputPolicy.unrestricted(),
-                                             m_MicAllowed && MicUplink::hostAllows());
+        const std::string sender =
+            MicUplink::senderRefusal(m_MicSender, m_InputPolicy.gamepad,
+                                     m_InputPolicy.keyboardMouse, m_InputPolicy.plainHttp);
+        std::string why =
+            MicUplink::refusal(hostIsHere, sender, m_MicAllowed && MicUplink::hostAllows());
         if (why.empty()) why = MicUplink::unavailable(m_MicDevice.toStdString());
         if (why.empty()) {
             auto mic = std::make_shared<MicUplink>(m_MicDevice.toStdString());
@@ -1117,6 +1155,16 @@ void StreamSession::applyInputPolicy(const InputMsg::Policy& policy)
 {
     m_InputPolicy = policy;
 
+    // A level that no longer lets this viewer send a microphone takes the one
+    // granted away now (MicUplink::revoke): its device closes and what the page
+    // sends after is dropped unread. A higher level gives none back to this
+    // stream; the next one asks again.
+    if (m_Mic) {
+        const std::string why = MicUplink::senderRefusal(m_MicSender, policy.gamepad,
+                                                         policy.keyboardMouse, policy.plainHttp);
+        if (!why.empty()) m_Mic->revoke(why);
+    }
+
     // Every object below lives on the relay thread. The policy is read there on
     // each inbound message, so it has to be written there too — a plain setter
     // from this thread would be a data race on the hot path.
@@ -1167,7 +1215,8 @@ void StreamSession::applyKeyboardMode(HostOsProbe::HostOs os)
     // resolved by its character wherever that is possible (InputMsg::
     // resolveKey), so the mode no longer folds the setting in.
     KeyboardMode mode = KeyboardMode::Positional;
-    if (qobject_cast<NativeMediaEngine*>(m_Engine)) {
+    // A GameStream host's feed guest is on that host's keyboard, not ours.
+    if (qobject_cast<NativeMediaEngine*>(m_Engine) && !m_FeedUplink) {
         // Our own host, whatever the OS: it resolves the character in its own
         // layout and presses the key that carries it.
         mode = KeyboardMode::Native;

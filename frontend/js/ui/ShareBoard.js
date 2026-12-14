@@ -43,6 +43,9 @@ import { t } from '../i18n/i18n.js';
 import { sortApps } from '../models/App.js';
 import { escapeHtml } from '../util/escapeHtml.js';
 import { Icons } from './icons.js';
+import { showMultiSessionJoinDialog } from './MultiSessionJoinDialog.js';
+import { isStartPinAnswer, joinErrorText } from './MultiSessionText.js';
+import { Toast } from './Toast.js';
 
 const POLL_MS = 5000;
 
@@ -149,6 +152,18 @@ export class ShareBoard {
         this._linkAddress = 'auto';
         this._linkAddressMissing = false;
         /**
+         * Whether the server asks the stream PIN to share (share_pin_required),
+         * and the PIN typed for this opening of the board. Kept in this object
+         * only, while the board is up: never stored, never logged, dropped on
+         * close and on any refusal of it.
+         * @type {boolean}
+         */
+        this._pinRequired = false;
+        /** @type {string|null} */
+        this._pin = null;
+        /** True when the owner closed the PIN window: the board never opened. */
+        this.cancelled = false;
+        /**
          * Called once the board is gone, so whoever opened it can refresh what
          * it was covering — a host card's kebab state, the header's guest count.
          * @type {(() => void) | null}
@@ -167,6 +182,27 @@ export class ShareBoard {
         } catch (err) {
             if (err && err.statusCode === 404) return false;
             console.warn('[ShareBoard] initial status failed:', err);
+        }
+
+        // The stream PIN first, when the server asks it: nothing of the board
+        // shows, and nothing is handed out, before it is typed right.
+        if (this._pinRequired) {
+            const pin = await this._askPin();
+            if (!pin) {
+                this.cancelled = true;
+                return false;
+            }
+            this._pin = pin;
+            try {
+                await this._load();
+            } catch (err) {
+                console.warn('[ShareBoard] status failed:', err);
+            }
+            // Refused while loading (a new PIN drawn meanwhile): not opened.
+            if (!this._pin) {
+                this.cancelled = true;
+                return false;
+            }
         }
 
         // A cold board needs an app to bind invitations to. Fetch the list
@@ -218,9 +254,65 @@ export class ShareBoard {
         this.overlay = null;
         // Closing is the other place a lifetime is committed. Not awaited: the
         // ✕ has to feel instant, and these are idempotent writes that nothing
-        // on screen is waiting for any more.
+        // on screen is waiting for any more. They take the PIN with them
+        // before it is dropped.
         this._flushTtl();
+        this._forget();
         if (this.onClose) this.onClose();
+    }
+
+    /**
+     * The PIN as the last argument of a board request: none when none was
+     * typed.
+     * @returns {string[]}
+     */
+    _pinArg() {
+        return this._pin ? [this._pin] : [];
+    }
+
+    /** The PIN and every link and PIN read under it: gone. */
+    _forget() {
+        this._pin = null;
+        this._secrets.clear();
+    }
+
+    /**
+     * The stream PIN window, before the board opens. Resolves the PIN once the
+     * server took it, null when the owner closed the window.
+     * @returns {Promise<string|null>}
+     */
+    _askPin() {
+        return new Promise((resolve) => {
+            showMultiSessionJoinDialog({
+                purpose: 'share',
+                hostName: this.ctx.hostName || '',
+                theirApp: '',
+                pinRequired: true,
+                onJoin: async (pin) => {
+                    // Throws what the server refused: said in the window.
+                    await BackendClient.shareCheckPin(pin);
+                    resolve(pin);
+                },
+                onCancel: () => resolve(null),
+            });
+        });
+    }
+
+    /**
+     * A request of the board was refused for its PIN (a new one drawn, the
+     * tries shut meanwhile): the PIN and what was read under it go, and so
+     * does the board. True when @p err was such a refusal.
+     */
+    _lockedOut(err) {
+        if (!isStartPinAnswer(err)) return false;
+        const open = !!this.overlay;
+        this._pendingTtl.clear();
+        this._forget();
+        if (open) {
+            Toast.show(joinErrorText(err).text, 'error');
+            this.close();
+        }
+        return true;
     }
 
     /**
@@ -228,6 +320,8 @@ export class ShareBoard {
      * and when the board closes (for all of them).
      */
     async _flushTtl(only) {
+        // Read now: closing drops it before these writes are sent.
+        const pin = this._pinArg();
         const pending = [...this._pendingTtl.entries()].filter(
             ([slot]) => only === undefined || slot === only,
         );
@@ -239,8 +333,9 @@ export class ShareBoard {
             if (!row || row.state === 'off') continue;
             if (Number(row.ttl_secs) === secs) continue;
             try {
-                await this._write(() => BackendClient.shareTtl(slot, secs));
+                await this._write(() => BackendClient.shareTtl(slot, secs, ...pin));
             } catch (err) {
+                if (this._lockedOut(err)) return;
                 console.warn('[ShareBoard] ttl refused:', err);
             }
         }
@@ -255,6 +350,16 @@ export class ShareBoard {
         this._linkAddresses = Array.isArray(data.link_addresses) ? data.link_addresses : [];
         this._linkAddress = typeof data.link_address === 'string' ? data.link_address : 'auto';
         this._linkAddressMissing = data.link_address_missing === true;
+        this._pinRequired = data.share_pin_required === true;
+        // Asked and not typed yet (open() asks it): nothing is read. Asked
+        // only since the board opened: what it shows goes, and so does it.
+        if (this._pinRequired && !this._pin) {
+            if (this.overlay) {
+                this._forget();
+                this.close();
+            }
+            return;
+        }
 
         // Every live row shows its link and PIN, so every live row needs them.
         // Only ones we have never read: they do not change under us, and asking
@@ -427,6 +532,22 @@ export class ShareBoard {
     }
 
     /**
+     * What Start shares, next to it, on a cold board: the picker's current
+     * app, the very one _openRow sends (this.appId). Nothing with a stream
+     * running, where the context line already names it.
+     */
+    _startTargetText() {
+        if (this.ctx.streaming || !this.ctx.hostUuid) return '';
+        const name = this._appLabel();
+        return name ? t('sharing.startTarget', { app: name }) : '';
+    }
+
+    _startTargetHtml() {
+        const text = this._startTargetText();
+        return text ? `<span class="share-start-target">${escapeHtml(text)}</span>` : '';
+    }
+
+    /**
      * Only on a cold board. With a stream running the app is not a choice —
      * a guest joins what the owner is already playing.
      */
@@ -570,6 +691,7 @@ export class ShareBoard {
                     t(`sharing.access.${level}`),
                 )}</span>
                 <span class="share-brow-action">
+                    ${live ? '' : this._startTargetHtml()}
                     <button class="btn ${live ? 'btn-secondary' : 'btn-primary'} share-toggle-btn"
                             type="button" ${busy ? 'disabled' : ''}>
                         ${escapeHtml(busy ? t('sharing.working') : live ? t('sharing.stop') : t('sharing.start'))}
@@ -848,6 +970,12 @@ export class ShareBoard {
                     .filter(Boolean)
                     .join(' · ');
             }
+            // Every Start says the new target at once: what is shown is what
+            // the next Start sends.
+            const text = this._startTargetText();
+            this.board.querySelectorAll('.share-start-target').forEach((el) => {
+                el.textContent = text;
+            });
         });
     }
 
@@ -930,8 +1058,11 @@ export class ShareBoard {
             // it as what START will mint; not sending it was what let the next
             // poll repaint the tick away a second after the click.
             try {
-                await this._write(() => BackendClient.sharePermissions(slot, perms));
+                await this._write(() =>
+                    BackendClient.sharePermissions(slot, perms, ...this._pinArg()),
+                );
             } catch (err) {
+                if (this._lockedOut(err)) return;
                 console.warn('[ShareBoard] permissions refused:', err);
                 await this.refresh();
             }
@@ -1043,9 +1174,12 @@ export class ShareBoard {
 
     async _fetchSecrets(slot) {
         try {
-            const creds = await BackendClient.shareCredentials(slot);
+            const creds = await BackendClient.shareCredentials(slot, ...this._pinArg());
+            // Dropped meanwhile (the board closed, a PIN refused): not kept.
+            if (this._pinRequired && !this._pin) return;
             this._secrets.set(slot, creds);
         } catch (err) {
+            if (this._lockedOut(err)) return;
             // Falls through to the "cannot show them again" copy. An owner who
             // still has the link in their chat window is not blocked by this.
             console.warn('[ShareBoard] credentials failed:', err);
@@ -1068,7 +1202,11 @@ export class ShareBoard {
             // invitation binds to this device's stream of it.
             if (this.ctx.hostUuid) target.host_uuid = this.ctx.hostUuid;
             if (!this.ctx.streaming) target.app_id = this.appId;
-            const data = await this._write(() => BackendClient.shareActivate(slot, target));
+            const data = await this._write(() =>
+                BackendClient.shareActivate(slot, target, ...this._pinArg()),
+            );
+            // Closed meanwhile: what was minted is not kept here.
+            if (!this.overlay) return;
             this._secrets.set(slot, {
                 available: true,
                 url: data.url,
@@ -1078,6 +1216,7 @@ export class ShareBoard {
             });
             this._error = '';
         } catch (err) {
+            if (this._lockedOut(err)) return;
             // The refusals worth reading are the owner's to fix: no host picked,
             // an app that has gone away. Say so on the board, since a row that
             // simply stayed off would leave them clicking it again.

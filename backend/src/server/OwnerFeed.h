@@ -29,12 +29,16 @@
 #include <optional>
 
 /**
- * The owner of an app on the native host, on the shared stream (issue #68):
- * while the app is shared, the owner watches the one encode its guests watch
- * (SharedFeed) instead of an encoder of its own; 30 s after the last guest,
- * it is back on its own. Each way is the page's usual seamless switch: the new
- * leg starts beside the live one and takes over on its first picture, so the
- * owner never sees a cut.
+ * The owner of an app on the shared stream (issue #68): while the app is
+ * shared, the owner watches the one stream its guests watch (SharedFeed)
+ * instead of a stream of its own; 30 s after the last guest, it is back on its
+ * own. On the native host, and on a GameStream host that takes a second
+ * session (wayFor), each way is the page's usual seamless switch: the new leg
+ * starts beside the live one and takes over on its first picture, so the
+ * owner never sees a cut. On a GameStream host that takes one session, the
+ * owner's stream is cut instead: its guests' feed waits for that cut, and the
+ * owner's start that follows rides the feed (Relaunch). The owner then stays
+ * on the feed until it stops.
  *
  * Pure rules, no Qt event loop: main.cpp feeds them and acts on what they say.
  */
@@ -78,6 +82,19 @@ public:
         if (want == *live || !m_Budget.mayRestart(nowMs)) return std::nullopt;
         m_Budget.restarted(nowMs);
         return want;
+    }
+
+    /**
+     * due() where the owner's stream is cut to ride the feed (Way::Cut): the
+     * order to the feed alone, for an owner on its own encoder. The owner
+     * stays on the feed until it stops, so the way back is never ordered and
+     * never spends the window.
+     */
+    std::optional<Leg> dueToFeed(qint64 nowMs, std::optional<Leg> live)
+    {
+        m_Shared.settle(nowMs);
+        if (!live || *live != Leg::Direct || wanted(nowMs) != Leg::Feed) return std::nullopt;
+        return due(nowMs, live);
     }
 
     /// When to ask due() again for the owner on @p live: the end of the
@@ -188,6 +205,17 @@ private:
     QHash<int, QString> m_Workers;
 };
 
+/// A stream leaving its slot by a detach (stopped, taken over, started again
+/// on a standby, ended from the tray or by the idle sweep), a door that skips
+/// its worker's ended handler: whether that slot's place on the shared feed
+/// goes back now. A guest's always: a later join of the slot takes a new one.
+/// Any other slot's only when that very stream rode the feed (Riders::ended).
+inline bool placeBackOnDetach(bool guestSlot, Riders& riders, int slot, const QString& streamId)
+{
+    if (guestSlot) return true;
+    return riders.ended(slot, streamId);
+}
+
 /// Two secrets, both set and equal, compared in constant time.
 inline bool sameSecret(const QString& a, const QString& b)
 {
@@ -259,23 +287,239 @@ inline bool mayJoin(const StandbyAsk& ask, const LiveOwner& live, Leg switchWant
     return switchWants == Leg::Feed;
 }
 
-/// The order line to the owner's worker: the boolean and nothing else.
-inline QJsonObject order(bool feed)
+/// How the owner of an app gets onto its shared feed.
+enum class Way
 {
-    return QJsonObject{{QStringLiteral("cmd"), QStringLiteral("feedMode")},
-                       {QStringLiteral("feed"), feed}};
+    /// Beside its live stream, which goes once the feed shows.
+    Seamless,
+    /// Its own stream ends first: the host takes one session.
+    Cut,
+    /// Never: the host has no shared feed.
+    None,
+};
+
+/**
+ * The way for a host of @p provider (sharedfeedrules::providerOf): seamless on
+ * the native host; on a GameStream host, seamless only where it is offered a
+ * second session (@p dualOffered, DualSupport::offered), a cut otherwise; none
+ * on any other host.
+ */
+inline Way wayFor(const QString& provider, bool dualOffered)
+{
+    if (provider == QLatin1String("native")) return Way::Seamless;
+    if (provider == QLatin1String("gamestream")) return dualOffered ? Way::Seamless : Way::Cut;
+    return Way::None;
 }
 
-/// The worker's reading of a line: the boolean of a feedMode order, nothing
-/// for any other line or any value that is not a boolean.
-inline std::optional<bool> orderOf(const QJsonObject& msg)
+/**
+ * Whether the standby @p ask rides the shared feed on a host of @p provider:
+ * mayJoin on the native host; on a GameStream host, only seamlessly (wayFor)
+ * and only onto the feed of that very host and app (@p thisAppsHostFeed: the
+ * feed is the GameStream host's of @p ask's host and app), with every check
+ * of mayJoin. Never on any other host.
+ */
+inline bool mayRide(const QString& provider, bool thisAppsHostFeed, bool dualOffered,
+                    const StandbyAsk& ask, const LiveOwner& live, Leg switchWants)
+{
+    if (provider == QLatin1String("native")) return mayJoin(ask, live, switchWants);
+    if (wayFor(provider, dualOffered) != Way::Seamless || !thisAppsHostFeed) return false;
+    return mayJoin(ask, live, switchWants);
+}
+
+/// An owner's direct leg on the feed's host and app, as the server holds its
+/// slot.
+struct DirectLeg
+{
+    bool live = false;
+    /// AuthManager::fromThisLan on the request that started it, kept in its
+    /// slot (SessionPool::Slot::fromThisLan): false when not known.
+    bool fromThisLan = false;
+    /// A TV on plain HTTP, which never rides a feed.
+    bool plainHttp = false;
+};
+
+/// Whether @p leg can ride the feed once cut: from this network, and not a TV
+/// on plain HTTP.
+inline bool ridesAfterCut(const DirectLeg& leg)
+{
+    return leg.live && leg.fromThisLan && !leg.plainHttp;
+}
+
+/**
+ * Whether the feed of a host of way @p way waits for the owner's cut before it
+ * opens its session there (SharedFeed, held): only where the owner's stream is
+ * cut (Way::Cut), while a direct leg of the owner streams that host and app,
+ * and only when every such leg can ride once cut (ridesAfterCut). @p ending:
+ * the owner's direct streams there whose slot is already free and whose
+ * worker still runs — on their way out, they hold the host's session until
+ * gone, and the feed waits for them too. Anything else, the guests take their
+ * way at once and the owner is never told to cut: a cut that could not ride
+ * would lose its stream.
+ */
+inline bool holdsForCut(Way way, const QList<DirectLeg>& legs, int ending = 0)
+{
+    if (way != Way::Cut) return false;
+    bool any = ending > 0;
+    for (const DirectLeg& leg : legs) {
+        if (!leg.live) continue;
+        if (!ridesAfterCut(leg)) return false;
+        any = true;
+    }
+    return any;
+}
+
+/// The order to the owner's page: which stream to watch, and whether its
+/// stream ends first (the host takes one session).
+struct FeedOrder
+{
+    bool feed = false;
+    bool cut = false;
+    bool operator==(const FeedOrder& o) const { return feed == o.feed && cut == o.cut; }
+};
+
+/// The order line to the owner's worker: the two booleans and nothing else.
+inline QJsonObject order(bool feed, bool cut = false)
+{
+    return QJsonObject{{QStringLiteral("cmd"), QStringLiteral("feedMode")},
+                       {QStringLiteral("feed"), feed},
+                       {QStringLiteral("cut"), cut}};
+}
+
+/// The worker's reading of a line: the booleans of a feedMode order, cut
+/// false when absent; nothing for any other line or any value that is not a
+/// boolean.
+inline std::optional<FeedOrder> orderOf(const QJsonObject& msg)
 {
     if (msg.value(QStringLiteral("cmd")).toString() != QLatin1String("feedMode"))
         return std::nullopt;
     const QJsonValue feed = msg.value(QStringLiteral("feed"));
     if (!feed.isBool()) return std::nullopt;
-    return feed.toBool();
+    const QJsonValue cut = msg.value(QStringLiteral("cut"));
+    if (!cut.isUndefined() && !cut.isBool()) return std::nullopt;
+    return FeedOrder{feed.toBool(), cut.toBool(false)};
 }
+
+/// The owner's start after its stream ended beside a feed it may ride, as the
+/// launch handler read it.
+struct RelaunchAsk
+{
+    /// The multi-session gate let it through (Verdict::Allow) as a start of
+    /// its own, never a standby.
+    bool passedGate = false;
+    /// AuthManager::fromThisLan on this request.
+    bool fromThisLan = false;
+    /// A TV on plain HTTP.
+    bool plainHttp = false;
+    /// Its slot, and who asks, from the request's authentication.
+    int slot = -1;
+    StreamOwner requester;
+    /// The page's device id for that slot.
+    QString device;
+    QString hostUuid;
+    int appId = 0;
+    /// The authenticated device behind the request: a secret, compared in
+    /// constant time, never logged.
+    QString sessionToken;
+};
+
+/**
+ * The tickets of the owner's direct legs that ended beside a GameStream feed
+ * of their app, on a host of one session (Way::Cut): held or watched, the
+ * feed holds the host's one session, and the owner's next start rides it
+ * instead of asking the host for a session of its own.
+ *
+ * A ticket names who may use it — the same owner, from the same authenticated
+ * device, by the page's id for either owner slot — and lasts kTicketMs from
+ * that end. One per owner slot, host and app (a newer replaces it), used once:
+ * marked used before the feed is joined, so two starts never both ride on it.
+ * Every ticket goes when the share is reset or the owner stops. Its token is
+ * never logged nor answered.
+ */
+class Relaunch
+{
+public:
+    static constexpr qint64 kTicketMs = 12000;
+
+    /// The owner's direct leg on @p slot ended at @p nowMs, beside the feed of
+    /// @p hostUuid / @p appId. Nothing for a slot that is not an owner's, or
+    /// with no host, device or authenticated device (localhost rides nothing).
+    void left(int slot, const StreamOwner& owner, const QString& sessionToken,
+              const QString& device, const QString& hostUuid, int appId, qint64 nowMs)
+    {
+        if (slot < 0 || slot >= kOwnerSlots || hostUuid.isEmpty() || device.isEmpty() ||
+            sessionToken.isEmpty())
+            return;
+        forgetLapsed(nowMs);
+        for (qsizetype i = 0; i < m_Tickets.size(); ++i)
+            if (m_Tickets.at(i).slot == slot && m_Tickets.at(i).hostUuid == hostUuid &&
+                m_Tickets.at(i).appId == appId) {
+                m_Tickets.removeAt(i);
+                break;
+            }
+        m_Tickets.append(
+            {slot, owner, sessionToken, device, hostUuid, appId, nowMs + kTicketMs, false});
+    }
+
+    /**
+     * Whether @p ask rides the feed on a ticket: passed the gate as a start of
+     * its own, on this network, not a TV on plain HTTP, on an owner slot; the
+     * same owner, the same authenticated device (constant time), the ticket's
+     * device or its twin (pairedDevice), the same host and app; before the
+     * ticket lapses and only once. The ticket is used before true is returned.
+     */
+    bool takes(const RelaunchAsk& ask, qint64 nowMs)
+    {
+        if (!ask.passedGate || !ask.fromThisLan || ask.plainHttp) return false;
+        if (ask.slot < 0 || ask.slot >= kOwnerSlots) return false;
+        if (ask.hostUuid.isEmpty() || ask.device.isEmpty()) return false;
+        forgetLapsed(nowMs);
+        for (Ticket& t : m_Tickets) {
+            if (t.used || t.hostUuid != ask.hostUuid || t.appId != ask.appId) continue;
+            if (!ask.requester.sameAs(t.owner)) continue;
+            if (!sameSecret(ask.sessionToken, t.sessionToken)) continue;
+            const bool sameDevice =
+                t.device.compare(ask.device, Qt::CaseInsensitive) == 0 ||
+                pairedDevice(t.device).compare(ask.device, Qt::CaseInsensitive) == 0;
+            if (!sameDevice) continue;
+            t.used = true;
+            return true;
+        }
+        return false;
+    }
+
+    /// Every ticket goes: the share reset, or the owner stopped.
+    void clear() { m_Tickets.clear(); }
+
+    /// The tickets not used nor lapsed at @p nowMs.
+    int usable(qint64 nowMs) const
+    {
+        int n = 0;
+        for (const Ticket& t : m_Tickets)
+            if (!t.used && nowMs < t.until) ++n;
+        return n;
+    }
+
+private:
+    struct Ticket
+    {
+        int slot = -1;
+        StreamOwner owner;
+        QString sessionToken;
+        QString device;
+        QString hostUuid;
+        int appId = 0;
+        qint64 until = 0;
+        bool used = false;
+    };
+
+    void forgetLapsed(qint64 nowMs)
+    {
+        for (qsizetype i = m_Tickets.size() - 1; i >= 0; --i)
+            if (nowMs >= m_Tickets.at(i).until) m_Tickets.removeAt(i);
+    }
+
+    QList<Ticket> m_Tickets;
+};
 
 /// How soon after a standby's start the live stream ending reads as the host
 /// taking over instead of adding a session.
@@ -290,6 +534,17 @@ inline constexpr qint64 kTakeOverWindowMs = 3000;
 inline bool marksHostOneSession(bool rode, int slot, qint64 sinceStandbyMs)
 {
     return !rode && slot == 0 && sinceStandbyMs >= 0 && sinceStandbyMs < kTakeOverWindowMs;
+}
+
+/// Whether an owner's stream ending keeps its host to one session because the
+/// GameStream feed of its app took its place: a direct leg (not @p rode) of an
+/// owner slot, ended within kTakeOverWindowMs of that feed's session coming up
+/// on the host (@p sinceFeedUpMs; < 0: none up). Only the feed's own session
+/// and the owner's own end weigh here, never anything a guest does.
+inline bool feedTookThePlace(bool rode, int slot, qint64 sinceFeedUpMs)
+{
+    return !rode && slot >= 0 && slot < kOwnerSlots && sinceFeedUpMs >= 0 &&
+           sinceFeedUpMs < kTakeOverWindowMs;
 }
 
 } // namespace OwnerFeed

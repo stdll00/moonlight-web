@@ -35,6 +35,13 @@
 #include "../../backend/streambackend/StreamBackendSetup.h"
 #include "../DataChannelRelay.h"
 #include "../FeedPublisher.h"
+#include "../FeedInfo.h"
+#include "../FeedInputReplay.h"
+#include "../FeedSubscriberCount.h"
+#include "../FeedSunshine.h"
+#include "../MoonlightShim.h"
+#include "../StreamConfig.h"
+#include "Limelight.h"
 #include "../FrameSender.h"
 #include "../NativeMediaEngine.h"
 #include "../../backend/streambackend/NativeHostBackend.h"
@@ -60,13 +67,16 @@
 #include <QNetworkAccessManager>
 #include <QElapsedTimer>
 #include <QPointer>
+#include <QRandomGenerator>
 #include <QTimer>
 #include <QDebug>
 
 #include <rtc/global.hpp>
 
 #include <chrono>
+#include <functional>
 #include <future>
+#include <mutex>
 #include <cstdio>
 #include <iostream>
 #include <memory>
@@ -90,6 +100,10 @@ namespace {
 /// A TV on plain HTTP (issue #42): set from the config, read by the stdin
 /// pump, which refuses a policy change for such a stream.
 std::atomic<bool> g_PlainHttp{false};
+
+/// Who this stream's microphone would come from (MicUplink::senderRefusal):
+/// set once from the config, before the stdin pump starts, then only read.
+MicSender g_MicSender = MicSender::Owner;
 
 /// A guest's worker on the guests' shared feed: it forwards the feed's frames
 /// to one browser, and on a host that cannot carry everything it waits for the
@@ -199,12 +213,21 @@ void applyPolicyToLiveGraph(const InputMsg::Policy& policy)
     // on the hot path. StreamRelay is not a RelayBase (the legacy WSS path
     // predates it) but carries the same two accessors, so one templated lambda
     // covers all three.
-    auto push = [policy](auto* relay) {
+    //
+    // A level that no longer lets this viewer send a microphone (a device that
+    // joined, moved to watching only) takes this stream's away in the same
+    // step: its device closes, what the page sends after is dropped unread,
+    // and the page is told. Moving the level back up gives none back to this
+    // stream: the next one asks again.
+    const std::string micWhy = MicUplink::senderRefusal(g_MicSender, policy.gamepad,
+                                                        policy.keyboardMouse, policy.plainHttp);
+    auto push = [policy, micWhy](auto* relay) {
         if (!relay) return;
         QMetaObject::invokeMethod(
             relay,
-            [relay, policy]() {
+            [relay, policy, micWhy]() {
                 relay->setInputPolicy(policy);
+                if (!micWhy.empty()) relay->revokeMic(micWhy);
                 IMediaEngine* engine = relay->mediaEngine();
                 if (!engine) return;
                 engine->setWakeNudgeAllowed(policy.keyboardMouse);
@@ -223,17 +246,19 @@ void applyPolicyToLiveGraph(const InputMsg::Policy& policy)
 }
 
 /// The server's order to the owner's page (server/OwnerFeed.h): watch the
-/// app's shared feed, or an encoder of its own. Through the relay, which
-/// outlives the session (see applyPolicyToLiveGraph), on its own thread.
-void orderFeedModeToLiveGraph(bool feed)
+/// app's shared feed, or an encoder of its own, and whether this stream ends
+/// first (@p cut). Through the relay, which outlives the session (see
+/// applyPolicyToLiveGraph), on its own thread.
+void orderFeedModeToLiveGraph(bool feed, bool cut)
 {
     if (!g_State) return;
-    auto push = [feed](auto* relay) {
+    auto push = [feed, cut](auto* relay) {
         if (!relay) return;
         QMetaObject::invokeMethod(
             relay,
-            [relay, feed]() {
-                if (IMediaEngine* engine = relay->mediaEngine()) emit engine->feedModeOrdered(feed);
+            [relay, feed, cut]() {
+                if (IMediaEngine* engine = relay->mediaEngine())
+                    emit engine->feedModeOrdered(feed, cut);
             },
             Qt::QueuedConnection);
     };
@@ -388,6 +413,569 @@ void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded
                    });
 }
 
+/// The host a worker streams from, rebuilt from its config line.
+struct WorkerHost
+{
+    NvComputer* host = nullptr;
+    NvHTTP* http = nullptr;
+    std::shared_ptr<IStreamBackend> backend;
+};
+
+WorkerHost buildWorkerHost(const QJsonObject& cfg, QObject* parent)
+{
+    // ── Reconstruct the minimal host the session needs ───────────────────────
+    // Only the fields StreamSession/NvHTTP actually read; the parent snapshots
+    // them from its live NvComputer. Pairing certs come from the shared
+    // IdentityManager storage (same per-user data dir as the parent).
+    auto* host = new NvComputer();
+    host->pairState = NvComputer::PS_PAIRED;
+    host->activeAddress = NvAddress(cfg["hostAddress"].toString(),
+                                    static_cast<quint16>(cfg["hostPort"].toInt(MW_HTTP_PORT)));
+    host->activeHttpsPort = static_cast<quint16>(cfg["hostHttpsPort"].toInt());
+    host->name = cfg["hostName"].toString();
+    host->uuid = cfg["hostUuid"].toString();
+    host->appVersion = cfg["appVersion"].toString();
+    host->gfeVersion = cfg["gfeVersion"].toString();
+    host->serverCodecModeSupport = cfg["serverCodecModeSupport"].toInt();
+    // The parent's verdict on the host's OS: it holds the probe results and the
+    // address list this is worked out from, and we hold none of them. Absent or
+    // "unknown" leaves the scroll path on its safe default (see HostOsProbe.h).
+    host->declaredOs = HostOsProbe::fromString(cfg["hostOs"].toString());
+    // Without these a backend's readiness check rejects the host as unpaired.
+    host->pairState = NvComputer::pairStateFromString(cfg["hostPairState"].toString());
+    host->serverCertPem = cfg["hostServerCert"].toString().toUtf8();
+
+    auto* nam = new QNetworkAccessManager(parent);
+    auto* http = new NvHTTP(nam, parent);
+
+    // This process has no ComputerManager, so it registers the providers itself
+    // with a lookup that only ever knows the one host it was handed, and no
+    // pairing commit — a worker has no host list to write back to.
+    StreamBackendSetup::registerAll(http, nam, [host](const QString&) { return host; }, {});
+
+    QJsonObject backendConfig;
+    backendConfig[QStringLiteral("hostUuid")] = host->uuid;
+    backendConfig[QStringLiteral("apiUrl")] = cfg["backendApiUrl"].toString();
+    backendConfig[QStringLiteral("apiToken")] = cfg["backendApiToken"].toString();
+    // What a MultiSeat seat needs to pair itself: its Apollo web UI is the only
+    // way a PIN reaches it, and the control API cannot pair on our behalf.
+    backendConfig[QStringLiteral("pairUser")] = cfg["backendPairUser"].toString();
+    backendConfig[QStringLiteral("pairPassword")] = cfg["backendPairPassword"].toString();
+
+    QString backendType = cfg["backendType"].toString();
+    if (backendType.isEmpty()) backendType = QStringLiteral("gamestream");
+    std::shared_ptr<IStreamBackend> backend(
+        StreamBackendRegistry::instance().create(backendType, backendConfig).release());
+    return {host, http, std::move(backend)};
+}
+
+/// A shared feed's pipe, with the slots on it as it starts, each with its own
+/// token; later ones come and go on stdin (readFeedCommands). Null once the
+/// server has been told why it could not be opened. The devices on the pipe
+/// are counted in @p tally, and the server told of a change at most every
+/// feedcount::kReportGapMs: never once the feed is finishing (Tally::stop).
+FeedPublisher* openFeedPipe(const QJsonObject& cfg, const std::shared_ptr<feedcount::Tally>& tally)
+{
+    auto* publisher = new FeedPublisher(cfg["feedPipe"].toString(), qApp);
+    auto* report = new QTimer(qApp);
+    report->setSingleShot(true);
+    QObject::connect(report, &QTimer::timeout, qApp, [tally]() {
+        if (const std::optional<int> count = tally->due()) emitEvent(feedcount::reportLine(*count));
+    });
+    const auto changed = [report]() {
+        if (!report->isActive()) report->start(feedcount::kReportGapMs);
+    };
+    QObject::connect(publisher, &FeedPublisher::subscriberJoined, qApp, [tally, changed](int, int) {
+        tally->joined();
+        changed();
+    });
+    QObject::connect(publisher, &FeedPublisher::subscriberLeft, qApp, [tally, changed](int, int) {
+        tally->left();
+        changed();
+    });
+    // Never logged.
+    // A slot's token is a string (it sends no input up the pipe), or
+    // {token, rights, plainHttp} with what it may send (FeedPublisher::
+    // readGrant). The rights come from the server alone: never from what a
+    // subscriber says.
+    const QJsonObject tokens = cfg["feedTokens"].toObject();
+    for (auto it = tokens.begin(); it != tokens.end(); ++it) {
+        bool ok = false;
+        const int slot = it.key().toInt(&ok);
+        if (!ok) continue;
+        QByteArray token;
+        mw::native::feed::Rights rights = mw::native::feed::Rights::Watch;
+        bool plainHttp = false;
+        bool plainKnown = false;
+        if (!FeedPublisher::readGrant(it.value(), &token, &rights, &plainHttp, &plainKnown)) {
+            qWarning() << "[StreamWorker] feed: slot" << slot << "refused: incomplete grant";
+            continue;
+        }
+        publisher->grant(slot, token, rights,
+                         plainKnown ? std::optional<bool>(plainHttp) : std::nullopt);
+    }
+    QString why;
+    if (!publisher->start(&why)) {
+        emitEvent({{QStringLiteral("event"), QStringLiteral("response")},
+                   {QStringLiteral("code"), 500},
+                   {QStringLiteral("body"),
+                    QJsonObject{{QStringLiteral("error"), QStringLiteral("feed pipe: ") + why}}}});
+        return nullptr;
+    }
+    return publisher;
+}
+
+/// The server's commands to a shared feed, on stdin, on a thread of its own:
+/// quit, the slots' tokens and rights, a codec change. EOF ends the feed:
+/// never one without a supervisor.
+void readFeedCommands(FeedPublisher* publisher, std::function<void()> finish)
+{
+    std::thread stdinThread([finish, publisher]() {
+        std::string line;
+        while (readServerLine(line)) {
+            const QJsonObject msg =
+                QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
+            const QString cmd = msg["cmd"].toString();
+            if (cmd == QLatin1String("quit") || cmd == QLatin1String("sessionEnded")) {
+                QMetaObject::invokeMethod(qApp, finish, Qt::QueuedConnection);
+            } else if (cmd == QLatin1String("grant") || cmd == QLatin1String("revoke")) {
+                // A slot joins with its own token, or leaves with it (and its
+                // subscriber is closed). The line is never logged: it carries
+                // the token.
+                const int slot = msg["slot"].toInt(-1);
+                const bool grant = cmd == QLatin1String("grant");
+                QByteArray token;
+                mw::native::feed::Rights rights = mw::native::feed::Rights::Watch;
+                bool plainHttp = false;
+                bool plainKnown = false;
+                if (grant &&
+                    !FeedPublisher::readGrant(msg, &token, &rights, &plainHttp, &plainKnown)) {
+                    qWarning() << "[StreamWorker] feed: slot" << slot
+                               << "refused: incomplete grant";
+                    continue;
+                }
+                const std::optional<bool> plain =
+                    plainKnown ? std::optional<bool>(plainHttp) : std::nullopt;
+                QMetaObject::invokeMethod(
+                    qApp,
+                    [publisher, slot, token, grant, rights, plain]() {
+                        if (grant)
+                            publisher->grant(slot, token, rights, plain);
+                        else
+                            publisher->revoke(slot);
+                    },
+                    Qt::QueuedConnection);
+            } else if (cmd == QLatin1String("rights")) {
+                // What a slot's subscriber may send from now on (its level
+                // on the share board changed).
+                const int slot = msg["slot"].toInt(-1);
+                const mw::native::feed::Rights rights =
+                    FeedPublisher::rightsOf(msg["rights"].toString());
+                QMetaObject::invokeMethod(
+                    qApp, [publisher, slot, rights]() { publisher->setRights(slot, rights); },
+                    Qt::QueuedConnection);
+            } else if (cmd == QLatin1String("codec")) {
+                // A guest arrived whose browser decodes no HEVC: the feed goes
+                // H.264 for everyone, from a new worker. This one's guests are
+                // told, and their pages come back the way a codec fallback
+                // does; the pipe closes a moment after, once they have read it.
+                const QString codec = msg["codec"].toString();
+                QMetaObject::invokeMethod(
+                    qApp,
+                    [publisher, codec, finish]() {
+                        publisher->publishControl(
+                            QJsonObject{{QStringLiteral("type"), QStringLiteral("codec")},
+                                        {QStringLiteral("codec"), codec}});
+                        QTimer::singleShot(1000, qApp, finish);
+                    },
+                    Qt::QueuedConnection);
+            }
+        }
+        // EOF: the server is gone — never encode without a supervisor.
+        QMetaObject::invokeMethod(qApp, finish, Qt::QueuedConnection);
+    });
+    stdinThread.detach();
+}
+
+/// The feed's inputs as MoonlightShim's calls, on the session that is up:
+/// none while there is none (between two sessions, or once the feed ends).
+class ShimInputSink : public FeedInputReplay::Sink
+{
+public:
+    void setShim(MoonlightShim* shim)
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        m_Shim = shim;
+    }
+
+    void key(short keyCode, bool down, char modifiers, char flags, bool hold) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim) m_Shim->sendKeyEvent(keyCode, down, modifiers, flags, hold);
+    }
+    void mouseMove(short dx, short dy) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim) m_Shim->sendMouseMove(dx, dy);
+    }
+    void mousePosition(short x, short y, short refW, short refH) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim) m_Shim->sendMousePosition(x, y, refW, refH);
+    }
+    void mouseButton(bool down, int button, bool hold) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim) m_Shim->sendMouseButton(down, button, hold);
+    }
+    void scroll(short amount) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim) m_Shim->sendMouseScroll(amount);
+    }
+    void hscroll(short amount) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim) m_Shim->sendMouseHScroll(amount);
+    }
+    void text(const QString& text) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim) m_Shim->sendUtf8Text(text);
+    }
+    void pen(const PenEvent& event) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim && m_Shim->supportsPen()) m_Shim->sendPen(event);
+    }
+    void lockKeys(bool numLock, bool capsLock, bool scrollLock) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim) m_Shim->syncLockKeys(numLock, capsLock, scrollLock);
+    }
+    // The feed's session runs at offset 0: the numbers are the feed's own.
+    void padArrival(int number, uint16_t mask, uint8_t type, bool rumble) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim) m_Shim->sendControllerArrival(static_cast<uint8_t>(number), mask, type, rumble);
+    }
+    void padState(int number, uint16_t mask, uint32_t buttons, uint8_t leftTrigger,
+                  uint8_t rightTrigger, int16_t leftStickX, int16_t leftStickY, int16_t rightStickX,
+                  int16_t rightStickY) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim)
+            m_Shim->sendControllerState(static_cast<short>(number), static_cast<short>(mask),
+                                        static_cast<int>(buttons), leftTrigger, rightTrigger,
+                                        leftStickX, leftStickY, rightStickX, rightStickY);
+    }
+    void padRemoval(int number, uint16_t mask) override
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Shim) m_Shim->sendControllerRemoval(static_cast<uint8_t>(number), mask);
+    }
+
+private:
+    std::mutex m_Mutex;
+    MoonlightShim* m_Shim = nullptr;
+};
+
+/// The shared feed on a GameStream host (Sunshine, Apollo, Wolf): one session
+/// on the host, under the feed's own client id, whose pictures and sound go
+/// to every subscriber of the pipe, as the host sends them (no transcoding).
+/// The host is not this machine, so the subscribers' inputs come up the pipe
+/// and are played here, in this session, within the rights the server gave
+/// each (FeedInputReplay).
+///
+/// The app, its size and rate, and the feed's client id come from the
+/// server's config line alone. The feed starts or joins that app and never
+/// ends it: the app is the owner's (FeedHostLauncher has no quit). The pairing
+/// identity is read where every worker reads it (buildWorkerHost); nothing of
+/// it is on the command line, in the environment, or in the log.
+///
+/// The feed's session drops: the inputs held in it are forgotten, and one
+/// more session is opened under the same pipe; past that the feed ends, and
+/// the server decides. The feed ends: what anyone holds is let go of on the
+/// host, then the connection closes.
+int runSunshineFeed(const QJsonObject& cfg)
+{
+    const int appId = cfg["appId"].toInt();
+    const QString feedId = cfg["feedUniqueId"].toString();
+    if (appId <= 0 || feedId.isEmpty()) {
+        qWarning() << "[StreamWorker] feed: no app or no client id in the config";
+        emitEvent({{QStringLiteral("event"), QStringLiteral("response")},
+                   {QStringLiteral("code"), 400},
+                   {QStringLiteral("body"),
+                    QJsonObject{{QStringLiteral("error"), QStringLiteral("bad feed config")}}}});
+        return 1;
+    }
+
+    const WorkerHost workerHost = buildWorkerHost(cfg, qApp);
+    if (!workerHost.backend) {
+        emitEvent({{QStringLiteral("event"), QStringLiteral("response")},
+                   {QStringLiteral("code"), 500},
+                   {QStringLiteral("body"),
+                    QJsonObject{{QStringLiteral("error"), QStringLiteral("no stream backend")}}}});
+        return 1;
+    }
+    auto launcher =
+        std::make_shared<BackendFeedLauncher>(workerHost.backend, workerHost.host->uuid, feedId);
+
+    auto tally = std::make_shared<feedcount::Tally>();
+    FeedPublisher* publisher = openFeedPipe(cfg, tally);
+    if (!publisher) return 1;
+
+    auto sink = std::make_shared<ShimInputSink>();
+    auto replay = std::make_shared<FeedInputReplay>(*sink);
+
+    // The subscribers' inputs, on the pipe's thread and in their order; what
+    // a subscriber that goes, is lowered, or froze held is let go of.
+    feedsun::connectReplay(publisher, replay);
+
+    // The session up, if any; this thread's alone.
+    struct State
+    {
+        MoonlightShim* shim = nullptr;
+        int sessions = 0;
+        bool answered = false; ///< the server has had its response
+        bool ended = false;
+    };
+    auto state = std::make_shared<State>();
+
+    auto finish = [state, sink, replay, publisher, tally]() {
+        if (state->ended) return;
+        state->ended = true;
+        // The devices it closes are not counted to the server.
+        tally->stop();
+        // What anyone holds, let go of on the host while the session is up;
+        // then the connection closes. Never the app: it is the owner's.
+        replay->releaseAll();
+        sink->setShim(nullptr);
+        MoonlightShim* shim = state->shim;
+        QTimer::singleShot(200, qApp, [shim, publisher]() {
+            if (shim) shim->stopConnection();
+            publisher->stop();
+            emitEvent({{QStringLiteral("event"), QStringLiteral("ended")}});
+            QTimer::singleShot(500, qApp, &QCoreApplication::quit);
+        });
+    };
+
+    // Keyframes the subscribers ask for, gathered and rationed, then asked of
+    // the host. Their link reports are not used: the feed keeps the rate the
+    // server set for everyone.
+    auto arbiter = std::make_shared<mw::native::FeedArbiter>();
+    auto steadyMs = []() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    QObject::connect(
+        publisher, &FeedPublisher::controlReceived, qApp,
+        [arbiter, steadyMs](int id, const QJsonObject& msg) {
+            if (msg.value(QStringLiteral("type")).toString() == QLatin1String("idr"))
+                arbiter->requestKeyframe(id, steadyMs());
+        },
+        Qt::QueuedConnection);
+    QObject::connect(publisher, &FeedPublisher::subscriberLeft, qApp,
+                     [arbiter](int id, int) { arbiter->leave(id); });
+    auto* arbitrate = new QTimer(qApp);
+    arbitrate->setInterval(25);
+    QObject::connect(arbitrate, &QTimer::timeout, qApp, [arbiter, state, steadyMs]() {
+        if (arbiter->keyframeDue(steadyMs()) && state->shim) state->shim->requestIdrFrame();
+    });
+    arbitrate->start();
+
+    auto fail = [state, finish](const QString& why) {
+        qWarning() << "[StreamWorker] feed: no session on the host:" << why;
+        if (!state->answered) {
+            state->answered = true;
+            emitEvent({{QStringLiteral("event"), QStringLiteral("response")},
+                       {QStringLiteral("code"), 502},
+                       {QStringLiteral("body"), QJsonObject{{QStringLiteral("error"), why}}}});
+        }
+        finish();
+    };
+
+    // One session: start or join the app, then connect.
+    auto startSession = std::make_shared<std::function<void()>>();
+    *startSession = [=]() {
+        if (state->ended) return;
+        if (state->sessions >= feedsun::kMaxSessions) {
+            fail(QStringLiteral("the host's session dropped again"));
+            return;
+        }
+        ++state->sessions;
+
+        LaunchRequest req;
+        req.appId = appId;
+        req.width = cfg["width"].toInt();
+        req.height = cfg["height"].toInt();
+        req.fps = cfg["fps"].toInt(60);
+        req.bitrateKbps = cfg["bitrateKbps"].toInt(10000);
+        req.hdrEnabled = false;
+        req.muteHostAudio = cfg["muteHostAudio"].toBool(false);
+        req.rikey.resize(16);
+        QRandomGenerator::system()->fillRange(reinterpret_cast<quint32*>(req.rikey.data()), 4);
+        req.rikeyid = static_cast<int>(QRandomGenerator::system()->generate());
+        req.clientUniqueId = feedId;
+        req.timeoutMs = NvHTTP::LAUNCH_TIMEOUT_MS;
+
+        auto connectShim = [=](const MediaDescriptor& media) {
+            if (state->ended) return;
+            if (media.type != MediaType::GameStreamRtsp) {
+                fail(QStringLiteral("the host answered with no GameStream session"));
+                return;
+            }
+            auto* shim = new MoonlightShim(qApp);
+            state->shim = shim;
+            MoonlightShim::InitParams p;
+            p.hostAddress = media.gameStream.hostAddress;
+            p.appVersion = media.gameStream.appVersion;
+            p.gfeVersion = media.gameStream.gfeVersion;
+            p.rtspSessionUrl = media.gameStream.rtspSessionUrl;
+            p.serverCodecModeSupport = media.gameStream.serverCodecModeSupport;
+            p.aesKey = media.gameStream.aesKey;
+            p.rikeyid = media.gameStream.rikeyid;
+            p.width = req.width;
+            p.height = req.height;
+            p.fps = req.fps;
+            p.bitrateKbps = req.bitrateKbps;
+            p.supportedVideoFormats = 0x0001; // H.264 High, every browser decodes it
+            p.audioConfiguration = MAKE_AUDIO_CONFIGURATION(StreamConfig::kAudioChannels,
+                                                            StreamConfig::kAudioChannelMask);
+            // The host is not this machine: its locks start at their defaults.
+            shim->captureHostLockState(false);
+
+            // Pictures and sound as the host sends them, from its threads.
+            QObject::connect(
+                shim, &IMediaEngine::videoFrameReady, publisher,
+                [shim, publisher](QByteArray data, int frameType, int frameNumber, qint64 ptsUs) {
+                    // The shim counts every picture it hands out and drops
+                    // deltas once 12 are unclaimed: this is the one consumer
+                    // here, and publishFrame() only queues, so the picture is
+                    // claimed the moment it arrives.
+                    shim->videoFrameDelivered();
+                    FeedPublisher::Stamps stamps;
+                    stamps.frameNumber = static_cast<uint32_t>(frameNumber);
+                    stamps.presentUs = ptsUs;
+                    publisher->publishFrame(reinterpret_cast<const uint8_t*>(data.constData()),
+                                            static_cast<size_t>(data.size()), frameType == 1,
+                                            stamps);
+                },
+                Qt::DirectConnection);
+            QObject::connect(
+                shim, &IMediaEngine::audioSampleReady, publisher,
+                [publisher, steadyMs](QByteArray data) {
+                    // 5 ms Opus packets at 48 kHz: what a stereo session gets.
+                    publisher->publishAudio(reinterpret_cast<const uint8_t*>(data.constData()),
+                                            static_cast<size_t>(data.size()), 240,
+                                            steadyMs() * 1000);
+                },
+                Qt::DirectConnection);
+
+            // The host's rumble, to the one subscriber whose pad it is. Not
+            // logged, not even counted by pad.
+            QObject::connect(
+                shim, &IMediaEngine::rumble, publisher,
+                [replay, publisher](int number, int low, int high) {
+                    int id = -1;
+                    QJsonObject message;
+                    if (feedsun::rumbleFor(*replay, number, low, high, &id, &message))
+                        publisher->publishTo(id, message);
+                },
+                Qt::DirectConnection);
+
+            QObject::connect(shim, &IMediaEngine::connectionStarted, qApp, [=]() {
+                if (state->ended || state->shim != shim) return;
+                sink->setShim(shim);
+                // The pads already in the table, plugged into this session.
+                replay->announcePads();
+                // What every guest reads with feedinfo::fromJson, and what
+                // tells it to send its input up the pipe.
+                publisher->setInfo(feedinfo::gameStream(p.width, p.height, p.fps, VIDEO_FORMAT_H264,
+                                                        shim->supportsPen()));
+                qInfo() << "[StreamWorker] feed: session" << state->sessions << "up at" << p.width
+                        << "x" << p.height << "@" << p.fps;
+                if (state->answered) return;
+                state->answered = true;
+                emitEvent({{QStringLiteral("event"), QStringLiteral("response")},
+                           {QStringLiteral("code"), 200},
+                           {QStringLiteral("body"),
+                            QJsonObject{{QStringLiteral("status"), QStringLiteral("streaming")},
+                                        {QStringLiteral("feed"), QStringLiteral("gamestream")},
+                                        {QStringLiteral("stream_width"), p.width},
+                                        {QStringLiteral("stream_height"), p.height}}}});
+            });
+            // The session gone: nothing held in it is pressed again in the
+            // next, and the subscribers start from nothing.
+            auto lost = [=](const QString& why) {
+                if (state->ended || state->shim != shim) return;
+                qWarning() << "[StreamWorker] feed: the host's session ended:" << why;
+                sink->setShim(nullptr);
+                replay->reset();
+                state->shim = nullptr;
+                // Its destructor waits for the connection's last thread.
+                shim->deleteLater();
+                QTimer::singleShot(1000, qApp, [startSession]() { (*startSession)(); });
+            };
+            QObject::connect(
+                shim, &IMediaEngine::connectionFailed, qApp,
+                // Its text may name the host: not logged.
+                [lost](const QString&) { lost(QStringLiteral("the connection failed")); },
+                Qt::QueuedConnection);
+            QObject::connect(
+                shim, &IMediaEngine::connectionTerminated, qApp,
+                [lost](int code) { lost(QStringLiteral("code %1").arg(code)); },
+                Qt::QueuedConnection);
+            shim->startConnection(p);
+        };
+
+        auto go = std::make_shared<std::function<void(feedsun::Verb, bool)>>();
+        *go = [=](feedsun::Verb verb, bool retried) {
+            BackendMediaCallback done = [=](bool ok, const BackendError& err,
+                                            const MediaDescriptor& media) {
+                if (ok) {
+                    connectShim(media);
+                    return;
+                }
+                feedsun::Verb next = feedsun::Verb::Refuse;
+                if (err.kind == BackendError::Protocol && !retried &&
+                    feedsun::otherVerb(verb, next)) {
+                    (*go)(next, true);
+                    return;
+                }
+                // Its kind only: the host's own words often carry its address.
+                fail(QStringLiteral("the host refused the session (kind %1)")
+                         .arg(static_cast<int>(err.kind)));
+            };
+            if (verb == feedsun::Verb::Launch)
+                launcher->launch(req, done);
+            else
+                launcher->resume(req, done);
+        };
+
+        if (!launcher->knowsRunningApp()) {
+            (*go)(feedsun::choose(false, false, 0, appId), false);
+            return;
+        }
+        launcher->runningApp([=](bool ok, int running) {
+            const feedsun::Verb verb = feedsun::choose(true, ok, running, appId);
+            if (verb == feedsun::Verb::Refuse) {
+                fail(QStringLiteral("another app runs on the host"));
+                return;
+            }
+            (*go)(verb, false);
+        });
+    };
+
+    readFeedCommands(publisher, finish);
+    qInfo() << "[StreamWorker] feed: app" << appId << "— pipe" << publisher->name();
+    (*startSession)();
+    const int rc = qApp->exec();
+    qInfo() << "[StreamWorker] feed exiting rc=" << rc;
+    return rc;
+}
+
 /// The guests' shared feed (plan « flux commun des invités »): a worker with no
 /// browser of its own. It captures the owner's display once, encodes it once
 /// for every guest of this native host, and publishes each frame on a local
@@ -395,6 +983,9 @@ void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded
 /// engine and the pipe, and the server's commands on stdin.
 int runFeedWorker(const QJsonObject& cfg)
 {
+    // A GameStream host's feed holds a session on that host instead.
+    if (cfg["backendType"].toString() != QLatin1String("native")) return runSunshineFeed(cfg);
+
     const int appId = cfg["appId"].toInt();
     QString why;
     const int displayId = NativeHostBackend::displayForKey(cfg["displayKey"].toString(), &why);
@@ -406,28 +997,17 @@ int runFeedWorker(const QJsonObject& cfg)
         return 1;
     }
 
-    auto* publisher = new FeedPublisher(cfg["feedPipe"].toString(), qApp);
-    // The slots on the feed as it starts, each with its own token; later ones
-    // come and go on stdin (grant, revoke). Never logged.
-    const QJsonObject tokens = cfg["feedTokens"].toObject();
-    for (auto it = tokens.begin(); it != tokens.end(); ++it) {
-        bool ok = false;
-        const int slot = it.key().toInt(&ok);
-        if (ok) publisher->grant(slot, it.value().toString().toLatin1());
-    }
-    if (!publisher->start(&why)) {
-        emitEvent({{QStringLiteral("event"), QStringLiteral("response")},
-                   {QStringLiteral("code"), 500},
-                   {QStringLiteral("body"),
-                    QJsonObject{{QStringLiteral("error"), QStringLiteral("feed pipe: ") + why}}}});
-        return 1;
-    }
+    auto tally = std::make_shared<feedcount::Tally>();
+    FeedPublisher* publisher = openFeedPipe(cfg, tally);
+    if (!publisher) return 1;
 
     auto* engine = new NativeMediaEngine(qApp);
     auto ended = std::make_shared<bool>(false);
-    auto finish = [engine, publisher, ended]() {
+    auto finish = [engine, publisher, ended, tally]() {
         if (*ended) return;
         *ended = true;
+        // The devices it closes are not counted to the server.
+        tally->stop();
         engine->stopConnection();
         publisher->stop();
         emitEvent({{QStringLiteral("event"), QStringLiteral("ended")}});
@@ -545,51 +1125,7 @@ int runFeedWorker(const QJsonObject& cfg)
             << "@" << p.fps << "," << p.bitrateKbps << "kbps,"
             << (cfg["h264"].toBool() ? "H.264" : "HEVC") << "— pipe" << publisher->name();
 
-    std::thread stdinThread([finish, publisher]() {
-        std::string line;
-        while (readServerLine(line)) {
-            const QJsonObject msg =
-                QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
-            const QString cmd = msg["cmd"].toString();
-            if (cmd == QLatin1String("quit") || cmd == QLatin1String("sessionEnded")) {
-                QMetaObject::invokeMethod(qApp, finish, Qt::QueuedConnection);
-            } else if (cmd == QLatin1String("grant") || cmd == QLatin1String("revoke")) {
-                // A slot joins with its own token, or leaves with it (and its
-                // subscriber is closed). The line is never logged: it carries
-                // the token.
-                const int slot = msg["slot"].toInt(-1);
-                const QByteArray token = msg["token"].toString().toLatin1();
-                const bool grant = cmd == QLatin1String("grant");
-                QMetaObject::invokeMethod(
-                    qApp,
-                    [publisher, slot, token, grant]() {
-                        if (grant)
-                            publisher->grant(slot, token);
-                        else
-                            publisher->revoke(slot);
-                    },
-                    Qt::QueuedConnection);
-            } else if (cmd == QLatin1String("codec")) {
-                // A guest arrived whose browser decodes no HEVC: the feed goes
-                // H.264 for everyone, from a new worker. This one's guests are
-                // told, and their pages come back the way a codec fallback
-                // does; the pipe closes a moment after, once they have read it.
-                const QString codec = msg["codec"].toString();
-                QMetaObject::invokeMethod(
-                    qApp,
-                    [publisher, codec, finish]() {
-                        publisher->publishControl(
-                            QJsonObject{{QStringLiteral("type"), QStringLiteral("codec")},
-                                        {QStringLiteral("codec"), codec}});
-                        QTimer::singleShot(1000, qApp, finish);
-                    },
-                    Qt::QueuedConnection);
-            }
-        }
-        // EOF: the server is gone — never encode without a supervisor.
-        QMetaObject::invokeMethod(qApp, finish, Qt::QueuedConnection);
-    });
-    stdinThread.detach();
+    readFeedCommands(publisher, finish);
 
     engine->startCapture(p);
     const int rc = qApp->exec();
@@ -768,49 +1304,10 @@ int runStreamWorker(QCoreApplication& app)
     // cppcheck-suppress danglingLifetime
     g_State = &state;
 
-    // ── Reconstruct the minimal host the session needs ───────────────────────
-    // Only the fields StreamSession/NvHTTP actually read; the parent snapshots
-    // them from its live NvComputer. Pairing certs come from the shared
-    // IdentityManager storage (same per-user data dir as the parent).
-    auto* host = new NvComputer();
-    host->pairState = NvComputer::PS_PAIRED;
-    host->activeAddress = NvAddress(cfg["hostAddress"].toString(),
-                                    static_cast<quint16>(cfg["hostPort"].toInt(MW_HTTP_PORT)));
-    host->activeHttpsPort = static_cast<quint16>(cfg["hostHttpsPort"].toInt());
-    host->name = cfg["hostName"].toString();
-    host->uuid = cfg["hostUuid"].toString();
-    host->appVersion = cfg["appVersion"].toString();
-    host->gfeVersion = cfg["gfeVersion"].toString();
-    host->serverCodecModeSupport = cfg["serverCodecModeSupport"].toInt();
-    // The parent's verdict on the host's OS: it holds the probe results and the
-    // address list this is worked out from, and we hold none of them. Absent or
-    // "unknown" leaves the scroll path on its safe default (see HostOsProbe.h).
-    host->declaredOs = HostOsProbe::fromString(cfg["hostOs"].toString());
-    // Without these a backend's readiness check rejects the host as unpaired.
-    host->pairState = NvComputer::pairStateFromString(cfg["hostPairState"].toString());
-    host->serverCertPem = cfg["hostServerCert"].toString().toUtf8();
-
-    auto* nam = new QNetworkAccessManager(&app);
-    auto* http = new NvHTTP(nam, &app);
-
-    // This process has no ComputerManager, so it registers the providers itself
-    // with a lookup that only ever knows the one host it was handed, and no
-    // pairing commit — a worker has no host list to write back to.
-    StreamBackendSetup::registerAll(http, nam, [host](const QString&) { return host; }, {});
-
-    QJsonObject backendConfig;
-    backendConfig[QStringLiteral("hostUuid")] = host->uuid;
-    backendConfig[QStringLiteral("apiUrl")] = cfg["backendApiUrl"].toString();
-    backendConfig[QStringLiteral("apiToken")] = cfg["backendApiToken"].toString();
-    // What a MultiSeat seat needs to pair itself: its Apollo web UI is the only
-    // way a PIN reaches it, and the control API cannot pair on our behalf.
-    backendConfig[QStringLiteral("pairUser")] = cfg["backendPairUser"].toString();
-    backendConfig[QStringLiteral("pairPassword")] = cfg["backendPairPassword"].toString();
-
-    QString backendType = cfg["backendType"].toString();
-    if (backendType.isEmpty()) backendType = QStringLiteral("gamestream");
-    std::shared_ptr<IStreamBackend> backend(
-        StreamBackendRegistry::instance().create(backendType, backendConfig).release());
+    const WorkerHost workerHost = buildWorkerHost(cfg, &app);
+    NvComputer* host = workerHost.host;
+    NvHTTP* http = workerHost.http;
+    std::shared_ptr<IStreamBackend> backend = workerHost.backend;
 
     // ── The /start HTTP reply is marshalled back to the parent ───────────────
     ResponseCallback respond = [](HttpResponse resp) {
@@ -869,8 +1366,15 @@ int runStreamWorker(QCoreApplication& app)
                 Qt::QueuedConnection);
         });
     }
-    // Absent (an older parent, a guest) → no microphone.
+    // Absent (an older parent, an invited player) → no microphone.
     session->setMicRequested(cfg["mic"].toBool(false));
+    // Who would send it, checked here again whatever the server let through
+    // (MicUplink::senderRefusal): a guest's config is an invited player's
+    // unless it says the seat is a device that joined the owner's stream.
+    g_MicSender = !cfg["guest"].toBool(false)       ? MicSender::Owner
+                  : cfg["joinedSeat"].toBool(false) ? MicSender::JoinedDevice
+                                                    : MicSender::InvitedPlayer;
+    session->setMicSender(g_MicSender);
     // Absent from an older host's config: it had no such switch, so allowed.
     // The process state too, before anything can start a microphone; the
     // server's micAllowed command may change it after.
@@ -910,6 +1414,8 @@ int runStreamWorker(QCoreApplication& app)
     session->setVirtualPrimary(cfg["virtualPrimary"].toBool(false));
     session->setGamescopeApp(cfg["gamescopeApp"].toString(), cfg["gamescopeCommand"].toString());
     session->setNativeVideoPipeline(cfg["nativeVideoPipeline"].toString());
+    // Absent (an older parent) → false: the stream's usual encoder.
+    session->setCpuAfterCrash(cfg["cpuAfterCrash"].toBool(false));
     // Absent (an older parent, or no knob) → empty: the engine's own settings.
     session->setNativeTuning(cfg["nativeTuning"].toString());
     session->setRtpVideo(cfg["rtpVideo"].toString());
@@ -995,12 +1501,7 @@ int runStreamWorker(QCoreApplication& app)
     // and acts on the user's own desktop only (Session::setPlainHttp). Fixed
     // here, at the start: no later setPolicy lifts it.
     if (cfg[QStringLiteral("plainHttp")].toBool(false)) {
-        const QJsonObject pol = cfg["inputPolicy"].toObject();
-        InputMsg::Policy policy;
-        policy.gamepad = pol["gamepad"].toBool(false);
-        policy.keyboardMouse = pol["keyboardMouse"].toBool(false);
-        policy.hid = false;
-        policy.plainHttp = true;
+        const InputMsg::Policy policy = InputMsg::plainHttpPolicyFromConfig(cfg);
         session->setInputPolicy(policy);
         session->setMicRequested(false);
         session->setPlainHttp(true);
@@ -1150,12 +1651,13 @@ int runStreamWorker(QCoreApplication& app)
                 MicUplink::applyHostState(allowed);
             } else if (cmd == QLatin1String("feedMode")) {
                 // The owner's stream: which one its page should watch
-                // (server/OwnerFeed.h). A boolean or nothing — any other
-                // value is dropped unread.
-                if (const std::optional<bool> feed = OwnerFeed::orderOf(msg)) {
+                // (server/OwnerFeed.h), and whether this stream ends first.
+                // Booleans or nothing — any other value is dropped unread.
+                if (const std::optional<OwnerFeed::FeedOrder> order = OwnerFeed::orderOf(msg)) {
                     qInfo() << "[StreamWorker] the page is told to watch"
-                            << (*feed ? "the shared feed" : "its own encoder");
-                    orderFeedModeToLiveGraph(*feed);
+                            << (order->feed ? "the shared feed" : "its own encoder")
+                            << (order->cut ? "after a cut" : "");
+                    orderFeedModeToLiveGraph(order->feed, order->cut);
                 }
             } else if (cmd == QLatin1String("iceMuxTcp")) {
                 // A TCP connection the server took for this stream on a

@@ -18,10 +18,12 @@
 #include "StreamWorkerHost.h"
 #include "CaptureKey.h"
 #include "ConsoleSession.h"
+#include "FeedSubscriberCount.h"
 #include "HidParkingTransfer.h"
 #include "IceMuxHandles.h"
 #include "MuxRefuse.h"
 #include "NativeBench.h"
+#include "SharedFeedRules.h"
 #include "StreamEnds.h"
 #include "TakeoverNotice.h"
 #include "WorkerService.h"
@@ -86,13 +88,13 @@ StreamWorkerHost::~StreamWorkerHost()
 void StreamWorkerHost::prepare(const QJsonObject& config, QStringList& args,
                                QByteArray& configLine) const
 {
-    args = QStringList{QStringLiteral("--stream-worker")};
-    // Carry --dev into the child. The flag drives the application name, which
-    // is what moves the settings, logs and — the part that matters here — the
-    // client identity the worker presents to the host. Without it a dev run
-    // would launch streams as the installed instance. (The DEV build needs
-    // nothing here: the child is the same binary, its edition compiled in.)
-    if (mw::edition::devFlag()) args << QStringLiteral("--dev");
+    // Nothing of the config: it goes on stdin alone. Carry --dev into the
+    // child. The flag drives the application name, which is what moves the
+    // settings, logs and — the part that matters here — the client identity
+    // the worker presents to the host. Without it a dev run would launch
+    // streams as the installed instance. (The DEV build needs nothing here:
+    // the child is the same binary, its edition compiled in.)
+    args = sharedfeedrules::workerArguments(config, mw::edition::devFlag());
     // --config travels in the config line, not in the arguments: the service
     // and the elevated task below start the worker with fixed ones.
     QJsonObject withSettings = config;
@@ -802,6 +804,11 @@ void StreamWorkerHost::onStdoutData(const QByteArray& data)
         } else if (type == QLatin1String("mouseKeys")) {
             m_MouseKeysHeld = event["on"].toBool();
             m_MouseKeysSaved = m_MouseKeysHeld ? event["saved"].toObject() : QJsonObject();
+        } else if (type == QLatin1String("feedSubscribers")) {
+            // Exactly {event, count}, held to the slots there are; any other
+            // line is not heard (FeedSubscriberCount.h).
+            if (const std::optional<int> count = feedcount::readReport(event))
+                emit feedSubscribers(*count);
         } else if (!line.trimmed().isEmpty()) {
             qWarning() << "[StreamWorkerHost] Unknown worker event:" << line.constData();
         }

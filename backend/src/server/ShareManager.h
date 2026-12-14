@@ -253,6 +253,13 @@ public:
     /// same seat back instead of filling the room.
     void markHolder(int slot, const QString& holder);
     int boothSeatOf(const QString& hostUuid, const QString& holder);
+    /// Whether @p holder holds a joined seat below the "full" level on
+    /// @p hostUuid, or on any host when @p hostUuid is empty. Read from the
+    /// live seats on every call, never kept.
+    bool holdsSeatBelowFull(const QString& hostUuid, const QString& holder);
+    /// Whether @p holder holds a joined seat at any level on @p hostUuid, or on
+    /// any host when @p hostUuid is empty. Read like holdsSeatBelowFull().
+    bool holdsJoinedSeat(const QString& hostUuid, const QString& holder);
     /// The owner of the stream a live seat is for, for the multi-session gate
     /// (MultiSessionGate::streamOwnerOf): the creator of an invitation, or the
     /// owner of the stream a device joined. Kept in memory with the activation
@@ -321,6 +328,11 @@ public:
     /// a host's app ending says nothing about another host's guests. A device
     /// that joined goes with StreamEnded, whatever @p reason says.
     void deactivateForHost(const QString& hostUuid, EndReason reason);
+
+    /// Revoke the board's invitations that no device has come in by yet:
+    /// their link and PIN die at once. A row a device came in by, and a seat a
+    /// device joined, stay. Returns how many went.
+    int deactivateUnjoined(EndReason reason);
 
     /// The opening a live slot carries right now (SlotStatus::opening), empty
     /// when Off. Handed out with the link and PIN, so the board knows which
@@ -510,6 +522,9 @@ private:
     /// Drop activations past their TTL, disconnecting whoever is streaming.
     /// Called at the top of every public accessor and by the sweep timer.
     void pruneExpired();
+
+    /// holdsJoinedSeat(), or holdsSeatBelowFull() with @p belowFullOnly.
+    bool holdsSeat(const QString& hostUuid, const QString& holder, bool belowFullOnly);
 
     /// Wipe an activation and notify. @p notify false during load/shutdown.
     void clearActivation(int slot, EndReason reason, bool notify = true);

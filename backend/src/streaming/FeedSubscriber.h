@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "mw/native/FeedInput.h"
 #include "mw/native/FeedWire.h"
 
 #include <QByteArray>
@@ -65,6 +66,13 @@ public:
     /// the subscription ends.
     static constexpr int kRejoinMs = 10000;
 
+    /// How long a subscriber first waits for its feed's `info`: a native feed
+    /// answers within seconds of the join that launches it; a GameStream
+    /// host's (@p gameStream) may first wait for the owner's stream there to
+    /// end, on a host of one session, and then opens its own session on the
+    /// host. Both under the page's own 25 s for a start.
+    static constexpr int firstInfoMs(bool gameStream) { return gameStream ? 20000 : 8000; }
+
     FeedSubscriber(QString name, QByteArray token, int slot, QObject* parent = nullptr);
     ~FeedSubscriber() override;
 
@@ -84,6 +92,9 @@ public:
 
     /// A control message to the feed (idr, link, bye). Any thread.
     void sendControl(const QJsonObject& message);
+    /// One input up the pipe, for a feed that plays it on its host (a
+    /// GameStream host's feed). Any thread; in the order given.
+    void sendInput(const mw::native::feed::InputRecord& input);
 
     bool isConnected() const { return m_Connected.load(std::memory_order_acquire); }
     /// Pictures received since start.

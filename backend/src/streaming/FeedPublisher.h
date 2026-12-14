@@ -19,8 +19,11 @@
 
 #include <QByteArray>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QObject>
 #include <QString>
+
+#include "mw/native/FeedInput.h"
 
 #include <atomic>
 #include <cstddef>
@@ -28,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 class QThread;
 
@@ -68,7 +72,17 @@ bool sameToken(const QByteArray& a, const QByteArray& b);
  * tokens are never logged. The pipe is also created for this user only
  * (QLocalServer::UserAccessOption): the subscribers are launched in the same
  * context as the feed — the service's SYSTEM, an elevated task, or a plain
- * child — precisely so that this holds.
+ * child — precisely so that this holds. A token lets in one subscriber at a
+ * time: a hello with a token whose subscriber is still in is refused too.
+ *
+ * ── What a subscriber may send ──────────────────────────────────────────────
+ *
+ * Its hello; then the controls idr, link and bye, of at most
+ * kMaxControlFromSubscriber bytes; and, as its rights allow, its inputs
+ * (Kind::Input, FeedInput.h). Any picture, sound, other control or malformed
+ * input closes it, and it alone. Its inputs are held to an InputBucket: past
+ * it, it is closed too. An input its rights do not allow is dropped and
+ * counted, and it stays.
  *
  * ── Never waiting for a guest ───────────────────────────────────────────────
  *
@@ -139,7 +153,41 @@ public:
     /// The slot @p slot may come in with @p token (feedpipe::newToken()). A
     /// slot holds one token: a new one replaces the old, and whoever came in
     /// with the old is closed. Any thread, before start() too.
-    void grant(int slot, const QByteArray& token);
+    ///
+    /// @p rights is what its subscriber may send up the pipe (FeedInput.h):
+    /// given here, by the server, and never by the subscriber. Watch by
+    /// default: a subscriber whose own worker presses its input sends none.
+    /// The same token with other rights changes only the rights (setRights).
+    ///
+    /// @p plainHttp marks a TV on plain HTTP: the feed lets only the short
+    /// list of InputMsg::allowedPlainHttp act on the host for it. The same
+    /// token granted again never lifts it; granted again with it, the
+    /// subscriber already in gets it at once (plainHttpRaised()).
+    ///
+    /// A token whose plainHttp has never been said (no value) stays Watch:
+    /// rights above it, here or by setRights(), are refused until it is.
+    void grant(int slot, const QByteArray& token,
+               mw::native::feed::Rights rights = mw::native::feed::Rights::Watch,
+               std::optional<bool> plainHttp = std::nullopt);
+    /// One `feedTokens` entry, or a `grant` line, read: a bare token (sends
+    /// nothing up), or {token, rights, plainHttp}. An entry that names rights
+    /// without a boolean plainHttp is refused (false), as is one with no
+    /// token. @p plainKnown, whether plainHttp was said. Never logged: it
+    /// carries the token.
+    static bool readGrant(const QJsonValue& entry, QByteArray* token,
+                          mw::native::feed::Rights* rights, bool* plainHttp,
+                          bool* plainKnown = nullptr);
+    /// "full", "pad", "desk"; anything else is Watch.
+    static mw::native::feed::Rights rightsOf(const QString& word);
+    /// What the subscriber of @p slot may send from now on. Taking anything
+    /// away (feed::lowers, Full to Desk included):
+    /// rightsLowered() is emitted for it, for the feed to let go of what it
+    /// holds for it. Higher than Watch for a token whose plainHttp was never
+    /// said: refused, the rights stay Watch. Any thread; a slot with no token
+    /// is ignored.
+    void setRights(int slot, mw::native::feed::Rights rights);
+    /// Rights refused because plainHttp was never said, since start.
+    int64_t rightsRefused() const { return m_RightsRefused.load(std::memory_order_relaxed); }
     /// The slot @p slot leaves: its token lets nobody in any more, and the
     /// subscribers that came in with it are closed. Any thread.
     void revoke(int slot);
@@ -148,6 +196,18 @@ public:
     int subscribers() const { return m_Subscribers.load(std::memory_order_acquire); }
     /// Pictures dropped for subscribers whose pipe fell behind, since start.
     int64_t dropped() const { return m_Dropped.load(std::memory_order_relaxed); }
+    /// Inputs dropped because their subscriber's rights do not allow them.
+    int64_t inputsRefused() const { return m_InputsRefused.load(std::memory_order_relaxed); }
+
+    /// A control message for the subscriber @p id alone (what its own pad
+    /// is told: rumble and the like). Any thread; never dropped; ignored once
+    /// that subscriber has gone.
+    void publishTo(int id, const QJsonObject& message);
+
+    /// The largest control message a subscriber may send (idr, link, bye are
+    /// a few dozen bytes); a header announcing more cuts it at once, before
+    /// its payload is read.
+    static constexpr uint32_t kMaxControlFromSubscriber = 4096;
 
 signals:
     /// A subscriber is in. @p slot is its token's (the guest's slot on the
@@ -155,8 +215,29 @@ signals:
     void subscriberJoined(int id, int slot);
     /// A subscriber that was in has gone.
     void subscriberLeft(int id, int slot);
-    /// A control message from a subscriber that is in: idr, link, bye.
+    /// A control message from a subscriber that is in: idr, link, bye
+    /// (`alive` comes out as subscriberAlive). Each takes from the same bucket
+    /// as its inputs: one past it cuts that subscriber.
     void controlReceived(int id, const QJsonObject& message);
+    /// An input from a subscriber that is in, read whole and within its ranges,
+    /// and allowed by its rights. Emitted on the pipe's own thread, and meant
+    /// for a direct connection: the order of a subscriber's inputs is theirs.
+    /// @p slot is its token's; @p rights, what the server lets it send, for the
+    /// feed to check the input once more before it acts on the host.
+    /// @p plainHttp, whether it is a TV on plain HTTP (grant).
+    void inputReceived(int id, int slot, mw::native::feed::Rights rights, bool plainHttp,
+                       const mw::native::feed::InputRecord& input);
+    /// Subscriber @p id says its page still beats (`alive`, at most once a
+    /// second): what it holds may stay held. Nothing in it is read. On the
+    /// pipe's thread.
+    void subscriberAlive(int id);
+    /// The rights of subscriber @p id went down, to @p rights: what the feed
+    /// holds for it (keys, buttons, pads) is to be let go of, and its pads
+    /// taken off if @p rights allow none. Emitted on the pipe's thread.
+    void rightsLowered(int id, int slot, mw::native::feed::Rights rights);
+    /// Subscriber @p id is a TV on plain HTTP from now on: what the feed holds
+    /// for it outside the short list is to be let go of. On the pipe's thread.
+    void plainHttpRaised(int id, int slot);
 
 private:
     class Server;
@@ -164,14 +245,33 @@ private:
 
     /// The slot whose token @p token is, or -1. Every token held is compared,
     /// in constant time and to the end, whichever matches.
-    int slotOf(const QByteArray& token) const;
+    int slotOf(const QByteArray& token, mw::native::feed::Rights* rights = nullptr,
+               bool* plainHttp = nullptr) const;
+
+    struct Grant
+    {
+        QByteArray token;
+        mw::native::feed::Rights rights = mw::native::feed::Rights::Watch;
+        bool plainHttp = false;
+        /// Whether plainHttp was ever said for this token.
+        bool plainKnown = false;
+    };
+
+    /// Rights above Watch for a grant whose plainHttp was never said come
+    /// back as Watch, counted and logged with the slot alone.
+    mw::native::feed::Rights clampUnknown(int slot, const Grant& held,
+                                          mw::native::feed::Rights rights);
 
     QString m_Name;
     /// slot → its token, under m_TokenMutex.
     mutable std::mutex m_TokenMutex;
-    std::map<int, QByteArray> m_Tokens;
+    std::map<int, Grant> m_Tokens;
     QThread* m_Thread = nullptr;
     Server* m_Server = nullptr; ///< lives on m_Thread
     std::atomic<int> m_Subscribers{0};
     std::atomic<int64_t> m_Dropped{0};
+    std::atomic<int64_t> m_InputsRefused{0};
+    std::atomic<int64_t> m_RightsRefused{0};
 };
+
+Q_DECLARE_METATYPE(mw::native::feed::InputRecord)
