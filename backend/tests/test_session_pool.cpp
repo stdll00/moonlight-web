@@ -187,6 +187,124 @@ void run_session_pool_tests()
     CHECK_EQ(opened.size(), 2);
 
     // ── Whose stream a request is about ─────────────────────────────────────
+    SECTION("SessionPool: direct viewers keep independent streams on one host");
+    {
+        const int firstExtra = 2 + ShareManager::kSlotCount;
+        SessionPool viewers(48001, 48024, firstExtra, firstExtra + 2);
+        QObject first, second, guest, standby;
+        SessionPool::DirectStart a;
+        a.hostUuid = QStringLiteral("pc");
+        a.appId = 7;
+        a.owner = StreamOwner::of(false, QStringLiteral("token-a"));
+        a.clientUniqueId = QStringLiteral("AAAAAAAAAAAAAA01");
+        a.concurrentApps = true;
+        auto b = a;
+        b.owner = StreamOwner::of(false, QStringLiteral("token-b"));
+        b.clientUniqueId = QStringLiteral("BBBBBBBBBBBBBB02");
+        auto attach = [&](int i, const SessionPool::DirectStart& r, QObject& worker) {
+            auto& s = viewers.at(i);
+            s.worker = &worker;
+            s.owner = r.owner;
+            s.sessionToken = r.owner.token;
+            s.hostUuid = r.hostUuid;
+            s.clientUniqueId = r.clientUniqueId;
+            s.appId = r.appId;
+        };
+        CHECK_EQ(viewers.planDirectStart(a).slot, 0);
+        {
+            QObject pending;
+            viewers.at(0).pending = &pending;
+            viewers.at(0).pendingHost = a.hostUuid;
+            CHECK_EQ(viewers.planDirectStart(b).slot, firstExtra);
+            CHECK(viewers.anyOtherLiveOnHost(-1, a.hostUuid));
+            CHECK(!viewers.anyOtherLiveOnHost(-1, QStringLiteral("elsewhere")));
+            CHECK(viewers.hostHeldByAnother(a.hostUuid, b.owner.token, b.clientUniqueId, 2));
+        }
+        CHECK_EQ(viewers.planDirectStart(a).slot, 0);
+        attach(0, a, first);
+        CHECK(viewers.hostHeldByAnother(a.hostUuid, {}, {}, 2));
+        auto limited = b;
+        limited.allowMultipleDevices = false;
+        CHECK(!viewers.planDirectStart(limited).refusal.isEmpty());
+        CHECK(viewers.planDirectStart(limited).replace.isEmpty());
+        limited.hostUuid = QStringLiteral("another-host");
+        CHECK_EQ(viewers.planDirectStart(limited).slot, firstExtra);
+        limited.hostUuid = a.hostUuid;
+        auto plan = viewers.planDirectStart(b);
+        CHECK_EQ(plan.slot, firstExtra);
+        CHECK(plan.replace.isEmpty());
+        CHECK(plan.joiningApp);
+        CHECK(viewers.live(0));
+        // A client-supplied id cannot displace the authenticated viewer.
+        auto copied = b;
+        copied.clientUniqueId = a.clientUniqueId;
+        CHECK(viewers.planDirectStart(copied).replace.isEmpty());
+        attach(firstExtra, b, second);
+        CHECK_EQ(viewers.planDirectStart(limited).slot, firstExtra);
+        CHECK(viewers.planDirectStart(limited).refusal.isEmpty());
+        CHECK_EQ(viewers.ownerSlotFor(b.owner.token, a.hostUuid, 2), firstExtra);
+        CHECK(viewers.hostHeldByAnother(a.hostUuid, a.owner.token, a.clientUniqueId, 2));
+        CHECK(viewers.hostHeldByAnother(a.hostUuid, b.owner.token, b.clientUniqueId, 2));
+        CHECK(!viewers.quitReachesAppSlot(firstExtra, b.hostUuid, b.clientUniqueId, a.owner.token,
+                                          firstExtra));
+        plan = viewers.planDirectStart(b);
+        CHECK_EQ(plan.slot, firstExtra);
+        CHECK_EQ(plan.replace, QVector<int>{firstExtra});
+        CHECK_EQ(viewers.planDirectStart(a).replace, QVector<int>{0});
+        auto display = a;
+        display.appId = 8;
+        CHECK_EQ(viewers.planDirectStart(display).slot, firstExtra + 1);
+        auto third = a;
+        third.owner = StreamOwner::of(true, {});
+        third.clientUniqueId = QStringLiteral("CCCCCCCCCCCCCC03");
+        const int extra = viewers.planDirectStart(third).slot;
+        CHECK_EQ(extra, firstExtra + 1);
+        attach(extra, third, guest);
+        CHECK_EQ(viewers.planDirectStart(display).slot, -1);
+        CHECK(viewers.planDirectStart(display).replace.isEmpty());
+        CHECK_EQ(viewers.planDirectStart(third).replace, QVector<int>{extra});
+        viewers.release(extra);
+        // Only the browser on the primary pair can switch between its legs.
+        auto change = a;
+        change.standbySlot = 1;
+        change.clientUniqueId = QStringLiteral("AAAAAAAAAAAAAAFE");
+        CHECK_EQ(viewers.planDirectStart(change).slot, 1);
+        attach(1, change, standby);
+        auto stale = b;
+        stale.standbySlot = 0;
+        CHECK_EQ(viewers.planDirectStart(stale).slot, -1);
+        CHECK(viewers.planDirectStart(stale).replace.isEmpty());
+        viewers.release(0);
+        CHECK_EQ(viewers.planDirectStart(b).slot, firstExtra);
+        CHECK_EQ(viewers.planDirectStart(display).slot, firstExtra + 1);
+        CHECK_EQ(viewers.planDirectStart(a).replace, QVector<int>{1});
+        viewers.release(1);
+        // The extra slot remains the returning browser's even after 0 frees up.
+        CHECK_EQ(viewers.planDirectStart(b).slot, firstExtra);
+        CHECK_EQ(viewers.planDirectStart(a).slot, 0);
+        CHECK(!viewers.hostHeldByAnother(b.hostUuid, b.owner.token, b.clientUniqueId, 2));
+
+        auto game = a;
+        game.concurrentApps = false;
+        CHECK(viewers.planDirectStart(game).joiningApp);
+        game.singleSession = true;
+        CHECK(!viewers.planDirectStart(game).refusal.isEmpty());
+        game.singleSession = false;
+        game.appId = 42;
+        CHECK(!viewers.planDirectStart(game).refusal.isEmpty());
+        game.multiUser = true;
+        CHECK_EQ(viewers.planDirectStart(game).slot, 0);
+        CHECK(!viewers.planDirectStart(game).joiningApp);
+        // An invited player counts against the cap and never gets reclaimed.
+        attach(2, a, guest);
+        a.cap = 2;
+        CHECK(!viewers.planDirectStart(a).refusal.isEmpty());
+        a.cap = 3;
+        CHECK(viewers.planDirectStart(a).replace.isEmpty());
+        CHECK_EQ(viewers.ownerSlotFor(a.owner.token, a.hostUuid, 2), firstExtra);
+        CHECK(!viewers.hostHeldByAnother(b.hostUuid, b.owner.token, b.clientUniqueId, 2));
+    }
+
     SECTION("SessionPool: an owner's request is about its own stream");
     {
         // Two owner slots, two devices of one owner, two machines.

@@ -3379,7 +3379,7 @@ export const MoonlightApp = {
                 console.warn('[MW] Launch completed after an abort — quitting the new session');
                 if (result.status === 'streaming') {
                     try {
-                        await BackendClient.quitApp(host.uuid, { session_slot: 0 });
+                        await BackendClient.quitApp(host.uuid, { session_slot: result.slot ?? 0 });
                     } catch (e) {
                         /* ignore */
                     }
@@ -5621,9 +5621,7 @@ export const MoonlightApp = {
                 console.warn('[MW] Relaunch completed after an abort — quitting the new session');
                 if (result.status === 'streaming') {
                     try {
-                        // A legacy relaunch is never a standby: it always lands
-                        // on slot 0 (the backend forces reqSlot=0 there).
-                        await BackendClient.quitApp(host.uuid, { session_slot: 0 });
+                        await BackendClient.quitApp(host.uuid, { session_slot: result.slot ?? 0 });
                     } catch (e) {
                         /* ignore */
                     }

@@ -167,6 +167,14 @@ Using MoonlightWeb only as a front end? Set `"native_host_enabled": false` in [`
 
 ---
 
+## Connecting from multiple devices
+
+Open the same desktop or running app from each paired browser over HTTPS. With stream workers enabled (the default), each device gets its own stream. Reconnecting, changing quality, or pressing **Stop** on one device leaves the others connected. The desktop and input are shared. Use **Share** for guests who only need to watch.
+
+**Admin → Server Configuration → Allow multiple devices to stream the same PC** is on by default (`allow_multiple_devices` in `server.json`). Turn it off to decline new direct connections from other devices while the PC is streaming. Existing streams continue. Guest invitations, the optional `multi_session_enabled` join policy and independent Wolf or MultiSeat sessions keep their own rules.
+
+Sunshine and Apollo must support simultaneous streams of the same app. If the host is known to allow just one, MoonlightWeb declines the new connection and keeps the existing stream. **Quit** on the running app still ends it for everyone. Plain HTTP TV access, the Windows sign-in screen, and streams with PINs retain their existing restrictions.
+
 ## Session sharing
 
 The **sharing board** invites up to four people into your session, each with their own stream, resolution and bitrate. Open it from the **Share** button of a running stream, or from a host's ⋯ menu before anything is streaming (the first guest's PIN then starts the app).

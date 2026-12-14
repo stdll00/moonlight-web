@@ -775,6 +775,8 @@
         "streamNotificationsDesc": "Une notification du bureau quand un spectateur commence ou arrête de diffuser cette machine via l'hôte MoonlightWeb. L'icône de la zone de notification affiche toujours le nombre en cours.",
         "streamNotificationsOn": "Notifications de diffusion activées",
         "streamNotificationsOff": "Notifications de diffusion désactivées",
+        "multipleDevices": "Autoriser plusieurs appareils à utiliser le même PC simultanément",
+        "multipleDevicesDesc": "Les appareils associés partagent le bureau et les commandes. Décochez cette case pour refuser les nouvelles connexions directes pendant un stream sur un autre appareil. Les streams en cours continuent.",
         "packetMarking": "Donner la priorité au stream sur le réseau",
         "packetMarkingDesc": "Les paquets du stream demandent au Wi-Fi de passer devant le reste du trafic de la maison, pour l'image la plus stable et la plus fluide. Si vos autres appareils sont gênés pendant un stream (un appel vidéo, un téléchargement), décochez cette case : le stream reprend le même rang que les autres, au prix d'une image qui peut devenir moins stable ou moins fluide quand de nombreux appareils chargent le réseau. S'applique au prochain stream.",
         "packetMarkingOn": "Le prochain stream sera prioritaire sur le réseau",

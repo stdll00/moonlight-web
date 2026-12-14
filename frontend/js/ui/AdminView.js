@@ -199,6 +199,7 @@ export class AdminView {
         // through the native host. Server-side setting: the tray obeys it, and
         // the tray may live in another process.
         this._streamNotifications = true;
+        this._allowMultipleDevices = true;
         // Network priority: the stream's packets ask the Wi-Fi for its video
         // queue (AF41). On unless the admin unticks it for the house's sake.
         this._packetMarking = true;
@@ -353,6 +354,7 @@ export class AdminView {
                 ? admin.lan_http_short_hours
                 : 8;
             this._streamNotifications = admin.stream_notifications !== false;
+            this._allowMultipleDevices = admin.allow_multiple_devices !== false;
             this._packetMarking = admin.packet_marking !== false;
             this._vdExclusiveSupported = admin.virtual_display_exclusive_supported === true;
             this._vdExclusive = admin.virtual_display_exclusive === true;
@@ -1575,6 +1577,15 @@ export class AdminView {
                             : ''
                     }
 
+                    <div class="settings-field" id="admin-multiple-devices">
+                        <label class="settings-checkbox-label">
+                            <input type="checkbox" id="chk-multiple-devices"
+                                   ${this._allowMultipleDevices ? 'checked' : ''} />
+                            <span class="settings-checkbox-text">${t('admin.multipleDevices')}</span>
+                        </label>
+                        <p class="setting-desc">${t('admin.multipleDevicesDesc')}</p>
+                    </div>
+
                     <div class="settings-field" id="admin-packet-marking">
                         <label class="settings-checkbox-label">
                             <input type="checkbox" id="chk-packet-marking"
@@ -2421,6 +2432,24 @@ export class AdminView {
                     console.error("[Admin] Failed to save the viewers' microphone switch:", err);
                     Toast.error(t('admin.saveFailed', { message: err.message }));
                     viewerMicChk.checked = !allowed; // revert
+                }
+            });
+        }
+
+        const multipleDevices = this.container.querySelector('#chk-multiple-devices');
+        if (multipleDevices) {
+            multipleDevices.addEventListener('change', async () => {
+                const enabled = multipleDevices.checked;
+                multipleDevices.disabled = true;
+                try {
+                    await BackendClient.saveAdminSettings({ allow_multiple_devices: enabled });
+                    this._allowMultipleDevices = enabled;
+                    Toast.success(t('settings.saved'));
+                } catch (err) {
+                    multipleDevices.checked = this._allowMultipleDevices;
+                    Toast.error(t('admin.saveFailed', { message: err.message }));
+                } finally {
+                    multipleDevices.disabled = false;
                 }
             });
         }

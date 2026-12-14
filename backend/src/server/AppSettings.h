@@ -147,6 +147,10 @@ public:
 
     bool latencyFlagEnabled() const;
 
+    // Additional direct viewers of a shared desktop. Read at each start.
+    bool allowMultipleDevices() const;
+    void setAllowMultipleDevices(bool enabled);
+
     // ── Packet priority (DSCP) ────────────────────────────────────────────────
     // Stored as JSON bool "packet_marking", DEFAULT true, set from the admin
     // page (« Network priority »): the stream's sound leaves in EF, the rest in

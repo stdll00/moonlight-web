@@ -66,7 +66,9 @@ bool SessionPool::anyOtherLive(int index) const
 bool SessionPool::anyOtherLiveOnHost(int index, const QString& hostUuid) const
 {
     for (int i = 0; i < m_Slots.size(); ++i) {
-        if (i == index || m_Slots[i].worker.isNull()) continue;
+        if (i == index) continue;
+        if (at(i).pending && at(i).pendingHost == hostUuid) return true;
+        if (!live(i)) continue;
         // A slot with no host recorded yet is still setting up; treat it as
         // "same host" so the conservative answer wins and no /cancel slips
         // through underneath it.
@@ -93,7 +95,7 @@ QVector<int> SessionPool::slotsOnHost(const QString& hostUuid, int firstSlots) c
 bool SessionPool::inUse(int index) const
 {
     const Slot& s = m_Slots[index];
-    return !s.worker.isNull() || !s.clientUniqueId.isEmpty() || !s.sessionToken.isEmpty();
+    return s.worker || s.pending || !s.clientUniqueId.isEmpty() || !s.sessionToken.isEmpty();
 }
 
 bool SessionPool::anyInUse() const
@@ -130,6 +132,88 @@ int SessionPool::acquire()
     return appendSlot();
 }
 
+// BackendClient.clientUniqueIdForSlot flips the final byte for leg 1.
+// Compare browser identities, keeping the wire id unchanged for GameStream.
+static QString browserId(const QString& uid, int slot)
+{
+    if (slot != 1 || uid.size() != 16) return uid;
+    return uid.left(14) + QStringLiteral("%1")
+                              .arg(uid.right(2).toInt(nullptr, 16) ^ 0xff, 2, 16, QLatin1Char('0'))
+                              .toUpper();
+}
+
+SessionPool::StartPlan SessionPool::planDirectStart(const DirectStart& r)
+{
+    StartPlan plan;
+    const bool standby = r.standbySlot >= 0;
+    const QString device = browserId(r.clientUniqueId, r.standbySlot);
+    auto mine = [&](int i) {
+        const Slot& s = at(i);
+        return live(i) && s.hostUuid == r.hostUuid && s.owner.sameAs(r.owner) &&
+               browserId(s.clientUniqueId, i) == device &&
+               (s.appId == r.appId || (!standby && !r.concurrentApps));
+    };
+    if (standby) {
+        // A delayed switch must never replace a new viewer in either leg.
+        const int target = r.standbySlot;
+        if (target > 1 || m_Reserved < 2 || r.singleSession || !mine(1 - target) ||
+            (inUse(target) && !mine(target))) {
+            plan.refusal = QStringLiteral("No standby slot available for this stream");
+            return plan;
+        }
+        plan.slot = target;
+        if (live(target)) plan.replace.append(target);
+        return plan;
+    }
+
+    bool pairBusy = false;
+    bool countedPair = false;
+    bool anotherDevice = false;
+    int others = 0;
+    for (int i = 0; i < size(); ++i) {
+        if (!inUse(i)) continue;
+        const Slot& s = at(i);
+        const bool direct = i < 2 || i >= m_Reserved;
+        if (direct && mine(i)) {
+            plan.replace.append(i);
+            plan.slot = i < 2 ? 0 : i;
+            continue;
+        }
+        if (i < 2) pairBusy = true;
+        if ((s.pending ? s.pendingHost : s.hostUuid) != r.hostUuid) continue;
+        if (i >= 2 || !countedPair) ++others;
+        if (i < 2) countedPair = true;
+        if (r.multiUser) continue;
+        if (direct &&
+            (s.pending || !s.owner.sameAs(r.owner) || browserId(s.clientUniqueId, i) != device))
+            anotherDevice = true;
+        if (s.pending) {
+            if (r.concurrentApps && !r.singleSession) continue;
+            plan.refusal = QStringLiteral("Another stream is starting on this host");
+            return plan;
+        }
+        if (s.appId == r.appId) plan.joiningApp = true;
+        if (!r.concurrentApps && (s.appId != r.appId || r.clientUniqueId.isEmpty() ||
+                                  s.clientUniqueId == r.clientUniqueId)) {
+            plan.refusal = QStringLiteral("This host is already streaming to another device");
+            return plan;
+        }
+    }
+    // Changing the setting leaves existing viewers and their relaunches alone.
+    if (!r.allowMultipleDevices && anotherDevice && plan.replace.isEmpty())
+        plan.refusal = QStringLiteral("Another device is already streaming this PC");
+    else if (pairBusy && plan.slot == 0)
+        plan.refusal = QStringLiteral("A quality switch is still in progress");
+    else if (!r.multiUser && r.singleSession && others > 0 &&
+             (!r.concurrentApps || plan.joiningApp))
+        plan.refusal = QStringLiteral("This host supports only one stream at a time");
+    else if (others >= r.cap)
+        plan.refusal = QStringLiteral("This host already serves %1 streams").arg(r.cap);
+    else if (plan.slot < 0)
+        plan.slot = pairBusy ? acquire() : 0;
+    return plan;
+}
+
 void SessionPool::release(int index)
 {
     if (!isValid(index)) return;
@@ -162,13 +246,13 @@ bool SessionPool::streamOf(int index, const QString& sessionToken) const
 int SessionPool::ownerSlotFor(const QString& sessionToken, const QString& wantedHost,
                               int ownerSlots) const
 {
-    const int n = qMin(ownerSlots, m_Slots.size());
+    const int n = size();
     auto streams = [&](int i) {
-        return !m_Slots[i].worker.isNull() && !m_Slots[i].hostUuid.isEmpty() &&
+        return (i < ownerSlots || i >= m_Reserved) && live(i) && !m_Slots[i].hostUuid.isEmpty() &&
                (wantedHost.isEmpty() || m_Slots[i].hostUuid == wantedHost);
     };
     for (int i = 0; i < n; ++i)
-        if (streams(i) && streamOf(i, sessionToken)) return i;
+        if (streams(i) && m_Slots[i].sessionToken == sessionToken) return i;
     for (int i = 0; i < n; ++i)
         if (streams(i)) return i;
     return -1;
@@ -177,11 +261,14 @@ int SessionPool::ownerSlotFor(const QString& sessionToken, const QString& wanted
 bool SessionPool::hostHeldByAnother(const QString& hostUuid, const QString& sessionToken,
                                     const QString& clientUniqueId, int ownerSlots) const
 {
-    const int n = qMin(ownerSlots, m_Slots.size());
-    for (int i = 0; i < n; ++i) {
-        const Slot& s = m_Slots[i];
+    for (int i = 0; i < size(); ++i) {
+        if (i >= ownerSlots && i < m_Reserved) continue;
+        const Slot& s = at(i);
+        if (s.pending && s.pendingHost == hostUuid) return true;
         if (s.worker.isNull() || s.hostUuid != hostUuid) continue;
-        const bool otherSession = !streamOf(i, sessionToken);
+        const bool otherSession = s.owner.kind == StreamOwner::Kind::Unknown
+                                      ? !streamOf(i, sessionToken)
+                                      : s.sessionToken != sessionToken;
         const bool otherDevice = !clientUniqueId.isEmpty() && !s.clientUniqueId.isEmpty() &&
                                  s.clientUniqueId != clientUniqueId;
         if (otherSession || otherDevice) return true;

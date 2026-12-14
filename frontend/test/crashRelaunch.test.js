@@ -528,6 +528,17 @@ describe('MoonlightApp: the restart itself', () => {
         };
     }
 
+    it('aborting a relaunch stops the slot assigned to this device', async () => {
+        MoonlightApp.streamView = outgoing();
+        vi.spyOn(BackendClient, 'launchApp').mockImplementation(async () => {
+            MoonlightApp._startupAborted = true;
+            return { status: 'streaming', slot: 6 };
+        });
+        const quit = vi.spyOn(BackendClient, 'quitApp').mockResolvedValue({});
+        await MoonlightApp._relaunchTransport(0);
+        expect(quit).toHaveBeenCalledWith('host-1', { session_slot: 6 });
+    });
+
     it('closes the lost view here, names it to the host, and veils the wait', async () => {
         const launch = vi
             .spyOn(BackendClient, 'launchApp')

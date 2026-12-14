@@ -43,9 +43,8 @@
 //
 // The first `reservedSlots` indices keep their historical meaning — 0 is the
 // owner's primary stream, 1 the standby used for seamless quality switching —
-// and are addressed directly. Everything above is allocated through acquire(),
-// which is what lets invited players today, and independent per-device sessions
-// tomorrow, share the same pool.
+// followed by invited players. Additional direct streams get their own
+// indices through acquire().
 //
 // The worker is held as QPointer<QObject> on purpose: it keeps this unit free
 // of the streaming/WebRTC dependency tree so it can be unit-tested. Callers
@@ -56,6 +55,10 @@ public:
     struct Slot
     {
         QPointer<QObject> worker;
+        // Reserve the port pair while display activation / router setup runs.
+        // A failed start deletes the pending worker, freeing the reservation.
+        QPointer<QObject> pending;
+        QString pendingHost;
         QString clientUniqueId;
         QString hostUuid;
         // The authenticated device behind this stream (AuthManager session).
@@ -146,6 +149,30 @@ public:
     // Returns -1 when every slot up to maxSlots is taken.
     int acquire();
 
+    struct DirectStart
+    {
+        QString hostUuid;
+        QString clientUniqueId;
+        StreamOwner owner;
+        int appId = 0;
+        int standbySlot = -1;
+        bool concurrentApps = false;
+        bool multiUser = false;
+        bool singleSession = false;
+        int cap = 5;
+        bool allowMultipleDevices = true;
+    };
+    struct StartPlan
+    {
+        int slot = -1;
+        QVector<int> replace;
+        bool joiningApp = false;
+        QString refusal;
+    };
+    // Only slots 0 and 1 can ping-pong. Each additional browser keeps its
+    // own slot above the reserved player block, including on a relaunch.
+    StartPlan planDirectStart(const DirectStart& request);
+
     // Called once for every slot the pool creates. Reserved slots never reach
     // it — they exist before anyone can install this — so wire it before the
     // first acquire(): it is where the caller registers the slot's proxy route.
@@ -168,16 +195,15 @@ public:
     // like every other scoping rule here.
     bool streamOf(int index, const QString& sessionToken) const;
 
-    // The owner stream a request from @p sessionToken is about, among the
-    // first @p ownerSlots: its own live slot on @p wantedHost (on any host when
+    // The direct stream a request from @p sessionToken is about, skipping
+    // reserved players: its own live slot on @p wantedHost (on any host when
     // that is empty), else — so a page that names no host keeps its answer —
     // the first live slot on @p wantedHost, or on any host. -1 when none
     // streams there. Slots with no host never count.
     int ownerSlotFor(const QString& sessionToken, const QString& wantedHost, int ownerSlots) const;
 
-    // Whether another device holds a live slot on @p hostUuid among the first
-    // @p ownerSlots: one whose stream is not @p sessionToken's, or whose device
-    // (@p clientUniqueId) is another. Either side empty counts as the same.
+    // Whether a different direct viewer is on this host, including extra
+    // slots. A pending launch also keeps a host-wide quit from going through.
     bool hostHeldByAnother(const QString& hostUuid, const QString& sessionToken,
                            const QString& clientUniqueId, int ownerSlots) const;
 

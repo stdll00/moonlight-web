@@ -175,6 +175,13 @@ void run_app_settings_tests()
     CHECK_EQ(s.gamingMode(), true);
     s.setShowPerformanceStats(true);
     CHECK_EQ(s.showPerformanceStats(), true);
+    CHECK(s.allowMultipleDevices());
+    s.setAllowMultipleDevices(false);
+    CHECK(!s.allowMultipleDevices());
+    CHECK_EQ(s.readAll().value("allow_multiple_devices").toBool(true), false);
+    s.setAllowMultipleDevices(true);
+    CHECK(s.allowMultipleDevices());
+
     CHECK_EQ(s.packetMarking(), true); // marked unless the admin unticks it
     s.setPacketMarking(false);
     CHECK_EQ(s.packetMarking(), false);

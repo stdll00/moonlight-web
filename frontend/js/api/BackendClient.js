@@ -593,15 +593,22 @@ export class BackendClient {
     /**
      * What a closing page sends to end its streams on @p hostId, one body per
      * beacon: each stream's ticket on its own slot. Without a ticket — the host
-     * asked for none, or one did not come — the bare Stop it always sent.
+     * asked for none, or one did not come — still name this view's own slot.
      * @returns {object[]}
      */
-    static quitBeaconBodies(hostId) {
+    static quitBeaconBodies(hostId, activeSlot = 0) {
         const bodies = [];
         for (const entry of this._quitTickets.values())
             if (entry.hostId === hostId && entry.ticket)
                 bodies.push({ session_slot: entry.slot, quit_ticket: entry.ticket });
-        return bodies.length ? bodies : [{}];
+        return bodies.length
+            ? bodies
+            : [
+                  {
+                      session_slot: activeSlot,
+                      client_uniqueid: this.clientUniqueIdForSlot(activeSlot),
+                  },
+              ];
     }
 
     static async launchApp(hostId, appId, streamingSettings = {}) {

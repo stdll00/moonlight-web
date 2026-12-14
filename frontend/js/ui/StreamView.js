@@ -2253,7 +2253,7 @@ export class StreamView {
             }
             // The owner's: each stream's own quit ticket, signed as it started,
             // since a closing page cannot wait for the host's challenge.
-            for (const body of BackendClient.quitBeaconBodies(this.host.uuid))
+            for (const body of BackendClient.quitBeaconBodies(this.host.uuid, this._sessionSlot))
                 navigator.sendBeacon(
                     `/api/hosts/${this.host.uuid}/quit`,
                     new Blob([JSON.stringify(body)], { type: 'application/json' }),

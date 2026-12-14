@@ -1269,6 +1269,19 @@ bool AppSettings::latencyFlagEnabled() const
     return obj.value("latency_flag_enabled").toBool(false);
 }
 
+bool AppSettings::allowMultipleDevices() const
+{
+    const QJsonValue value = readAll().value("allow_multiple_devices");
+    return value.isUndefined() || value.toBool(false);
+}
+
+void AppSettings::setAllowMultipleDevices(bool enabled)
+{
+    QJsonObject obj = readAll();
+    obj["allow_multiple_devices"] = enabled;
+    writeAll(obj);
+}
+
 bool AppSettings::packetMarking() const
 {
     QJsonObject obj = readAll();

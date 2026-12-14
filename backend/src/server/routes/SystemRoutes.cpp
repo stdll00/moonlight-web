@@ -1098,6 +1098,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         // while, and for how many hours (issue #42, AuthManager::mayLetInShortly).
         obj["lan_http_short_approval"] = appSettings.lanHttpShortApproval();
         obj["lan_http_short_hours"] = appSettings.lanHttpShortHours();
+        obj["allow_multiple_devices"] = appSettings.allowMultipleDevices();
         // Whether the stream's packets ask the Wi-Fi for its video queue.
         obj["packet_marking"] = appSettings.packetMarking();
         // Whether the other displays go off while a stream runs on the virtual
@@ -1233,6 +1234,9 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         bool hadChange = false;
         QJsonObject obj;
 
+        if (body.contains("allow_multiple_devices") && !body["allow_multiple_devices"].isBool())
+            return HttpResponse::error(400, "allow_multiple_devices must be true or false");
+
         // ── The two boxes of admin > Internet: checked before anything is
         // written (RouterSwitchesWrite.h), written last (below): a value that
         // is not a boolean refuses the whole body.
@@ -1290,6 +1294,15 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             appSettings.setLanHttpShortApproval(enabled);
             obj["lan_http_short_approval"] = enabled;
             if (!enabled) authManager.endShortLanHttpSessions();
+            hadChange = true;
+        }
+
+        if (body.contains("allow_multiple_devices")) {
+            const bool enabled = body["allow_multiple_devices"].toBool();
+            appSettings.setAllowMultipleDevices(enabled);
+            if (appSettings.allowMultipleDevices() != enabled)
+                return HttpResponse::error(500, "Could not save allow_multiple_devices");
+            obj["allow_multiple_devices"] = enabled;
             hadChange = true;
         }
 

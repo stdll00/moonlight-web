@@ -775,6 +775,8 @@
         "streamNotificationsDesc": "A desktop notification when a viewer starts or stops streaming this machine through the MoonlightWeb host. The tray icon always shows the current count.",
         "streamNotificationsOn": "Streaming notifications enabled",
         "streamNotificationsOff": "Streaming notifications disabled",
+        "multipleDevices": "Allow multiple devices to stream the same PC",
+        "multipleDevicesDesc": "Paired devices share the desktop and controls. Turn this off to block new direct connections while another device is streaming. Existing streams stay connected.",
         "packetMarking": "Give the stream priority on the network",
         "packetMarkingDesc": "The stream's packets ask the Wi-Fi to send them ahead of the house's other traffic, for the steadiest, smoothest picture. If other devices on your network struggle while a stream runs (a video call, a download), untick this: the stream steps back to the same rank as everyone else, at the cost of a picture that can turn less steady or less smooth when many devices load the network. Applies from the next stream.",
         "packetMarkingOn": "The next stream will have priority on the network",

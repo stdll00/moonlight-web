@@ -10,7 +10,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 vi.mock('../js/api/BackendClient.js', () => ({
-    BackendClient: { getGamepadDriver: vi.fn(async () => ({})) },
+    BackendClient: {
+        getGamepadDriver: vi.fn(async () => ({})),
+        saveAdminSettings: vi.fn(),
+        getAdminSettings: vi.fn(),
+    },
 }));
 vi.mock('../js/ui/Toast.js', () => ({
     Toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
@@ -28,6 +32,7 @@ vi.mock('../js/ui/viewMode.js', async (importOriginal) => {
     };
 });
 
+import { BackendClient } from '../js/api/BackendClient.js';
 import { AdminView } from '../js/ui/AdminView.js';
 
 describe('AdminView: Simple and Advanced', () => {
@@ -72,6 +77,34 @@ describe('AdminView: Simple and Advanced', () => {
         view.render();
         expect(q('.admin-view').classList.contains('mw-simple')).toBe(true);
         expect(q('.admin-header .view-mode-switch').nextElementSibling.id).toBe('btn-admin-close');
+    });
+
+    it('allows concurrent devices by default and saves changes in Simple mode', async () => {
+        view.render();
+        view.bindEvents();
+        const box = q('#chk-multiple-devices');
+        expect(hidden(box)).toBe(false);
+        expect(box.checked).toBe(true);
+        BackendClient.saveAdminSettings.mockResolvedValueOnce({ allow_multiple_devices: false });
+        box.click();
+        expect(BackendClient.saveAdminSettings).toHaveBeenCalledWith({
+            allow_multiple_devices: false,
+        });
+        await vi.waitFor(() => expect(box.disabled).toBe(false));
+        expect(view._allowMultipleDevices).toBe(false);
+    });
+
+    it('keeps a saved device limit when the server refuses a change', async () => {
+        BackendClient.getAdminSettings.mockResolvedValueOnce({ allow_multiple_devices: false });
+        await view._loadState();
+        view.render();
+        view.bindEvents();
+        const box = q('#chk-multiple-devices');
+        expect(box.checked).toBe(false);
+        BackendClient.saveAdminSettings.mockRejectedValueOnce(new Error('forbidden'));
+        box.click();
+        await vi.waitFor(() => expect(box.checked).toBe(false));
+        expect(box.disabled).toBe(false);
     });
 
     it('hides the advanced rows in Simple', () => {

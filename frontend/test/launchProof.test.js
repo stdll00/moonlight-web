@@ -185,8 +185,13 @@ describe('what this page sends', () => {
             start: { status: 'streaming', slot: 1, stream_id: 'stream-A' },
             'quit-ticket': { required: true, nonce: 'dGlja2V0', host_id: 'host-id' },
         });
-        // Nothing to send yet: the bare Stop it always sent.
-        expect(BackendClient.quitBeaconBodies('h1')).toEqual([{}]);
+        // Without a ticket, a closing page still names its own slot.
+        expect(BackendClient.quitBeaconBodies('h1', 6)).toEqual([
+            { session_slot: 6, client_uniqueid: BackendClient.clientUniqueId() },
+        ]);
+        expect(BackendClient.quitBeaconBodies('h1')).toEqual([
+            { session_slot: 0, client_uniqueid: BackendClient.clientUniqueId() },
+        ]);
         await BackendClient.launchApp('h1', 42, { standby: true, session_slot: 1 });
         await vi.waitFor(() =>
             expect(BackendClient.quitBeaconBodies('h1')).toEqual([
@@ -207,10 +212,14 @@ describe('what this page sends', () => {
             ['h1', '1', 'stream-A'],
         );
         // Another host's streams are not this one's to end.
-        expect(BackendClient.quitBeaconBodies('h2')).toEqual([{}]);
+        expect(BackendClient.quitBeaconBodies('h2')).toEqual([
+            { session_slot: 0, client_uniqueid: BackendClient.clientUniqueId() },
+        ]);
         // A Stop of its own spends it.
         await BackendClient.quitApp('h1', { session_slot: 1 });
-        expect(BackendClient.quitBeaconBodies('h1')).toEqual([{}]);
+        expect(BackendClient.quitBeaconBodies('h1')).toEqual([
+            { session_slot: 0, client_uniqueid: BackendClient.clientUniqueId() },
+        ]);
     });
 
     it('keeps no ticket a later launch on that slot replaced, and none it was refused', async () => {
@@ -248,7 +257,9 @@ describe('what this page sends', () => {
         });
         await BackendClient.launchApp('h1', 1, {});
         await new Promise((resolve) => setTimeout(resolve, 0));
-        expect(BackendClient.quitBeaconBodies('h1')).toEqual([{}]);
+        expect(BackendClient.quitBeaconBodies('h1')).toEqual([
+            { session_slot: 0, client_uniqueid: BackendClient.clientUniqueId() },
+        ]);
     });
 
     it('says a refused Stop to the page, and still fails it', async () => {

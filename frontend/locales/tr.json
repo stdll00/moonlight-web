@@ -775,6 +775,8 @@
         "streamNotificationsDesc": "Bir izleyici MoonlightWeb ana bilgisayarı üzerinden bu makineyi yayınlamaya başladığında veya durdurduğunda masaüstü bildirimi. Sistem tepsisi simgesi her zaman güncel sayıyı gösterir.",
         "streamNotificationsOn": "Yayın bildirimleri etkinleştirildi",
         "streamNotificationsOff": "Yayın bildirimleri devre dışı bırakıldı",
+        "multipleDevices": "Aynı bilgisayara birden fazla cihazın aynı anda bağlanmasına izin ver",
+        "multipleDevicesDesc": "Eşleştirilmiş cihazlar masaüstünü ve denetimleri paylaşır. Başka bir cihaz yayın alırken yeni doğrudan bağlantıları engellemek için bu seçeneği kapatın. Mevcut bağlantılar devam eder.",
         "packetMarking": "Yayına ağda öncelik ver",
         "packetMarkingDesc": "Yayının paketleri, Wi-Fi'den bunları evin diğer trafiğinden önce göndermesini ister; bu da en istikrarlı, en akıcı görüntüyü sağlar. Bir yayın sürerken ağınızdaki diğer cihazlar zorlanıyorsa (bir görüntülü görüşme, bir indirme), bunun işaretini kaldırın: yayın herkesle aynı sıraya geriler, ancak birçok cihaz ağı yüklediğinde görüntü daha az istikrarlı veya daha az akıcı olabilir. Bir sonraki yayından itibaren geçerlidir.",
         "packetMarkingOn": "Bir sonraki yayın ağda öncelikli olacak",
