@@ -49,6 +49,81 @@ describe('GamepadManager', () => {
         vi.unstubAllGlobals();
     });
 
+    describe('idle discovery', () => {
+        let gm;
+        let send;
+        beforeEach(() => {
+            vi.useFakeTimers({
+                toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+            });
+            send = vi.fn();
+            gm = new GamepadManager(send);
+        });
+        afterEach(() => {
+            gm.stop();
+            vi.restoreAllMocks();
+            vi.useRealTimers();
+        });
+
+        it('checks empty slots twice a second and cancels discovery on stop', () => {
+            const read = vi.spyOn(navigator, 'getGamepads').mockReturnValue([null, null]);
+            gm.start();
+            expect(read).toHaveBeenCalledTimes(1);
+            vi.advanceTimersByTime(1000);
+            expect(read).toHaveBeenCalledTimes(3);
+            expect(rafCb).toBeNull();
+            gm.stop();
+            expect(vi.getTimerCount()).toBe(0);
+        });
+
+        it('sends the first press on connect and resumes fast reads without an idle timer', () => {
+            gm.start();
+            const pad = fakePad({ buttons: [1] });
+            setPads([pad]);
+            const event = new window.Event('gamepadconnected');
+            event.gamepad = pad;
+            window.dispatchEvent(event);
+            expect(send).toHaveBeenCalledWith(
+                expect.objectContaining({ type: 'gamepad', buttons: 0x1000 }),
+            );
+            expect(rafCb).toBeTypeOf('function');
+            expect(vi.getTimerCount()).toBe(1);
+            pad.buttons[0].pressed = false;
+            vi.advanceTimersByTime(4);
+            expect(send).toHaveBeenLastCalledWith(
+                expect.objectContaining({ type: 'gamepad', buttons: 0 }),
+            );
+        });
+
+        it('returns to idle after losing the last pad without a disconnect event', () => {
+            setPads([fakePad()]);
+            gm.start();
+            setPads([]);
+            const read = vi.spyOn(navigator, 'getGamepads');
+            rafCb();
+            expect(send).toHaveBeenLastCalledWith(
+                expect.objectContaining({ type: 'gamepaddisconnect' }),
+            );
+            read.mockClear();
+            vi.advanceTimersByTime(1000);
+            expect(read).toHaveBeenCalledTimes(2);
+        });
+
+        it('discovers pads without a connect event and wakes on visibility changes', () => {
+            const visibility = vi.spyOn(document, 'visibilityState', 'get');
+            gm.start();
+            setPads([fakePad()]);
+            vi.advanceTimersByTime(500);
+            expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'gamepadconnect' }));
+            visibility.mockReturnValue('hidden');
+            document.dispatchEvent(new Event('visibilitychange'));
+            expect(vi.getTimerCount()).toBe(0);
+            visibility.mockReturnValue('visible');
+            document.dispatchEvent(new Event('visibilitychange'));
+            expect(vi.getTimerCount()).toBe(1);
+        });
+    });
+
     it('does nothing on start when the Gamepad API is unavailable', () => {
         Object.defineProperty(navigator, 'getGamepads', { value: undefined, configurable: true });
         const send = vi.fn();
@@ -601,6 +676,23 @@ describe('GamepadManager and a TV remote seen as a pad', () => {
         gm.stop();
         // Stopping lets go of it on the host.
         expect(onRemoteKey).toHaveBeenLastCalledWith('right', false, false);
+    });
+
+    it('releases an arrow if a remote disconnects before its first frame', () => {
+        const onRemoteKey = vi.fn();
+        const gm = new GamepadManager(vi.fn(), { onRemoteKey });
+        gm.start();
+        const pad = remote([12]);
+        for (const type of ['gamepadconnected', 'gamepaddisconnected']) {
+            const event = new window.Event(type);
+            event.gamepad = pad;
+            window.dispatchEvent(event);
+        }
+        expect(onRemoteKey.mock.calls).toEqual([
+            ['up', true, false],
+            ['up', false, false],
+        ]);
+        gm.stop();
     });
 
     it('lets go of a held arrow when paused', () => {

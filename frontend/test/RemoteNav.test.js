@@ -258,6 +258,48 @@ describe('RemoteNav on a page', () => {
         expect(document.activeElement).toBe(a);
     });
 
+    it('stops idle stream polling and resumes only for a menu or the app list', async () => {
+        vi.useFakeTimers();
+        const read = vi.fn(() => []);
+        Object.defineProperty(navigator, 'getGamepads', { value: read, configurable: true });
+        localStorage.setItem('mw_remote_nav', 'on');
+        try {
+            init();
+            await vi.advanceTimersByTimeAsync(100);
+            expect(read).toHaveBeenCalledTimes(2);
+            document.body.classList.add('streaming-active');
+            await vi.advanceTimersByTimeAsync(35);
+            read.mockClear();
+            const scan = vi.spyOn(document, 'querySelectorAll');
+            const storage = vi.spyOn(Storage.prototype, 'getItem');
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(read).not.toHaveBeenCalled();
+            expect(scan).not.toHaveBeenCalled();
+            expect(storage).not.toHaveBeenCalledWith('mw_remote_nav');
+            expect(vi.getTimerCount()).toBe(0);
+
+            const menu = place(document.createElement('div'), 0, 0, 300, 200);
+            menu.className = 'stream-remote-menu';
+            const action = button('resume', 0, 0, 100, 60, menu);
+            document.body.appendChild(menu);
+            await vi.advanceTimersByTimeAsync(125);
+            expect(document.activeElement).toBe(action);
+            expect(read).toHaveBeenCalledTimes(2);
+            menu.remove();
+            await vi.advanceTimersByTimeAsync(200);
+            expect(read).toHaveBeenCalledTimes(2);
+            document.body.classList.remove('streaming-active');
+            await vi.advanceTimersByTimeAsync(125);
+            expect(read).toHaveBeenCalledTimes(4);
+        } finally {
+            _resetForTest();
+            localStorage.removeItem('mw_remote_nav');
+            delete navigator.getGamepads;
+            vi.restoreAllMocks();
+            vi.useRealTimers();
+        }
+    });
+
     it("moves with a pad's direction pad and clicks with A", () => {
         _setActiveForTest(true);
         init();

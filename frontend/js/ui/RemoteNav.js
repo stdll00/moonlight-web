@@ -519,8 +519,12 @@ function onFocusIn(e) {
 /** The page changed: follow the layers, and put back a focus a rebuild took. */
 function settle() {
     state.restoreQueued = false;
-    if (!isActive()) return;
+    if (!state.started || !isActive()) {
+        setPadPolling(false);
+        return;
+    }
     const layer = topLayer();
+    setPadPolling(!document.hidden && (!streaming() || !!layer));
     if (layer && layer !== state.layer) {
         // A dialog or a menu opened: its main action takes the focus.
         const prev = /** @type {Element|null} */ (document.activeElement);
@@ -655,16 +659,31 @@ export function back() {
     }
 }
 
+// Reuse the layer and stream transitions observed for focus restoration.
+// A closed stream menu needs neither a timer nor repeated layout queries.
+function setPadPolling(enabled) {
+    if (enabled) {
+        if (state.pollTimer === null) state.pollTimer = setInterval(pollPads, PAD_POLL_MS);
+    } else {
+        if (state.pollTimer !== null) clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        state.pads.clear();
+    }
+}
+
+function onVisibilityChange() {
+    if (document.hidden) setPadPolling(false);
+    else queueSettle();
+}
+
 /**
  * Read the pads: the direction pad moves, A clicks, B is Escape. Outside a
  * stream, or over the stream's menu (GamepadManager is paused then).
  */
 function pollPads() {
-    if (!isActive() || document.hidden) return;
-    if (streaming() && !topLayer()) {
-        state.pads.clear();
-        return;
-    }
+    if (state.pollTimer === null || document.hidden) return;
+    // A menu may have just closed, before the next settle().
+    if (streaming() && (!state.layer?.isConnected || state.layer.hasAttribute('hidden'))) return;
     let pads;
     try {
         pads = navigator.getGamepads ? navigator.getGamepads() : [];
@@ -737,6 +756,7 @@ export function init() {
     window.addEventListener('keydown', onSteeringKey, true);
     window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     document.addEventListener('focusin', onFocusIn, true);
     document.addEventListener('focusout', onFocusOut, true);
     // Elements coming and going, and menus shown through `hidden`. Classes
@@ -755,7 +775,7 @@ export function init() {
         // The thicker focus ring and the lifted card (base.css), and the
         // document as the page's scroller (layout.css).
         document.documentElement.classList.add('remote-nav');
-        state.pollTimer = setInterval(pollPads, PAD_POLL_MS);
+        settle();
         measureHeader();
     }
     exposeDebug();
@@ -790,12 +810,13 @@ export function _resetForTest() {
     state.bodyObserver = null;
     if (state.headerObserver) state.headerObserver.disconnect();
     state.headerObserver = null;
-    if (state.pollTimer) clearInterval(state.pollTimer);
+    setPadPolling(false);
     if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', onKeyDown, true);
         window.removeEventListener('keydown', onSteeringKey, true);
         window.removeEventListener('keyup', onKeyUp, true);
         window.removeEventListener('pointerdown', onPointerDown, true);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
         document.removeEventListener('focusin', onFocusIn, true);
         document.removeEventListener('focusout', onFocusOut, true);
         document.documentElement.classList.remove('remote-nav', 'nav-pointer');
@@ -808,8 +829,6 @@ export function _resetForTest() {
     state.opener = null;
     state.observer = null;
     state.restoreQueued = false;
-    state.pollTimer = null;
-    state.pads.clear();
     state.log.length = 0;
 }
 

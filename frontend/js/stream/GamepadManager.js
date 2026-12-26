@@ -21,8 +21,8 @@
  * The Gamepad API exposes "standard mapping" controllers (Xbox, PlayStation,
  * most modern pads) with a fixed layout that maps 1:1 to Limelight's button
  * flags and axes. A pad is never an event — not even its buttons, unlike a key
- * or a click: it is seen when it is read. The frame loop finds the pads; once
- * one is forwarded it is also read every POLL_MS, the rate Chrome samples pads
+ * or a click: it is seen when it is read. A connect event wakes the frame
+ * loop. A forwarded pad is also read every POLL_MS, the rate Chrome samples pads
  * at. A snapshot goes over the input transport only when it changes
  * (anti-spam).
  *
@@ -173,9 +173,11 @@ const MENU_CHORD = [8, 9, 4, 5];
  * still sends nothing (see REEMIT_MS for the one exception).
  *
  * Armed only while a pad is forwarded, the page is visible and the stream not
- * paused (_armPoll); the frame loop alone keeps looking for pads otherwise.
+ * paused (_armPoll).
  */
 const POLL_MS = 4;
+// Some browsers expose a controller without firing gamepadconnected.
+const DISCOVERY_MS = 500;
 
 /**
  * Whether a snapshot is away from rest (button, trigger or stick). The
@@ -268,6 +270,7 @@ export class GamepadManager {
         // Single mode: the pad preferred before the on-screen controller was.
         this._keyBeforeVirtual = null;
         this._rafId = null;
+        this._discoveryTimer = null;
         // The POLL_MS reader, while armed (_armPoll).
         this._pollTimer = null;
         this._probe = options.probe || null;
@@ -281,11 +284,15 @@ export class GamepadManager {
         // Browser index → { strong, weak, since, timer } for a vibration being held.
         this._rumble = new Map();
         this._onConnect = (e) => this._handleConnect(e.gamepad);
-        this._onDisconnect = (e) => this._handleDisconnect(e.gamepad);
+        this._onDisconnect = (e) => {
+            if (e.gamepad) this._handleDisconnect(e.gamepad.index);
+        };
         this._onMappingsChanged = () => this.refreshMappings();
-        // A hidden page stops the frame loop and the reads with it, as it
-        // always did; StreamView repeats every pad on the way back (resendAll).
-        this._onVisibility = () => this._armPoll();
+        this._onVisibility = () => {
+            this._armPoll();
+            if (document.visibilityState === 'hidden') this._cancelLoop();
+            else if (this._rafId === null && this._discoveryTimer === null) this._loop();
+        };
     }
 
     start() {
@@ -309,8 +316,7 @@ export class GamepadManager {
         window.removeEventListener('gamepaddisconnected', this._onDisconnect);
         window.removeEventListener(CHANGED_EVENT, this._onMappingsChanged);
         document.removeEventListener('visibilitychange', this._onVisibility);
-        if (this._rafId !== null) cancelAnimationFrame(this._rafId);
-        this._rafId = null;
+        this._cancelLoop();
         this._armPoll();
         this._releaseRemotes();
         this._chordDown.clear();
@@ -406,6 +412,7 @@ export class GamepadManager {
             this.setPreferredPad(padKey(pad));
         }
         if (this._wanted) this.start();
+        this._wakeLoop();
         this.pokeVirtual();
     }
 
@@ -496,8 +503,7 @@ export class GamepadManager {
     /**
      * Arm the POLL_MS reader while a pad is forwarded, the page is visible and
      * the stream is not paused — disarm it as soon as one of the three fails.
-     * Called wherever one of them changes. With nothing to forward, the frame
-     * loop alone keeps watching for pads. An on-screen controller alone does not
+     * Called wherever one of them changes. An on-screen controller alone does not
      * arm it: it says when it changes (pokeVirtual), and on a phone 250 reads a
      * second would be battery spent on nothing.
      */
@@ -650,8 +656,14 @@ export class GamepadManager {
     }
 
     _handleConnect(gp) {
-        if (!gp || isTvRemotePad(gp)) return;
-        this._consider(gp);
+        if (!gp || document.visibilityState === 'hidden') return;
+        this._wakeLoop();
+        // The press that exposed the controller may be over by the next frame.
+        if (isTvRemotePad(gp)) {
+            if (!this._paused) this._readRemote(gp);
+        } else {
+            this._readPad(gp);
+        }
     }
 
     /**
@@ -689,12 +701,16 @@ export class GamepadManager {
 
     /** Let go of every arrow a remote holds (pause, stop): the host must not keep one down. */
     _releaseRemotes() {
-        for (const held of this._remotes.values()) {
-            for (const i of held.keys()) {
-                if (this._onRemoteKey) this._onRemoteKey(REMOTE_DIRS[i], false, false);
-            }
-            held.clear();
+        for (const index of this._remotes.keys()) this._releaseRemote(index);
+    }
+
+    _releaseRemote(index) {
+        const held = this._remotes.get(index);
+        if (!held) return;
+        for (const i of held.keys()) {
+            if (this._onRemoteKey) this._onRemoteKey(REMOTE_DIRS[i], false, false);
         }
+        this._remotes.delete(index);
     }
 
     /** Select + Start + LB + RB on a forwarded pad: tell once per press. */
@@ -709,20 +725,50 @@ export class GamepadManager {
         }
     }
 
-    _handleDisconnect(gp) {
-        if (!gp) return;
+    _handleDisconnect(index) {
+        this._releaseRemote(index);
+        this._chordDown.delete(index);
         // Unplugged and plugged back in still the wrong mode deserves the
         // message again; the same index may also be a different pad by then.
-        this._ignored.delete(gp.index);
-        this._announced.delete(gp.index);
-        this._resolved.delete(gp.index);
-        this._release(gp.index);
+        this._ignored.delete(index);
+        this._announced.delete(index);
+        this._resolved.delete(index);
+        this._release(index);
+    }
+
+    _cancelLoop() {
+        if (this._rafId !== null) cancelAnimationFrame(this._rafId);
+        if (this._discoveryTimer !== null) clearTimeout(this._discoveryTimer);
+        this._rafId = this._discoveryTimer = null;
+    }
+
+    _wakeLoop() {
+        if (this._discoveryTimer === null) return;
+        clearTimeout(this._discoveryTimer);
+        this._discoveryTimer = null;
+        this._rafId = requestAnimationFrame(() => this._loop());
     }
 
     _loop() {
+        this._rafId = this._discoveryTimer = null;
+        if (!this._running || document.visibilityState === 'hidden') return;
+        const found = this._poll();
+        // A missed disconnect (e.g. while hidden) must not leave the 4 ms
+        // reader running or a remote arrow held after the last device goes.
+        if (!found) {
+            for (const index of this._pads.keys()) {
+                if (index !== this._virtual?.index) this._handleDisconnect(index);
+            }
+            this._releaseRemotes();
+        }
         if (!this._running) return;
-        this._poll();
-        this._rafId = requestAnimationFrame(() => this._loop());
+        // Remotes need frame-rate arrow reads. Held touch controls also use
+        // this loop to repeat their state for the host watchdog.
+        if (found || this._virtual) {
+            this._rafId = requestAnimationFrame(() => this._loop());
+        } else {
+            this._discoveryTimer = setTimeout(() => this._loop(), DISCOVERY_MS);
+        }
     }
 
     /**
@@ -731,8 +777,10 @@ export class GamepadManager {
      */
     _poll() {
         const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+        let found = false;
         for (const gp of pads) {
-            if (!gp) continue;
+            if (!gp || gp.connected === false) continue;
+            found = true;
             // A TV remote: its arrows as keys, and never a pad on the host.
             if (isTvRemotePad(gp)) {
                 if (!this._paused) this._readRemote(gp);
@@ -742,6 +790,7 @@ export class GamepadManager {
         }
         if (this._virtual) this._readPad(this._virtual);
         if (this._probe) this._noteRead();
+        return found;
     }
 
     /** One read of one pad, sent to the host if it has anything to say. */

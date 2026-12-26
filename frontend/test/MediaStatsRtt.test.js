@@ -57,3 +57,69 @@ describe('WebRTC media RTT', () => {
         expect(view._mediaNetStats.addSample).not.toHaveBeenCalled();
     });
 });
+
+describe('WebRTC shared media stats', () => {
+    afterEach(() => vi.useRealTimers());
+
+    function receiver() {
+        vi.useFakeTimers();
+        const report = new Map([
+            ['audio', { type: 'inbound-rtp', kind: 'audio' }],
+            ['video', { type: 'inbound-rtp', kind: 'video', frameWidth: 1280, frameHeight: 720 }],
+        ]);
+        const getStats = vi.fn().mockResolvedValue(report);
+        const view = Object.assign(Object.create(StreamView.prototype), {
+            webrtc: { pc: { getStats }, send: vi.fn() },
+            _audioStats: { sample: vi.fn(() => ({ bufferMs: 12 })) },
+            _jitterController: { reset: vi.fn() },
+            _stopLinkReporting: vi.fn(),
+            _stopRefreshWatch: vi.fn(),
+            _stopScreenWatch: vi.fn(),
+        });
+        return { view, getStats, report };
+    }
+
+    it('updates audio and video from one report per second even if video arrives late', async () => {
+        const { view, getStats, report } = receiver();
+        const video = report.get('video');
+        report.delete('video');
+        view._startMediaStatsPolling();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(view._audioJbMs).toBe(12);
+        report.set('video', video);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(view._resolution).toBe('1280×720');
+        expect(view._audioStats.sample).toHaveBeenCalledTimes(2);
+        expect(getStats).toHaveBeenCalledTimes(2);
+    });
+
+    it('leaves DataChannel video counters alone while measuring RTP audio', async () => {
+        const { view } = receiver();
+        view._startMediaStatsPolling(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(view._audioJbMs).toBe(12);
+        expect(view._resolution).toBeUndefined();
+        expect(view._jitterController.reset).not.toHaveBeenCalled();
+    });
+
+    it('avoids overlapping requests and discards late results after restarting', async () => {
+        const { view, getStats, report } = receiver();
+        let resolve;
+        getStats.mockReturnValueOnce(
+            new Promise((done) => {
+                resolve = done;
+            }),
+        );
+        view._startMediaStatsPolling();
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(getStats).toHaveBeenCalledTimes(1);
+        view._stopMediaStatsPolling();
+        view._startMediaStatsPolling();
+        resolve(report);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(view._audioStats.sample).not.toHaveBeenCalled();
+        expect(view._resolution).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(view._audioStats.sample).toHaveBeenCalledTimes(1);
+    });
+});

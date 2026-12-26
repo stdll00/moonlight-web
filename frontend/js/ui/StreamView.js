@@ -1852,7 +1852,6 @@ export class StreamView {
         // both cumulative) and shown in the latency breakdown — never added to
         // the video total, the two paths are independent by design (no video
         // frame ever waits for audio).
-        this._audioStatsTimer = null;
         this._audioJbMs = -1;
         this._audioJbAt = 0;
         // The rest of what NetEq does with the sound — its floor, the arrival
@@ -6374,8 +6373,8 @@ export class StreamView {
             // Its picture may have come first: now it has a manager to plug into.
             if (this._firstFrameRendered) this._mountTouchPad();
 
-            // The audio track's playout buffer, on either WebRTC transport.
-            this._startAudioStatsPolling();
+            // Both transports use RTP audio. Only native media needs RTP video stats.
+            this._startMediaStatsPolling(this._transport === 'webrtc-media');
             // What this receiver sees of the link, for the native host's rate
             // governor (DataChannel transport; the media transport reports its
             // RTP counters through clientstats instead).
@@ -6414,9 +6413,6 @@ export class StreamView {
                         onMediaLive();
                     }
                 }
-                // Native RTP stats: poll getStats() for fps/bitrate/latency,
-                // since these frames never reach the WebCodecs pipeline.
-                this._startMediaStatsPolling();
             } else {
                 // DataChannel mode: set up WebCodecs decoder (main thread) OR
                 // hand decode+render to the OffscreenCanvas worker (opt-in).
@@ -6593,23 +6589,20 @@ export class StreamView {
         this.webrtc.connect();
     }
 
-    // ── webrtc-media native stats polling (getStats) ──────────────────────
-
     /**
-     * Poll RTCPeerConnection.getStats() every second to derive fps, bitrate,
-     * resolution and an end-to-end-ish latency for the native RTP media track.
-     * These cannot come from the WebCodecs counters (frames bypass the decoder).
+     * Share one getStats() report per second between the audio sampler and
+     * native video. DataChannel video uses the WebCodecs counters instead.
      */
-    _startMediaStatsPolling() {
+    _startMediaStatsPolling(nativeVideo = true) {
         if (this._mediaStatsTimer) return;
         const pc = this.webrtc && this.webrtc.pc;
         if (!pc || typeof pc.getStats !== 'function') return;
 
         // Reset adaptive jitter-buffer controller state for this session.
-        this._jitterController.reset();
+        if (nativeVideo) this._jitterController.reset();
 
         let polling = false;
-        this._mediaStatsTimer = setInterval(async () => {
+        const timer = setInterval(async () => {
             if (polling || this._quitting || this._linkLossHandedOff) return;
             const peer = this.webrtc && this.webrtc.pc;
             if (!peer || typeof peer.getStats !== 'function') return;
@@ -6620,9 +6613,11 @@ export class StreamView {
                     this._quitting ||
                     this._linkLossHandedOff ||
                     this.webrtc?.pc !== peer ||
-                    !this._mediaStatsTimer
+                    this._mediaStatsTimer !== timer
                 )
                     return;
+                if (this._audioStats) this._sampleAudioStats(report, peer);
+                if (!nativeVideo) return;
                 /** @type {RTCInboundRtpStreamStats|null} */
                 let inbound = null;
                 report.forEach((s) => {
@@ -6816,11 +6811,12 @@ export class StreamView {
                 this._lastDecodedForLatency = decFrames;
             } catch (e) {
                 // getStats can throw transiently during teardown — ignore
-                this._decodeStallTicks = 0;
+                if (nativeVideo && this._mediaStatsTimer === timer) this._decodeStallTicks = 0;
             } finally {
                 polling = false;
             }
         }, 1000);
+        this._mediaStatsTimer = timer;
     }
 
     _stopMediaStatsPolling() {
@@ -6828,7 +6824,6 @@ export class StreamView {
             clearInterval(this._mediaStatsTimer);
             this._mediaStatsTimer = null;
         }
-        this._stopAudioStatsPolling();
         this._stopLinkReporting();
         this._stopRefreshWatch();
         this._stopScreenWatch();
@@ -7122,38 +7117,22 @@ export class StreamView {
      * in the latency breakdown; nothing acts on it — the native host paces its
      * audio to the RTP clock and the browser's NetEq sizes this on its own.
      */
-    _startAudioStatsPolling() {
-        if (this._audioStatsTimer) return;
-        const pc = this.webrtc && this.webrtc.pc;
-        if (!pc || typeof pc.getStats !== 'function') return;
-        this._audioStatsTimer = setInterval(async () => {
-            if (this._quitting) return;
-            const peer = this.webrtc && this.webrtc.pc;
-            if (!peer || typeof peer.getStats !== 'function') return;
-            try {
-                const report = await peer.getStats();
-                // The stream's sound only, never an audio-road track (POC Ultra).
-                const inbound = findStreamAudioInbound(report, peer);
-                if (!inbound) return;
-                const row = this._audioStats.sample(
-                    inbound,
-                    performance.now(),
-                    findAudioPlayout(report, inbound),
-                );
-                if (row && row.bufferMs >= 0) {
-                    this._audioJbMs = row.bufferMs;
-                    this._audioJbAt = performance.now();
-                }
-            } catch (e) {
-                // getStats can throw transiently during teardown — ignore
+    _sampleAudioStats(report, peer) {
+        try {
+            // The stream's sound only, never an audio-road track (POC Ultra).
+            const inbound = findStreamAudioInbound(report, peer);
+            if (!inbound) return;
+            const row = this._audioStats.sample(
+                inbound,
+                performance.now(),
+                findAudioPlayout(report, inbound),
+            );
+            if (row && row.bufferMs >= 0) {
+                this._audioJbMs = row.bufferMs;
+                this._audioJbAt = performance.now();
             }
-        }, 1000);
-    }
-
-    _stopAudioStatsPolling() {
-        if (this._audioStatsTimer) {
-            clearInterval(this._audioStatsTimer);
-            this._audioStatsTimer = null;
+        } catch {
+            // A missing or malformed audio stat must not interrupt video recovery.
         }
     }
 
