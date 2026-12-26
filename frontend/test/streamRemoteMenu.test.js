@@ -211,7 +211,7 @@ describe('a TV remote in a stream', () => {
         expect(buttons()).toHaveLength(0);
         v._mouseAllowed = true;
         P._openStreamPanel.call(v, 'keys');
-        expect(buttons()).toHaveLength(16);
+        expect(buttons()).toHaveLength(17);
         press('Alt');
         press('Alt');
         press('Ctrl');
@@ -241,6 +241,31 @@ describe('a TV remote in a stream', () => {
             ['keyup', 27],
         ]);
         expect(v._heldPhysKeys.size).toBe(0);
+    });
+
+    it('sends a standalone Windows key from a Mac without injecting Ctrl or leaving Win down', () => {
+        const v = view({
+            _rootEl: document.body.appendChild(document.createElement('div')),
+            _mouseAllowed: true,
+            _appleKeyboard: true,
+            _releaseHeldMeta: P._releaseHeldMeta,
+            _disarmPointerCapture: vi.fn(),
+            _hideShortcutsSlide: vi.fn(),
+            _touchPadAvailable: () => false,
+            _controlsHelpOptions: P._controlsHelpOptions,
+            _closeStreamPanel: P._closeStreamPanel,
+        });
+        P._openStreamPanel.call(v, 'keys');
+        const win = document.querySelector('.send-keys-grid .send-win-key');
+        expect(win.textContent).toBe('Win');
+        win.click();
+        const key = { code: 'MetaLeft', keyCode: 0x5b, ctrlKey: false, chord: true };
+        expect(v.sent).toMatchObject([
+            { ...key, type: 'keydown', metaKey: true },
+            { ...key, type: 'keyup', metaKey: false },
+        ]);
+        expect(v._heldPhysKeys.size).toBe(0);
+        expect(v._streamPanel).toBeNull();
     });
 
     it('returns keyboard input to the stream when toolbar help closes', () => {

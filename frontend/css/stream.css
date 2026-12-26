@@ -3005,6 +3005,9 @@ body.streaming-active::after {
     min-height: 40px;
     padding-inline: 4px;
 }
+.send-keys-grid .send-win-key {
+    grid-column: 1 / -1;
+}
 .send-keys-grid [aria-pressed='true'] {
     color: var(--on-accent);
     background: var(--neon-cyan);

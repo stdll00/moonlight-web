@@ -4,7 +4,11 @@ const modifiers = [
     ['Alt', 'AltLeft', 'altKey'],
     ['Shift', 'ShiftLeft', 'shiftKey'],
 ];
-const keys = ['Escape', ...Array.from({ length: 12 }, (_, i) => 'F' + (i + 1))];
+const keys = [
+    ['Esc', 'Escape'],
+    ...Array.from({ length: 12 }, (_, i) => ['F' + (i + 1), 'F' + (i + 1)]),
+    ['Win', 'MetaLeft'],
+];
 
 /** @param {(code:string, modifiers:object, down:boolean) => void} send
  *  @param {() => void} close */
@@ -29,15 +33,16 @@ export function sendKeysGrid(send, close) {
         });
         toggle.setAttribute('aria-pressed', 'false');
     }
-    for (const code of keys) {
-        button(code === 'Escape' ? 'Esc' : code, () => {
+    for (const [label, code] of keys) {
+        const key = button(label, () => {
             const active = modifiers.filter(([, mod]) => selected.has(mod));
             const flags = { ctrlKey: false, altKey: false, shiftKey: false, metaKey: false };
             for (const [, mod, flag] of active) {
                 flags[flag] = true;
                 send(mod, { ...flags }, true);
             }
-            send(code, { ...flags }, true);
+            // Win is a complete tap, bypassing the physical Mac Cmd shortcut policy.
+            send(code, { ...flags, metaKey: code === 'MetaLeft' }, true);
             send(code, { ...flags }, false);
             for (const [, mod, flag] of active.reverse()) {
                 flags[flag] = false;
@@ -45,6 +50,7 @@ export function sendKeysGrid(send, close) {
             }
             close();
         });
+        if (code === 'MetaLeft') key.classList.add('send-win-key');
     }
     return grid;
 }
