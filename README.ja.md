@@ -566,12 +566,12 @@ location / {
 
 ### stdll00 版のリリース
 
-[Actions → Fork release](https://github.com/stdll00/moonlight-web/actions/workflows/fork-release.yml) で **Run workflow** を開き、`main` を選んで実行します。既定の `prerelease` では Windows x64・ARM64 インストーラーと Linux x64 の deb・rpm・AppImage をビルドし、動作確認と SHA-256 の照合後に `fork-dev-<コミットの先頭8桁>` として公開します。Windows 版は未署名です。
+このフォークの `main` にプルリクエストをマージすると、[Fork release](https://github.com/stdll00/moonlight-web/actions/workflows/fork-release.yml) が自動で [GitHub Releases](https://github.com/stdll00/moonlight-web/releases) にプレリリースを公開します。通常のマージ、Squash、Rebase に対応し、手元で作ったマージコミットを `main` に push した場合も対象です。マージを伴わない直接 push では公開しません。
 
-- `draft` はファイルを添付した下書きまで作成します。説明を編集してから Releases で公開できます。
-- `verify` はビルドと検証だけを行います。タグやリリースは作成しません。
-- 同じタグの公開済みリリースは上書きしません。アップロード中に失敗したら Releases の下書きを確認してください。Actions の一時ファイルは1日で期限切れになります。
-
+- バージョンは `0.2.N-dev`、タグは `fork-v0.2.N-dev` です。N は Fork release の実行番号です。例として実行番号 12 なら Windows は `0.2.12-dev`、Linux は `0.2.12.dev` になります。検証やスキップでも番号が進むため欠番があります。同じ実行の再試行では番号を維持します。
+- Windows x64・ARM64 の未署名インストーラーと Linux x64 の deb・rpm・AppImage をビルドします。動作確認と 5 ファイルの SHA-256 照合が完了してから公開します。Actions の一時ファイルは1日で期限切れになります。
+- 手動実行は **Run workflow** で `main` を選びます。`prerelease` は公開、`draft` はファイルを添付した下書きの作成、`verify` はビルドと検証のみを行います。
+- 公開済みのコミットや既存のタグは上書きしません。アップロード中に失敗したら Releases の下書きを確認してください。
 
 **CMake** によるクロスプラットフォームのビルド — 唯一の正式なビルドシステムです（qmake は削除済み）。
 CMake は clangd や IDE 用の `compile_commands.json` も生成します。

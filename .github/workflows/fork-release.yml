@@ -1,7 +1,11 @@
 name: Fork release
-run-name: MoonlightWebDev · ${{ inputs.mode }} · ${{ github.ref_name }}
+run-name: MoonlightWebDev · ${{ inputs.mode || 'prerelease' }} · ${{ github.ref_name }}
 
 on:
+  # Build the actual commit on main, including merges from other forks.
+  # prepare filters out ordinary pushes before starting any packaging jobs.
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       mode:
@@ -19,39 +23,68 @@ concurrency:
 
 jobs:
   prepare:
+    if: github.repository == 'stdll00/moonlight-web' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
-      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
     steps:
-      - id: tag
-        name: Check target and prevent duplicate releases
+      - id: plan
+        name: Identify merges and allocate a version
         env:
           GH_TOKEN: ${{ github.token }}
-          MODE: ${{ inputs.mode }}
+          MODE: ${{ inputs.mode || 'prerelease' }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REPOSITORY" == stdll00/moonlight-web && "$GITHUB_REF" == refs/heads/main ]] || {
-            echo "::error::Run this workflow on stdll00/moonlight-web main."
-            exit 1
-          }
-          tag=fork-dev-${GITHUB_SHA:0:8}
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if [[ "$MODE" != verify ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
-              jq -e --arg ref "refs/tags/$tag" 'all(.[]; .ref != $ref)' || {
-                echo "::error::Check whether $tag already exists. Existing tags are never replaced."
-                exit 1
-              }
+          repo="repos/$GITHUB_REPOSITORY"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            parents=$(gh api "$repo/commits/$GITHUB_SHA" --jq '.parents | length')
+            if (( parents < 2 )); then
+              # Squash and rebase have a single parent. Check the exact PR
+              # result, not just whether this commit once appeared in a PR.
+              merged=false
+              for delay in 0 5 10; do
+                sleep "$delay"
+                merged=$(gh api "$repo/commits/$GITHUB_SHA/pulls" |
+                  jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+                    any(.[]; .merged_at != null and .merge_commit_sha == $sha and
+                        .base.ref == "main" and .base.repo.full_name == $repo)')
+                if [[ "$merged" == true ]]; then break; fi
+              done
+              if [[ "$merged" != true ]]; then
+                echo "Ordinary push to main. No release requested." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
           fi
+
+          # Run numbers are unique to this workflow and stable across retries.
+          # This fork's last hash-only releases were based on 0.2.1.
+          version="0.2.${GITHUB_RUN_NUMBER}-dev"
+          if [[ "$MODE" != verify ]]; then
+            existing=$(gh api "$repo/git/matching-refs/tags/fork-" |
+              jq -r --arg sha "$GITHUB_SHA" --arg tag "refs/tags/fork-v$version" '
+                .[] | select(.object.sha == $sha or .ref == $tag) | .ref')
+            if [[ -n "$existing" ]]; then
+              echo "Already tagged ($existing). Skipping build and publication." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "MoonlightWebDev v$version ($MODE) at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: prepare
+    if: needs.prepare.outputs.version != ''
     uses: ./.github/workflows/release.yml
     permissions:
       contents: write
     with:
       platform: fork
       channel: dev
+      fork_version: ${{ needs.prepare.outputs.version }}
 
   windows:
     needs: build
@@ -82,7 +115,7 @@ jobs:
               $health = Invoke-RestMethod https://127.0.0.1:48443/api/health -SkipCertificateCheck -TimeoutSec 2
               $listeners = Get-NetTCPConnection -State Listen -LocalPort 48443
               $paths = @($listeners | ForEach-Object { (Get-Process -Id $_.OwningProcess).Path })
-              if ($health.status -eq 'ok' -and $paths -contains $app) { exit 0 }
+              if ($health.status -eq 'ok' -and $health.version -eq '${{ needs.build.outputs.version }}' -and $paths -contains $app) { exit 0 }
             } catch { Write-Verbose $_ }
             Start-Sleep -Seconds 1
           }
@@ -130,8 +163,8 @@ jobs:
           smoke "./$base-x86_64.AppImage"
 
   release:
-    needs: [prepare, build, windows, linux]
-    if: inputs.mode != 'verify'
+    needs: [build, windows, linux]
+    if: github.event_name == 'push' || inputs.mode != 'verify'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -145,8 +178,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          MODE: ${{ inputs.mode }}
+          TAG: fork-v${{ needs.build.outputs.version }}
+          MODE: ${{ inputs.mode || 'prerelease' }}
           VERSION: ${{ needs.build.outputs.version }}
           PKG_VERSION: ${{ needs.build.outputs.pkg_version }}
         run: |
@@ -171,7 +204,7 @@ jobs:
             echo '~~~'
           } > ../notes.md
           gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --draft \
-            --title "MoonlightWebDev · $TAG" --notes-file ../notes.md "${assets[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            --title "MoonlightWebDev v$VERSION · ${GITHUB_SHA:0:8}" --notes-file ../notes.md "${assets[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
           gh release view "$TAG" --json isDraft,targetCommitish,apiUrl > ../draft.json
           jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha' ../draft.json
           gh api "$(jq -r .apiUrl ../draft.json)" \

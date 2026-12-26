@@ -60,6 +60,10 @@ on:
       pkg_version:
         value: ${{ jobs.setup.outputs.pkg_version }}
     inputs:
+      fork_version:
+        description: "Numbered DEV version from fork-release.yml (fork builds only)"
+        type: string
+        default: ''
       platform:
         description: "Platform(s) to build"
         type: string
@@ -124,10 +128,18 @@ jobs:
       # leading digit, and macOS bundle versions are numeric.
       - id: ver
         env:
+          PLATFORM: ${{ inputs.platform }}
+          FORK_VERSION: ${{ inputs.fork_version }}
           CHANNEL: ${{ inputs.channel || 'dev' }}
         run: |
           if [ "$GITHUB_REF" != "${GITHUB_REF#refs/tags/v}" ]; then
             v="${GITHUB_REF_NAME#v}"
+          elif [[ "$PLATFORM" == fork && "$CHANNEL" == dev ]]; then
+            [[ "$FORK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev$ ]] || {
+              echo "::error::Invalid fork version"
+              exit 1
+            }
+            v="$FORK_VERSION"
           else
             case "$CHANNEL" in
               staging) suffix=stg ;;
@@ -149,7 +161,8 @@ jobs:
           # Linux DEV updates must sort by build order, even when the hash
           # goes backwards. The run ID spans dispatch and reusable CI runs.
           # The r prefix also sorts after existing .g<sha>.dev packages.
-          if [[ "$GITHUB_REF" != refs/tags/v* && "$CHANNEL" == dev ]]; then
+          # The fork already has an increasing numeric patch on both platforms.
+          if [[ "$GITHUB_REF" != refs/tags/v* && "$CHANNEL" == dev && "$PLATFORM" != fork ]]; then
             pkg_version="${tag#v}.r${GITHUB_RUN_ID}.a${GITHUB_RUN_ATTEMPT}.g$(git rev-parse --short=8 HEAD).dev"
           fi
           echo "pkg_version=$pkg_version" >> "$GITHUB_OUTPUT"
