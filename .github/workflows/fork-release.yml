@@ -1,0 +1,182 @@
+name: Fork release
+run-name: MoonlightWebDev · ${{ inputs.mode }} · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: リリース方法
+        type: choice
+        options: [prerelease, draft, verify]
+        default: prerelease
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - id: tag
+        name: Check target and prevent duplicate releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == stdll00/moonlight-web && "$GITHUB_REF" == refs/heads/main ]] || {
+            echo "::error::Run this workflow on stdll00/moonlight-web main."
+            exit 1
+          }
+          tag=fork-dev-${GITHUB_SHA:0:8}
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$MODE" != verify ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+              jq -e --arg ref "refs/tags/$tag" 'all(.[]; .ref != $ref)' || {
+                echo "::error::Check whether $tag already exists. Existing tags are never replaced."
+                exit 1
+              }
+          fi
+
+  build:
+    needs: prepare
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      platform: fork
+      channel: dev
+
+  windows:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: MoonlightWebDev-windows-${{ matrix.arch }}-v${{ needs.build.outputs.version }}
+      - name: Install and check the installed HTTPS server
+        shell: pwsh
+        run: |
+          $setup = Get-Item "MoonlightWebDev-installer-${{ needs.build.outputs.version }}-win-${{ matrix.arch }}.exe"
+          $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /INTERNET=no' -PassThru
+          if (!$p.WaitForExit(240000) -or $p.ExitCode -ne 0) { throw 'Setup failed or timed out' }
+          $app = Join-Path $env:ProgramFiles 'MoonlightWebDev\MoonlightWebDev.exe'
+          Start-Process $app -ArgumentList '--autostart'
+          for ($i = 0; $i -lt 40; $i++) {
+            try {
+              $health = Invoke-RestMethod https://127.0.0.1:48443/api/health -SkipCertificateCheck -TimeoutSec 2
+              $listeners = Get-NetTCPConnection -State Listen -LocalPort 48443
+              $paths = @($listeners | ForEach-Object { (Get-Process -Id $_.OwningProcess).Path })
+              if ($health.status -eq 'ok' -and $paths -contains $app) { exit 0 }
+            } catch { Write-Verbose $_ }
+            Start-Sleep -Seconds 1
+          }
+          throw 'The installed MoonlightWebDev server did not answer.'
+
+  linux:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: moonlightweb-dev-linux-x64-v${{ needs.build.outputs.version }}
+      - name: Check RPM metadata and start the Debian package and AppImage
+        env:
+          VERSION: ${{ needs.build.outputs.pkg_version }}
+          QT_QPA_PLATFORM: offscreen
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          MW_LAN_ONLY: '1'
+        run: |
+          set -euo pipefail
+          base=moonlightweb-dev-$VERSION
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y "./$base-linux-x64.deb" libgpg-error0 libcom-err2 rpm
+          test "$(dpkg-query -W -f='${Version}' moonlightweb-dev)" = "$VERSION"
+          test "$(rpm -qp --queryformat '%{VERSION}' "$base-linux-x64.rpm")" = "$VERSION"
+          smoke() (
+            work=$(mktemp -d)
+            mkdir -m 700 "$work/config" "$work/runtime" "$work/data"
+            export XDG_CONFIG_HOME="$work/config" XDG_RUNTIME_DIR="$work/runtime" XDG_DATA_HOME="$work/data"
+            timeout -k 2s 90s "$1" --autostart --http-port 49827 --https-port 49828 > "$work/server.log" 2>&1 &
+            pid=$!
+            trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+            for i in {1..40}; do
+              if curl -kfs --max-time 2 https://127.0.0.1:49828/api/health |
+                jq -e --arg v "$VERSION" '.status == "ok" and .version == $v'; then return 0; fi
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 1
+            done
+            tail -50 "$work/server.log"
+            return 1
+          )
+          smoke /usr/bin/moonlightweb-dev
+          chmod +x "$base-x86_64.AppImage"
+          smoke "./$base-x86_64.AppImage"
+
+  release:
+    needs: [prepare, build, windows, linux]
+    if: inputs.mode != 'verify'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          merge-multiple: true
+          path: packages
+      - name: Stage and verify all five assets before publishing
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PKG_VERSION: ${{ needs.build.outputs.pkg_version }}
+        run: |
+          set -euo pipefail
+          win=MoonlightWebDev-installer-$VERSION-win
+          lin=moonlightweb-dev-$PKG_VERSION
+          assets=("$win-x64.exe" "$win-arm64.exe" "$lin-linux-x64.deb" "$lin-linux-x64.rpm" "$lin-x86_64.AppImage")
+          for file in "${assets[@]}"; do test -s "$file"; done
+          sha256sum "${assets[@]}" | sort > ../sums
+          {
+            echo "MoonlightWebDev は通常版と併設できます。Windows インストーラーは未署名です。"
+            echo
+            echo "Debian / Ubuntu 用のインストールコマンド"
+            echo
+            echo "\`sudo apt install libgpg-error0 libcom-err2 ./$lin-linux-x64.deb\`"
+            echo
+            echo "[Commit](https://github.com/$GH_REPO/commit/$GITHUB_SHA) · [Actions](https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID)"
+            echo
+            echo '### SHA-256'
+            echo '~~~'
+            cat ../sums
+            echo '~~~'
+          } > ../notes.md
+          gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --draft \
+            --title "MoonlightWebDev · $TAG" --notes-file ../notes.md "${assets[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release view "$TAG" --json isDraft,targetCommitish,apiUrl > ../draft.json
+          jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha' ../draft.json
+          gh api "$(jq -r .apiUrl ../draft.json)" \
+            --jq '.assets[] | [.digest, .name] | join("  ")' | sed 's/^sha256://' | sort > ../remote
+          diff -u ../sums ../remote
+          if [[ "$MODE" == prerelease ]]; then
+            gh release edit "$TAG" --draft=false --prerelease | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

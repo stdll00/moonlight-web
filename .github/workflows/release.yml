@@ -54,6 +54,11 @@ on:
   # v* tag, so a CI run on a tag publishes the release, and a manual CI run on a
   # branch only uploads workflow artifacts.
   workflow_call:
+    outputs:
+      version:
+        value: ${{ jobs.setup.outputs.version }}
+      pkg_version:
+        value: ${{ jobs.setup.outputs.pkg_version }}
     inputs:
       platform:
         description: "Platform(s) to build"
@@ -98,6 +103,7 @@ jobs:
           win='[]'; lin='false'; mac='false'
           case "$SEL" in
             all)           win="[$x64,$arm]"; lin='true'; mac='true' ;;
+            fork)          win="[$x64,$arm]"; lin='true' ;;
             windows-x64)   win="[$x64]" ;;
             windows-arm64) win="[$arm]" ;;
             linux)         lin='true' ;;
@@ -241,6 +247,7 @@ jobs:
       # users). Retained the default 90 days; download the matching arch's PDB to
       # resolve a dump collected from that release.
       - name: Archive debug symbols (PDB)
+        if: inputs.platform != 'fork'
         uses: actions/upload-artifact@v6
         with:
           name: ${{ needs.setup.outputs.app }}-pdb-${{ matrix.arch }}-${{ needs.setup.outputs.version }}
@@ -411,7 +418,7 @@ jobs:
       # or not. A run artifact only, kept a week: never attached to a Release.
       # x64 builds are made locally, so x64 needs none.
       - name: Upload portable bundle (ARM64)
-        if: matrix.arch == 'arm64'
+        if: matrix.arch == 'arm64' && inputs.platform != 'fork'
         uses: actions/upload-artifact@v6
         with:
           name: ${{ needs.setup.outputs.app }}-windows-arm64-portable-${{ needs.setup.outputs.label }}
@@ -496,6 +503,8 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: ${{ needs.setup.outputs.app }}-windows-${{ matrix.arch }}-${{ needs.setup.outputs.label }}
+          retention-days: ${{ inputs.platform == 'fork' && 1 || 0 }}
+          if-no-files-found: error
           path: ${{ needs.setup.outputs.app }}-installer-${{ needs.setup.outputs.version }}-win-${{ matrix.arch }}.exe
 
       # Published to the GitHub Release only on a v* tag push.
@@ -772,6 +781,8 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: ${{ needs.setup.outputs.pkg }}-linux-x64-${{ needs.setup.outputs.label }}
+          retention-days: ${{ inputs.platform == 'fork' && 1 || 0 }}
+          if-no-files-found: error
           path: |
             ${{ needs.setup.outputs.pkg }}-${{ needs.setup.outputs.pkg_version }}-linux-x64.deb
             ${{ needs.setup.outputs.pkg }}-${{ needs.setup.outputs.pkg_version }}-linux-x64.rpm

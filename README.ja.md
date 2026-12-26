@@ -546,6 +546,15 @@ location / {
 <a id="fork--build"></a>
 ## フォークとビルド
 
+### stdll00 版のリリース
+
+[Actions → Fork release](https://github.com/stdll00/moonlight-web/actions/workflows/fork-release.yml) で **Run workflow** を開き、`main` を選んで実行します。既定の `prerelease` では Windows x64・ARM64 インストーラーと Linux x64 の deb・rpm・AppImage をビルドし、動作確認と SHA-256 の照合後に `fork-dev-<コミットの先頭8桁>` として公開します。Windows 版は未署名です。
+
+- `draft` はファイルを添付した下書きまで作成します。説明を編集してから Releases で公開できます。
+- `verify` はビルドと検証だけを行います。タグやリリースは作成しません。
+- 同じタグの公開済みリリースは上書きしません。アップロード中に失敗したら Releases の下書きを確認してください。Actions の一時ファイルは1日で期限切れになります。
+
+
 **CMake** によるクロスプラットフォームのビルド — 唯一の正式なビルドシステムです（qmake は削除済み）。
 CMake は clangd や IDE 用の `compile_commands.json` も生成します。
 
