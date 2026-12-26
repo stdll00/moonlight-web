@@ -161,7 +161,7 @@ jobs:
           # Linux DEV updates must sort by build order, even when the hash
           # goes backwards. The run ID spans dispatch and reusable CI runs.
           # The r prefix also sorts after existing .g<sha>.dev packages.
-          # The fork already has an increasing numeric patch on both platforms.
+          # Fork versions already sort by UTC timestamp and run number.
           if [[ "$GITHUB_REF" != refs/tags/v* && "$CHANNEL" == dev && "$PLATFORM" != fork ]]; then
             pkg_version="${tag#v}.r${GITHUB_RUN_ID}.a${GITHUB_RUN_ATTEMPT}.g$(git rev-parse --short=8 HEAD).dev"
           fi

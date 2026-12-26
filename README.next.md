@@ -515,9 +515,9 @@ With **Apache**, keep `ProxyPreserveHost On` (it adds `X-Forwarded-For` by itsel
 
 ### Releases for the stdll00 fork
 
-Merging a pull request into `main` on [stdll00/moonlight-web](https://github.com/stdll00/moonlight-web) runs [Fork release](https://github.com/stdll00/moonlight-web/actions/workflows/fork-release.yml) and publishes a [GitHub prerelease](https://github.com/stdll00/moonlight-web/releases). Merge commits, squash merges and rebase merges all qualify. Pushing a local merge commit to `main` also triggers a release. Ordinary direct pushes skip publication.
+Every merge or direct push to `main` on [stdll00/moonlight-web](https://github.com/stdll00/moonlight-web) runs [Fork release](https://github.com/stdll00/moonlight-web/actions/workflows/fork-release.yml). It builds the new tip of `main` and publishes a [GitHub prerelease](https://github.com/stdll00/moonlight-web/releases).
 
-- The version is `0.2.N-dev` and the tag is `fork-v0.2.N-dev`. The workflow run number supplies `N`. For example, run 12 produces `0.2.12-dev` on Windows and `0.2.12.dev` on Linux. Skipped runs and verification runs consume numbers. Retries keep the same number.
+- Versions sort by the workflow's creation time in UTC. A six-digit run number breaks ties within a second. For example, run 8 on December 26, 2026 at 14:15:42 UTC produces `20261226.141542.000008-dev` on Windows and `20261226.141542.000008.dev` on Linux. The release tag is `fork-v20261226.141542.000008-dev`. Retrying a run keeps its original version.
 - The workflow builds unsigned Windows installers for x64 and ARM64, plus Linux x64 packages in DEB, RPM and AppImage formats. It checks the packages and verifies the SHA-256 hashes of all five uploads before publishing. Temporary Actions artifacts expire after one day.
 - To run it manually, select **Run workflow** on `main`. Choose `prerelease` to publish, `draft` to stage the packages for review, or `verify` to build and test only.
 - The workflow skips commits already released and preserves existing tags. If an upload fails, check the drafts on the Releases page.

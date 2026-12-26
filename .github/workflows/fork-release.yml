@@ -2,8 +2,7 @@ name: Fork release
 run-name: MoonlightWebDev · ${{ inputs.mode || 'prerelease' }} · ${{ github.ref_name }}
 
 on:
-  # Build the actual commit on main, including merges from other forks.
-  # prepare filters out ordinary pushes before starting any packaging jobs.
+  # Release the new main tip for both merges and direct pushes.
   push:
     branches: [main]
   workflow_dispatch:
@@ -27,42 +26,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
+      actions: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
     steps:
       - id: plan
-        name: Identify merges and allocate a version
+        name: Allocate a sortable UTC version
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ inputs.mode || 'prerelease' }}
         run: |
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            parents=$(gh api "$repo/commits/$GITHUB_SHA" --jq '.parents | length')
-            if (( parents < 2 )); then
-              # Squash and rebase have a single parent. Check the exact PR
-              # result, not just whether this commit once appeared in a PR.
-              merged=false
-              for delay in 0 5 10; do
-                sleep "$delay"
-                merged=$(gh api "$repo/commits/$GITHUB_SHA/pulls" |
-                  jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
-                    any(.[]; .merged_at != null and .merge_commit_sha == $sha and
-                        .base.ref == "main" and .base.repo.full_name == $repo)')
-                if [[ "$merged" == true ]]; then break; fi
-              done
-              if [[ "$merged" != true ]]; then
-                echo "Ordinary push to main. No release requested." >> "$GITHUB_STEP_SUMMARY"
-                exit 0
-              fi
-            fi
-          fi
-
-          # Run numbers are unique to this workflow and stable across retries.
-          # This fork's last hash-only releases were based on 0.2.1.
-          version="0.2.${GITHUB_RUN_NUMBER}-dev"
+          # The original run creation time stays fixed across retries. Pad the
+          # sequence so two runs created in the same second also sort by name.
+          created=$(gh api "$repo/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+          [[ -n "$created" && "$created" != null ]] || exit 1
+          stamp=$(date -u -d "$created" +%Y%m%d.%H%M%S)
+          printf -v version '%s.%06d-dev' "$stamp" "$GITHUB_RUN_NUMBER"
           if [[ "$MODE" != verify ]]; then
             existing=$(gh api "$repo/git/matching-refs/tags/fork-" |
               jq -r --arg sha "$GITHUB_SHA" --arg tag "refs/tags/fork-v$version" '
