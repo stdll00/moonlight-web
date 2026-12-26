@@ -372,11 +372,10 @@ uintptr_t foregroundLayout(HWND& window)
     return reinterpret_cast<uintptr_t>(::GetKeyboardLayout(thread));
 }
 
-/// Whether an input method is open on @p window: there, keys are composed
-/// into something else (a, then あ), so text is better left as text. Asked
-/// only for the languages whose layouts come with one — Japanese, Chinese,
-/// Korean — through the window every thread has for it. A window that does
-/// not answer counts as open: Unicode is what always went.
+/// Check whether an input method is active on @p window. An IME can convert
+/// the A key into a hiragana character, so send composed text as Unicode.
+/// Query the thread's IME window only for Japanese, Chinese and Korean layouts.
+/// If it does not respond, assume the IME is active and keep sending Unicode.
 bool imeOpen(HWND window, uintptr_t hkl)
 {
     const WORD primary = PRIMARYLANGID(static_cast<LANGID>(hkl & 0xFFFF));

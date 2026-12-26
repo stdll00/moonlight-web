@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: リリース方法
+        description: Release mode
         type: choice
         options: [prerelease, draft, verify]
         default: prerelease
@@ -190,9 +190,9 @@ jobs:
           for file in "${assets[@]}"; do test -s "$file"; done
           sha256sum "${assets[@]}" | sort > ../sums
           {
-            echo "MoonlightWebDev は通常版と併設できます。Windows インストーラーは未署名です。"
+            echo "You can install MoonlightWebDev alongside the standard edition. The Windows installers are unsigned."
             echo
-            echo "Debian / Ubuntu 用のインストールコマンド"
+            echo "### Install on Debian or Ubuntu"
             echo
             echo "\`sudo apt install libgpg-error0 libcom-err2 ./$lin-linux-x64.deb\`"
             echo

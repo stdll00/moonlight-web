@@ -9,7 +9,7 @@
 
 # Moonlight‑Web
 
-**English** · [日本語](README.ja.md)
+**English** · [Japanese](README.ja.md)
 
 **Stream your PC games from any browser.**\
 Install it on the gaming PC — it captures and encodes that machine **itself**, no second streaming server to set up.\
@@ -512,6 +512,17 @@ With **Apache**, keep `ProxyPreserveHost On` (it adds `X-Forwarded-For` by itsel
 ---
 
 ## Fork & build
+
+### Releases for the stdll00 fork
+
+Merging a pull request into `main` on [stdll00/moonlight-web](https://github.com/stdll00/moonlight-web) runs [Fork release](https://github.com/stdll00/moonlight-web/actions/workflows/fork-release.yml) and publishes a [GitHub prerelease](https://github.com/stdll00/moonlight-web/releases). Merge commits, squash merges and rebase merges all qualify. Pushing a local merge commit to `main` also triggers a release. Ordinary direct pushes skip publication.
+
+- The version is `0.2.N-dev` and the tag is `fork-v0.2.N-dev`. The workflow run number supplies `N`. For example, run 12 produces `0.2.12-dev` on Windows and `0.2.12.dev` on Linux. Skipped runs and verification runs consume numbers. Retries keep the same number.
+- The workflow builds unsigned Windows installers for x64 and ARM64, plus Linux x64 packages in DEB, RPM and AppImage formats. It checks the packages and verifies the SHA-256 hashes of all five uploads before publishing. Temporary Actions artifacts expire after one day.
+- To run it manually, select **Run workflow** on `main`. Choose `prerelease` to publish, `draft` to stage the packages for review, or `verify` to build and test only.
+- The workflow skips commits already released and preserves existing tags. If an upload fails, check the drafts on the Releases page.
+
+### Build from source
 
 Cross‑platform build via **CMake** — the single, canonical build system (qmake removed).
 CMake also generates `compile_commands.json` for clangd / IDEs.
