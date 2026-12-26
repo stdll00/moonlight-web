@@ -336,6 +336,7 @@
         "openSecure": "Ouvrir la page sécurisée"
     },
     "apps": {
+        "joinScreen": "Rejoindre l’écran en cours",
         "backToHosts": "← Retour aux hôtes",
         "empty": "Aucune application trouvée",
         "loading": "Chargement des applications...",
@@ -1065,6 +1066,7 @@
         "unavailable": "L'envoi de retours est indisponible pour le moment"
     },
     "stream": {
+        "sendKeys": "Envoyer des touches",
         "stop": "Arrêter",
         "stopStreaming": "Arrêter le streaming",
         "connecting": "Connexion...",

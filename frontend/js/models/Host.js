@@ -56,6 +56,16 @@ export class Host {
                 ? data.others_streaming
                 : 0;
         this.stopOffered = data.stop_offered === true;
+        // Live handles come only from the current poll, never the cached app list.
+        this.activeScreens = Array.isArray(data.active_screens)
+            ? data.active_screens.filter(
+                  (s) =>
+                      s &&
+                      typeof s.id === 'string' &&
+                      /^[a-f0-9]{32}$/.test(s.id) &&
+                      [s.app_id, s.width, s.height].every((n) => Number.isSafeInteger(n) && n > 0),
+              )
+            : [];
         this.displayModes = data.displayModes || [];
         this.serverCodecModeSupport = data.serverCodecModeSupport || 1;
         // The backend never sends host addresses or the MAC: the browser talks

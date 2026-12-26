@@ -48,6 +48,19 @@ bool SessionPool::live(int index) const
     return isValid(index) && !m_Slots[index].worker.isNull();
 }
 
+int SessionPool::screenSlot(const QString& host, int appId, const QString& screenId) const
+{
+    if (host.isEmpty() || appId <= 0 || screenId.isEmpty()) return -1;
+    for (int i = 0; i < size(); ++i) {
+        if (!live(i) || (i >= 2 && i < m_Reserved)) continue;
+        const Slot& s = at(i);
+        if (s.hostUuid == host && s.appId == appId && s.screenId == screenId &&
+            !s.screenSize.isEmpty())
+            return i;
+    }
+    return -1;
+}
+
 int SessionPool::liveCount() const
 {
     int n = 0;

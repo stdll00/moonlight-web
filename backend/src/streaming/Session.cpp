@@ -212,7 +212,7 @@ void StreamSession::start()
     // exactly the wrong answer. A standby (preferResume) joins the live app by
     // definition and skips the question.
     auto byHint = [this]() {
-        if (m_PreferResume || s_ActiveUniqueIds.contains(effectiveUniqueId())) {
+        if (m_ResumeOnly || m_PreferResume || s_ActiveUniqueIds.contains(effectiveUniqueId())) {
             qInfo() << "[Session] Resuming (preferResume=" << m_PreferResume << ") on"
                     << m_Host->name << m_Host->activeAddress.address();
             doResumeApp();
@@ -220,7 +220,7 @@ void StreamSession::start()
             doLaunchApp();
         }
     };
-    if (!m_PreferResume && m_Backend->capabilities().resumableApps)
+    if (!m_ResumeOnly && !m_PreferResume && m_Backend->capabilities().resumableApps)
         chooseByRunningApp(byHint);
     else
         byHint();
@@ -534,7 +534,7 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
                 doResumeApp();
                 return;
             }
-            if (!m_LaunchAttempted) {
+            if (!m_LaunchAttempted && !m_ResumeOnly) {
                 qWarning() << "[Session] Resume rejected (" << err.message
                            << ") — falling back to /launch";
                 s_ActiveUniqueIds.remove(effectiveUniqueId()); // stale hint

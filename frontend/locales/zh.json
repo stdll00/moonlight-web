@@ -336,6 +336,7 @@
         "openSecure": "打开安全页面"
     },
     "apps": {
+        "joinScreen": "加入当前屏幕",
         "backToHosts": "← 返回主机",
         "empty": "未找到应用",
         "loading": "正在加载应用…",
@@ -1065,6 +1066,7 @@
         "unavailable": "反馈功能暂时不可用"
     },
     "stream": {
+        "sendKeys": "发送按键",
         "stop": "停止",
         "stopStreaming": "停止串流",
         "connecting": "正在连接…",

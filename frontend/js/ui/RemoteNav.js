@@ -197,7 +197,14 @@ export function navKey(el) {
     const parts = [el.tagName.toLowerCase() + '.' + (el.classList[0] || '')];
     let n = /** @type {Element|null} */ (el);
     for (let depth = 0; n && n !== document.body && depth < 8; depth++) {
-        for (const a of ['data-app-id', 'data-uuid', 'data-key', 'data-sort', 'data-id']) {
+        for (const a of [
+            'data-app-id',
+            'data-screen-id',
+            'data-uuid',
+            'data-key',
+            'data-sort',
+            'data-id',
+        ]) {
             const v = n.getAttribute(a);
             if (v) parts.push(a + '=' + v);
         }

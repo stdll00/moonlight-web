@@ -192,6 +192,7 @@ export class HostListView {
         this._deviceRunningAt = new Map();
         this.pollTimer = null;
         this.eventsBound = false;
+        this.onJoinScreen = null;
         this.onLaunchApp = null; // called with (host, app) when an app card is clicked
         // Called with (host, app) when a card's link button is pressed (issue
         // #63); without it, the cards carry no link button.
@@ -538,6 +539,16 @@ export class HostListView {
                 const hostCard = appCard.closest('.host-card');
                 const uuid = hostCard && hostCard.dataset.uuid;
                 const host = this.hosts.find((h) => h.uuid === uuid);
+                if (appCard.dataset.screenId) {
+                    const screen = host?.activeScreens?.find(
+                        (s) => s.id === appCard.dataset.screenId,
+                    );
+                    if (screen && this.onJoinScreen) {
+                        noteHostUse(uuid);
+                        this.onJoinScreen(host, screen);
+                    }
+                    return;
+                }
                 const entry = this.appsByHost[uuid];
                 const appId = parseInt(appCard.dataset.appId, 10);
                 const app = entry && entry.apps && entry.apps.find((a) => a.id === appId);
@@ -1006,6 +1017,7 @@ export class HostListView {
                 // end them (issue #68): the card's line and its Stop session.
                 h.othersStreaming,
                 h.stopOffered,
+                h.activeScreens,
                 // The native host's display state: without it here a virtual
                 // display going off never reaches the card, nor the app list
                 // the card then asks for again.
@@ -1030,6 +1042,7 @@ export class HostListView {
             host.resumableApps,
             host.othersStreaming,
             host.stopOffered,
+            JSON.stringify(host.activeScreens),
             // The native host's display state: a screen appearing or leaving
             // must repaint the card from empty state to grid and back.
             JSON.stringify(host.nativeDisplay),
@@ -1735,15 +1748,33 @@ export class HostListView {
             return;
         }
         const apps = entry.apps || [];
-        if (apps.length === 0) {
+        const host = this.hosts.find((h) => h.uuid === uuid);
+        const screens = host?.activeScreens || [];
+        if (apps.length === 0 && !screens.length) {
             cont.innerHTML = `<div class="host-apps-msg">${t('apps.empty')}</div>`;
             return;
         }
         bootMark('apps-painted', entry.fromCache ? 'remembered' : 'from the host');
         const devices = apps.map((a) => a.device).filter(Boolean);
-        const host = this.hosts.find((h) => h.uuid === uuid);
         const runningId = host && host.resumableApps ? host.currentGameId : 0;
-        cont.innerHTML = `<div class="apps-grid">${apps.map((a) => this.renderApp(a, devices, runningId)).join('')}</div>`;
+        const cards = screens.map((screen) => {
+            const app = apps.find((a) => a.id === screen.app_id);
+            const label = this.esc(t('apps.joinScreen'));
+            const name = this.esc(app?.displayName || app?.name || host.displayName || host.name);
+            const size = `${screen.width}×${screen.height}`;
+            return `<div class="app-card screen-card" role="button" tabindex="0"
+                         data-screen-id="${this.esc(screen.id)}" aria-label="${label} · ${name} · ${size}">
+                        <div class="app-card-image">
+                            <svg viewBox="0 0 48 40" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                                <rect x="3" y="3" width="42" height="28" rx="3"/>
+                                <path d="M24 31v6M14 37h20M19 11l11 6-11 6z"/>
+                            </svg>
+                            <strong>${size}</strong><span>${name}</span>
+                        </div>
+                        <div class="app-card-name">${label}</div>
+                    </div>`;
+        });
+        cont.innerHTML = `<div class="apps-grid">${cards.join('')}${apps.map((a) => this.renderApp(a, devices, runningId)).join('')}</div>`;
         this._fillGpuLists(cont, uuid, apps, devices);
         this._wireBoxArt(cont, uuid);
     }

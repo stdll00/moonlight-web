@@ -14,6 +14,7 @@
 #include "server/OwnerProof.h"
 #include "server/RestRouter.h"
 #include "server/SessionGate.h"
+#include "server/SessionPool.h"
 #include "server/LanHttp.h"
 #include "server/LanSeats.h"
 #include "server/ShareManager.h"
@@ -98,6 +99,11 @@ struct Server
         deps.reportAuthFailure = [this](const QString& address) { reported.append(address); };
         deps.ownerStream = [this](const QString& hostUuid, int) {
             return hostUuid == kHost ? stream : JoinRoutesDeps::Stream{};
+        };
+        deps.screen = [this](const HttpRequest&, const QString& host, int app, const QString& id) {
+            return host == kHost && app == stream.appId && id == QStringLiteral("screen-a")
+                       ? stream
+                       : JoinRoutesDeps::Stream{};
         };
         deps.pin = [this]() { return pin; };
         deps.ceiling = [this]() { return ceiling; };
@@ -270,6 +276,65 @@ QString errorOf(const HttpResponse& r)
 }
 
 const QString kJoinPath = QStringLiteral("/api/hosts/host-uuid-A/join");
+
+void testScreenLifetime()
+{
+    SECTION("screen card: a reused slot must not validate an old handle");
+    SessionPool pool(48001, 48024, 5, 6);
+    QObject worker;
+    auto& source = pool.at(0);
+    source.worker = &worker;
+    source.hostUuid = kHost;
+    source.appId = 7;
+    source.screenId = QStringLiteral("screen-a");
+    source.screenSize = QSize(3840, 2160);
+    CHECK_EQ(pool.screenSlot(kHost, 7, "screen-a"), 0);
+    CHECK_EQ(pool.screenSlot(kHost, 8, "screen-a"), -1);
+    CHECK_EQ(pool.screenSlot("another-host", 7, "screen-a"), -1);
+    pool.at(2) = source; // A guest slot can never serve as a source.
+    pool.release(0);
+    CHECK_EQ(pool.screenSlot(kHost, 7, "screen-a"), -1);
+    pool.at(0) = pool.at(2);
+    pool.at(0).screenId = QStringLiteral("screen-b");
+    CHECK_EQ(pool.screenSlot(kHost, 7, "screen-a"), -1);
+    CHECK_EQ(pool.screenSlot(kHost, 7, "screen-b"), 0);
+    pool.at(0).worker = nullptr;
+    CHECK_EQ(pool.screenSlot(kHost, 7, "screen-b"), -1);
+}
+
+void testSelectedScreen()
+{
+    SECTION("screen card: bind only this live screen, with the paired device's proof and PIN");
+    Server s;
+    const Browser sam = newBrowser();
+    s.keys.insert(QStringLiteral("sam"), sam.spki);
+    auto join = [&](QJsonObject body) { return s.post(kJoinPath, body, QStringLiteral("sam")); };
+    QJsonObject body{{"app_id", 7}, {"screen_id", "screen-a"}};
+    CHECK_EQ(s.post(kJoinPath, body, "sam", "192.0.2.20", false).statusCode, 404);
+    body["screen_id"] = "gone";
+    CHECK(errorOf(join(body)) == QStringLiteral("no_stream"));
+    body["screen_id"] = "screen-a";
+    body["app_id"] = 8;
+    CHECK(errorOf(join(body)) == QStringLiteral("no_stream"));
+    body["app_id"] = 7;
+    s.booth = true;
+    CHECK_EQ(join(body).statusCode, 404);
+    s.booth = false;
+    CHECK(errorOf(join(body)) == QStringLiteral("owner_proof_required"));
+    s.pin = QStringLiteral("1234");
+    body["owner_proof"] = s.proof(sam, "sam");
+    CHECK(errorOf(join(body)) == QStringLiteral("pin_invalid"));
+    body["pin"] = s.pin;
+    body["owner_proof"] = s.proof(sam, "sam");
+    const HttpResponse ok = join(body);
+    CHECK_EQ(ok.statusCode, 200);
+    const int slot = bodyOf(ok).value("slot").toInt(-1);
+    CHECK_EQ(slot, ShareManager::kLastSlot);
+    CHECK(s.share->boundScreen(slot) == QStringLiteral("screen-a"));
+    CHECK(s.share->permissions(slot).keyboardMouse);
+    s.share->deactivate(slot, ShareManager::EndReason::GuestLeft);
+    CHECK(s.share->boundScreen(slot).isEmpty());
+}
 
 void testOnlyWithTheKey()
 {
@@ -1674,6 +1739,8 @@ void testATvSentAway()
 
 void run_join_routes_tests()
 {
+    testScreenLifetime();
+    testSelectedScreen();
     testOnlyWithTheKey();
     testTheRoutesOfTheStreamPinAreGone();
     testWhoMayJoin();

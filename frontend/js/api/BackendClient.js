@@ -975,11 +975,12 @@ export class BackendClient {
      * @param {string} hostUuid
      * @param {number|undefined} appId
      * @param {string} [pin]
-     * @param {{plainHttpTv?: boolean}} [opts]
+     * @param {{plainHttpTv?: boolean, screenId?: string}} [opts]
      */
     static async joinStream(hostUuid, appId, pin, opts = {}) {
         const body = {};
         if (appId > 0) body.app_id = appId;
+        if (opts.screenId) body.screen_id = opts.screenId;
         if (pin) body.pin = pin;
         // The proof's action keeps its historical name (OwnerProof).
         const proof = opts.plainHttpTv ? null : await this._boothProof(hostUuid, 'booth_join');

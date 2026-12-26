@@ -6920,6 +6920,15 @@ int main(int argc, char* argv[])
                     }
                     if (ok) {
                         bodyObj["slot"] = reqSlot;
+                        // A selectable screen exists only after a successful response.
+                        // A native host reports the actual frame after fitting the box.
+                        auto& source = g_Pool.at(reqSlot);
+                        if (!signInStream && source.worker == worker) {
+                            source.screenSize =
+                                QSize(bodyObj["stream_width"].toInt(source.videoWidth),
+                                      bodyObj["stream_height"].toInt(source.videoHeight));
+                            source.screenId = QUuid::createUuid().toString(QUuid::Id128);
+                        }
                         // A standby on the shared feed says nothing of the
                         // host's two sessions (server/OwnerFeed.h).
                         if (standby && !*ownerFed) g_DualSupport.accepted(hostUuidCopy);
@@ -7365,6 +7374,8 @@ int main(int argc, char* argv[])
                 // As the worker was told: the ceilings held already.
                 sl.videoHeight = cfg["height"].toInt(0);
                 sl.videoWidth = cfg["width"].toInt(0);
+                sl.screenId.clear();
+                sl.screenSize = {};
                 sl.screenKey = captureKeyFor(ownerBackend, appId);
                 sl.fromThisLan = reqFromThisLan;
                 sl.onHostNetwork = reqOnHostNetwork;
@@ -8516,6 +8527,35 @@ int main(int argc, char* argv[])
         return out;
     };
 
+    // The grid and the join route apply the same policy. Never advertise a
+    // sign-in screen, a booth, a per-device seat or a plain HTTP join.
+    const auto screensFor = [&g_Pool, &computerManager, &appSettings, &g_DualSupport, &authManager,
+                             isOwnerSlot](const HttpRequest& req, const QString& uuid) {
+        QList<int> result;
+        if (!req.multiSession || req.lanHttp || req.adminLocked || uuid.isEmpty() ||
+            !appSettings.allowMultipleDevices())
+            return result;
+        const QString token = HttpServer::sessionTokenFromRequest(req);
+        if (token.isEmpty() || authManager.sessionPairingKey(token).isEmpty()) return result;
+        const StreamOwner caller = StreamOwner::of(req.isThisMachine, token);
+        const NvComputer* host = computerManager.getHost(uuid);
+        if (!host) return result;
+        const bool native = host->backendType == NativeHostBackend::typeName();
+        if (!native && ((!host->backendType.isEmpty() && host->backendType != "gamestream") ||
+                        !g_DualSupport.offered(uuid, host->appVersion)))
+            return result;
+        for (int i = 0; i < g_Pool.size(); ++i) {
+            if (!isOwnerSlot(i) || !g_Pool.live(i)) continue;
+            const auto& sl = g_Pool.at(i);
+            if (sl.hostUuid != uuid || sl.screenId.isEmpty() || sl.screenSize.isEmpty() ||
+                sl.owner.sameAs(caller) || sl.appId <= 0 ||
+                !RemoteDesktopReturnPolicy::guestMayStream(native, sl.appId))
+                continue;
+            result.append(i);
+        }
+        return result;
+    };
+
     // The host list's word on the streams of a host where everyone on it
     // shares its app, several devices on one stream (issue #68): how many are
     // not the asking device's own (others_streaming), and whether its
@@ -8525,9 +8565,18 @@ int main(int argc, char* argv[])
     // HTTP, nor to a device whose stream there is the sign-in screen. No
     // client_uniqueid is read: the asking device is its session. Decides
     // nothing, writes no gate line.
-    hostStreamsSeen = [&quitsPerDevice, &stopSessionCheck, &g_Pool,
+    hostStreamsSeen = [&quitsPerDevice, &stopSessionCheck, &g_Pool, screensFor,
                        isOwnerSlot](const HttpRequest& req, const QString& hostUuid) {
         QJsonObject out;
+        QJsonArray screens;
+        for (int i : screensFor(req, hostUuid)) {
+            const auto& sl = g_Pool.at(i);
+            screens.append(QJsonObject{{"id", sl.screenId},
+                                       {"app_id", sl.appId},
+                                       {"width", sl.screenSize.width()},
+                                       {"height", sl.screenSize.height()}});
+        }
+        if (!screens.isEmpty()) out["active_screens"] = screens;
         if (!req.multiSession || hostUuid.isEmpty() || quitsPerDevice(hostUuid)) return out;
         const StopSessionCheck check = stopSessionCheck(req, hostUuid, false);
         bool own = false;
@@ -9208,7 +9257,17 @@ int main(int argc, char* argv[])
         }
         int appId = shareManager.appForSlot(slot);
         bool ownerOnBoundHost = false;
-        if (const int i = g_Pool.ownerSlotFor({}, hostUuid, kOwnerSlots); i >= 0) {
+        const QString screenId = shareManager.boundScreen(slot);
+        QSize screenSize;
+        if (!screenId.isEmpty()) {
+            const int source = g_Pool.screenSlot(hostUuid, appId, screenId);
+            if (source < 0 || !g_Pool.at(source).owner.sameAs(shareManager.seatOwner(slot))) {
+                respond(HttpResponse::json(QJsonObject{{"error", "session_ended"}}, 409));
+                return;
+            }
+            screenSize = g_Pool.at(source).screenSize;
+            ownerOnBoundHost = true;
+        } else if (const int i = g_Pool.ownerSlotFor({}, hostUuid, kOwnerSlots); i >= 0) {
             appId = g_Pool.at(i).appId;
             ownerOnBoundHost = true;
         }
@@ -9305,7 +9364,12 @@ int main(int argc, char* argv[])
             mw::guestprofile::autoHeight(mw::guestprofile::parseScreen(joinBody), aspectRatio,
                                          mw::guestprofile::requestFromTv(joinBody)),
             hostScreenHeight);
-        if (height <= 0) {
+        if (!screenId.isEmpty()) {
+            // Keep the selected stream's pixels regardless of this viewer's
+            // viewport, settings, transport retries or congestion ladder.
+            height = screenSize.height();
+            aspectRatio = double(screenSize.width()) / height;
+        } else if (height <= 0) {
             height = guestAutoHeight;
             qInfo() << "[Session] Player slot" << slot << "Auto:" << height << "lines";
         }
@@ -9397,8 +9461,9 @@ int main(int argc, char* argv[])
         // together (SharedFeed, issue #67 step 2): this is this guest's part of it.
         const bool guestOnLan = clientKind == NetClassify::Kind::Loopback ||
                                 clientKind == NetClassify::Kind::Private || clientSameNetwork;
+        // A screen join must not renegotiate the owner's shared feed.
         const bool onSharedFeed =
-            !req.lanHttp &&
+            screenId.isEmpty() && !req.lanHttp &&
             sharedfeedrules::opensFor(sharedfeedrules::providerOf(host->backendType),
                                       SharedFeed::enabled(appSettings.sharedFeedEnabled()));
         int bitrateKbps = mw::guestprofile::autoBitrateKbps(height, aspectRatio, guestOnLan);
@@ -9407,7 +9472,7 @@ int main(int argc, char* argv[])
         // only ever names a step back. Not on the shared feed: one picture for
         // every guest, which the host's governor already holds to the slowest.
         QJsonArray ladderSteps;
-        if (!onSharedFeed) {
+        if (!onSharedFeed && screenId.isEmpty()) {
             const mw::guestprofile::Picture base{height, bitrateKbps};
             const int degrade = mw::guestprofile::readDegrade(joinBody);
             for (int n = 0; n <= mw::guestprofile::kDegradeMax; ++n) {
@@ -9428,7 +9493,8 @@ int main(int argc, char* argv[])
         const QJsonObject guestLadder{
             {QStringLiteral("degrade"), onSharedFeed ? 0 : mw::guestprofile::readDegrade(joinBody)},
             {QStringLiteral("steps"), ladderSteps}};
-        const int width = static_cast<int>(height * aspectRatio + 0.5) & ~1;
+        const int width = screenId.isEmpty() ? (static_cast<int>(height * aspectRatio + 0.5) & ~1)
+                                             : screenSize.width();
         // As the owner's: its line in the connection history.
         ConnectionHistory::Entry historyLine;
         historyLine.address = AuthManager::cleanClientAddress(req.clientAddress);
@@ -9524,6 +9590,7 @@ int main(int argc, char* argv[])
         // invitation names, and only that one — once: a later rung of their
         // chain resumes what the first one launched.
         cfg["preferResume"] = !coldStart || (chainRelaunch && g_LiveSunshineUids.contains(uid));
+        cfg["resumeOnly"] = !screenId.isEmpty();
         // The host the player typed, so the signaling URL they get back
         // points at the same place — an empty one made the browser fall
         // back to /ws and land on the owner's signaling server.
@@ -9870,9 +9937,17 @@ int main(int argc, char* argv[])
                                    NativeHostBackend::usesVirtualDisplay(appId);
         auto startWorker = [worker, respond, slot, appId, &g_Pool, hostUuidCopy, uid, onFeed,
                             feedTicket, &sharedFeed, virtualStream, &guestStreamOwner, &heldStreams,
+                            screenId, &shareManager,
                             guestBackend = host->backendType](QJsonObject withHole) {
             // Quitting: no new worker (common/QuitSignals.h).
             if (mw::quitting()) return;
+            // Port allocation can outlive the selected worker or the guest seat.
+            if (!screenId.isEmpty() && (shareManager.boundScreen(slot) != screenId ||
+                                        g_Pool.screenSlot(hostUuidCopy, appId, screenId) < 0)) {
+                worker->deleteLater();
+                respond(HttpResponse::json(QJsonObject{{"error", "session_ended"}}, 409));
+                return;
+            }
             // On our virtual display: the display it took the primary role
             // from, as the owner path.
             if (virtualStream) withHole["previousPrimary"] = NativeHostBackend::previousPrimary();
@@ -9981,7 +10056,7 @@ int main(int argc, char* argv[])
         // Already on — the owner's, another guest's, a grace running out — it
         // is left as it is: a new mode would take it from whoever watches it.
         std::function<void()> readyThenStart = claimThenStart;
-        if (host->backendType == NativeHostBackend::typeName() &&
+        if (screenId.isEmpty() && host->backendType == NativeHostBackend::typeName() &&
             NativeHostBackend::usesVirtualDisplay(appId)) {
             // As the owner's /start: 240 Hz on Windows whatever the stream's.
             const int vdRefresh =
@@ -10136,6 +10211,17 @@ int main(int argc, char* argv[])
         server.reportAuthFailure(address);
     };
     joinDeps.ownerStream = joinStreamOf;
+    joinDeps.screen = [screensFor, &g_Pool](const HttpRequest& req, const QString& uuid, int appId,
+                                            const QString& screenId) {
+        JoinRoutesDeps::Stream selected;
+        const int index = g_Pool.screenSlot(uuid, appId, screenId);
+        if (index >= 0 && screensFor(req, uuid).contains(index)) {
+            selected.live = true;
+            selected.appId = appId;
+            selected.owner = g_Pool.at(index).owner;
+        }
+        return selected;
+    };
     joinDeps.pin = [&appSettings]() { return appSettings.multiSessionPin(); };
     joinDeps.ceiling = [&appSettings]() { return appSettings.multiSessionLevel(); };
     joinDeps.nowMs = []() { return QDateTime::currentMSecsSinceEpoch(); };

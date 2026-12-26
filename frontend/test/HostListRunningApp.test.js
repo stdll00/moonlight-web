@@ -61,6 +61,25 @@ describe('the running app card', () => {
         vi.restoreAllMocks();
     });
 
+    it('offers a live screen beside the apps and drops it on the next poll', () => {
+        const screen = { id: 'a'.repeat(32), app_id: 2, width: 3840, height: 2160 };
+        mount({ active_screens: [screen, { ...screen, id: '' }] });
+        view.onLaunchApp = vi.fn();
+        view.onJoinScreen = vi.fn();
+        const cards = container.querySelectorAll('.app-card');
+        expect(cards.length).toBe(3);
+        expect(cards[0].textContent).toContain('3840×2160');
+        expect(cards[0].textContent).toContain('Cyberpunk 2077');
+        expect(cards[0].querySelector('.app-card-quit')).toBeNull();
+        cards[0].click();
+        expect(view.onJoinScreen).toHaveBeenCalledWith(view.hosts[0], screen);
+        expect(view.onLaunchApp).not.toHaveBeenCalled();
+        view.hosts[0].activeScreens = [];
+        view.renderList();
+        expect(container.querySelector('.screen-card')).toBeNull();
+        expect(cardOf(2)).toBeTruthy();
+    });
+
     it('marks the running app, and only that one, with a badge and a Quit button', () => {
         mount({ resumableApps: true, currentGameId: 2 });
 

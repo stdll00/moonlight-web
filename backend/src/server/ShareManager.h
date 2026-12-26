@@ -254,6 +254,9 @@ public:
     /// one seat per host: boothSeatOf() finds it, so a second join hands the
     /// same seat back instead of filling the room.
     void markHolder(int slot, const QString& holder);
+    // A screen selected in the app grid. Empty for ordinary invitations and joins.
+    void bindScreen(int slot, const QString& screenId);
+    QString boundScreen(int slot);
     /// A joined seat that a TV on plain HTTP holds: said on the board and to
     /// the one who started the stream. Runtime only, like the seat.
     void markPlainHttp(int slot);
@@ -502,6 +505,7 @@ private:
         /// named after the machine that joined, never saved.
         bool booth = false;
         QString label;
+        QString screenId;       ///< runtime only, never restored after a restart
         QString holder;         ///< booth only: who joined (markHolder), a digest
         bool plainHttp = false; ///< booth only: a TV on plain HTTP (markPlainHttp)
         QString entryLevel;     ///< booth only: the level it was opened at (markEntry)

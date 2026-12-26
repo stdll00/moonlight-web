@@ -595,3 +595,27 @@
         display: none;
     }
 }
+
+.screen-card .app-card-image {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: var(--space-3);
+    background: linear-gradient(155deg, var(--accent-soft), var(--surface-2));
+    border: 1px solid var(--accent-1);
+    color: var(--accent-1);
+}
+.screen-card svg {
+    width: 42%;
+}
+.screen-card strong {
+    font: 600 clamp(12px, 10cqi, 20px) var(--font-mono);
+}
+.screen-card .app-card-image span {
+    max-width: 90%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--text-1);
+}

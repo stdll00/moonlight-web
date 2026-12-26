@@ -336,6 +336,7 @@
         "openSecure": "Abrir página segura"
     },
     "apps": {
+        "joinScreen": "Entrar na tela atual",
         "backToHosts": "← Voltar aos hosts",
         "empty": "Nenhum aplicativo encontrado",
         "loading": "Carregando aplicativos...",
@@ -1065,6 +1066,7 @@
         "unavailable": "O feedback está indisponível no momento"
     },
     "stream": {
+        "sendKeys": "Enviar teclas",
         "stop": "Parar",
         "stopStreaming": "Parar transmissão",
         "connecting": "Conectando...",

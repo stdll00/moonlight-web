@@ -365,6 +365,17 @@ void ShareManager::markHolder(int slot, const QString& holder)
         s->activation.holder = holder;
 }
 
+void ShareManager::bindScreen(int slot, const QString& screenId)
+{
+    if (isBooth(slot)) m_Slots[slot].activation.screenId = screenId;
+}
+
+QString ShareManager::boundScreen(int slot)
+{
+    const Slot* s = slotFor(slot);
+    return s && s->activation.live() ? s->activation.screenId : QString();
+}
+
 void ShareManager::markPlainHttp(int slot)
 {
     Slot* s = slotFor(slot);

@@ -336,6 +336,7 @@
         "openSecure": "Sichere Seite öffnen"
     },
     "apps": {
+        "joinScreen": "Bildschirm beitreten",
         "backToHosts": "← Zurück zu den Hosts",
         "empty": "Keine Anwendungen gefunden",
         "loading": "Anwendungen werden geladen...",
@@ -1065,6 +1066,7 @@
         "unavailable": "Feedback ist gerade nicht verfügbar"
     },
     "stream": {
+        "sendKeys": "Tasten senden",
         "stop": "Stoppen",
         "stopStreaming": "Streaming stoppen",
         "connecting": "Verbinden...",

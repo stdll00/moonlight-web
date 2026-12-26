@@ -255,14 +255,18 @@ void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin
                                                         deps](const HttpRequest& req) {
         // Quitting: no stream starts, nothing is touched (QuitRefusal.h).
         if (mw::quitting()) return mw::quittingRefusal();
-        // Several devices on one stream is off: no such route.
         if (!req.multiSession) return refusal(QStringLiteral("not_found"), 404);
         const QString hostUuid = req.pathParams.value(QStringLiteral("id"));
         if (hostUuid.isEmpty()) return refusal(QStringLiteral("host_required"), 400);
         const QJsonObject body = QJsonDocument::fromJson(req.body).object();
         const int appId = body.value(QStringLiteral("app_id")).toInt(-1);
-        const JoinRoutesDeps::Stream stream =
-            deps.ownerStream ? deps.ownerStream(hostUuid, appId) : JoinRoutesDeps::Stream{};
+        const bool selected = body.contains(QStringLiteral("screen_id"));
+        const QString screenId = body.value(QStringLiteral("screen_id")).toString();
+        if (selected && (!deps.screen || screenId.isEmpty() || req.lanHttp || req.adminLocked))
+            return refusal(QStringLiteral("not_found"), 404);
+        const JoinRoutesDeps::Stream stream = selected ? deps.screen(req, hostUuid, appId, screenId)
+                                              : deps.ownerStream ? deps.ownerStream(hostUuid, appId)
+                                                                 : JoinRoutesDeps::Stream{};
         // A host that gives each device its own session has no stream of
         // somebody else's to join: said plainly.
         if (!stream.supported) return refusal(QStringLiteral("multi_session_unsupported"), 409);
@@ -330,6 +334,8 @@ void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin
         QString cookie;
         int slot = share.boothSeatOf(hostUuid, holder);
         if (slot >= 0) {
+            if (share.boundScreen(slot) != screenId)
+                return refusal(QStringLiteral("room_full"), 503);
             if (!share.reissueBound(slot, link, cookie))
                 return refusal(QStringLiteral("room_full"), 503);
             Logger::info(QStringLiteral("[Join] Slot %1 handed back to its holder on host %2")
@@ -350,6 +356,7 @@ void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin
                                      multiSessionPermissionsFor(level), label, agent, link, cookie))
                 return refusal(QStringLiteral("room_full"), 503);
             share.markHolder(slot, holder);
+            if (selected) share.bindScreen(slot, screenId);
             share.markEntry(slot, level, address);
             if (lanHttp) share.markPlainHttp(slot);
             Logger::info(

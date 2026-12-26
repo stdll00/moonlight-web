@@ -387,7 +387,7 @@ const isStartCancelled = (err) => err?.message === START_CANCELLED && err.startC
  * @typedef {object} GuestLeg
  * @property {string} token the seat's invitation token
  * @property {GuestLadder} ladder the congestion ladder, across the relaunches
- * @property {{host: object, app: object|null, settings: object}|null} joined
+ * @property {{host: object, app: object|null, settings: object, screen?: object}|null} joined
  *           the joined device's host, app and own streaming settings
  * @property {boolean} [live] a joined device's stream reached the screen once
  * @property {() => any} info what the host said of the invitation (player/info)
@@ -923,6 +923,7 @@ export const MoonlightApp = {
                 playerMode: true,
                 // The owner's bar and settings, a guest's seat.
                 joined: !!leg.joined,
+                existingScreen: leg.joined?.screen,
                 shareToken: leg.token,
                 // One controller per invitation: the one picked on the
                 // join screen, when the invitation allows a gamepad.
@@ -1332,6 +1333,8 @@ export const MoonlightApp = {
 
         this.hostListView = new HostListView(main, { plainHttp: this._plainHttpTv === true });
         this.hostListView.onLaunchApp = (host, app) => this.launchApp(host, app);
+        this.hostListView.onJoinScreen = (host, screen) =>
+            this._showJoinPrompt(host, { app_id: screen.app_id, screen });
         this.hostListView.onAppLink = (host, app) => this._shareAppLink(host, app);
         this.hostListView.memoryKey = currentInstanceRef(tunnelHostId()).id;
         this.hostListView.canAdminister = !!this._hasAdminAccess;
@@ -3795,7 +3798,7 @@ export const MoonlightApp = {
      * info's device streams this host. This one may join their stream, with
      * the server's PIN when it asks for one; nothing here ends theirs.
      * @param {object} host
-     * @param {{owner?: string, app_id?: number, join_offered?: boolean}} info what the host said of their stream
+     * @param {{owner?: string, app_id?: number, join_offered?: boolean, screen?: {id:string, width:number, height:number}}} info what the host said of their stream
      */
     async _showJoinPrompt(host, info) {
         if (document.querySelector('.ms-join-overlay')) return;
@@ -3823,7 +3826,11 @@ export const MoonlightApp = {
             hostName,
             ownerName:
                 (info && typeof info.owner === 'string' && info.owner) || t('multiSession.someone'),
-            theirApp: theirs ? theirs.name : t('appRunning.unknownApp'),
+            theirApp: info?.screen
+                ? `${theirs?.name || hostName} · ${info.screen.width}×${info.screen.height}`
+                : theirs
+                  ? theirs.name
+                  : t('appRunning.unknownApp'),
             pinRequired: !plainHttpTv && BackendClient.multiSessionPinRequired === true,
             // The server's word: no session on this PC, no Join it would take.
             joinOffered: !(info && info.join_offered === false),
@@ -3838,6 +3845,7 @@ export const MoonlightApp = {
                 try {
                     const joined = await BackendClient.joinStream(host.uuid, theirAppId, pin, {
                         plainHttpTv,
+                        screenId: info?.screen?.id,
                     });
                     // The seat's invitation ("/p/<token>"); its cookie is set
                     // (on plain HTTP, the server keeps it for this TV).
@@ -3851,7 +3859,7 @@ export const MoonlightApp = {
                 }
                 // Not awaited: the dialog goes, and the stream opens on this
                 // page as the owner's does.
-                this._openJoinedStream(host, theirs || null, token);
+                this._openJoinedStream(host, theirs || null, token, info?.screen);
             },
             onCancel: () => {
                 if (this.hostListView) {
@@ -3871,9 +3879,9 @@ export const MoonlightApp = {
      * @param {object|null} app their app, when this list knows it
      * @param {string} token
      */
-    async _openJoinedStream(host, app, token) {
+    async _openJoinedStream(host, app, token, screen = undefined) {
         const hostName = host.displayName || host.name || '';
-        if (app) Toast.info(t('launch.launching', { name: app.name }));
+        if (app && !screen) Toast.info(t('launch.launching', { name: app.name }));
         /** @type {GuestLeg|null} */
         let leg = null;
         try {
@@ -3897,7 +3905,7 @@ export const MoonlightApp = {
             leg = {
                 token,
                 ladder: new GuestLadder(),
-                joined: { host, app, settings },
+                joined: { host, app, settings, screen },
                 info: () => info || {},
                 onJoin: (args, transportIndex, c, rejoin) =>
                     this._runGuestLeg(

@@ -183,6 +183,66 @@ describe('a TV remote in a stream', () => {
         expect(v.pad.paused).toBe(false);
     });
 
+    it('updates the screen size badge from the decoded frame', () => {
+        const v = Object.create(P);
+        v._screenSizeBadge = document.createElement('span');
+        v._resolution = '3840×2160';
+        expect(v._screenSizeBadge.textContent).toBe('3840×2160');
+        v._resolution = '1920×1080';
+        expect(v._screenSizeBadge.textContent).toBe('1920×1080');
+    });
+
+    it('sends a complete toolbar chord and keeps modifier selection local', () => {
+        const v = view({
+            _rootEl: document.body.appendChild(document.createElement('div')),
+            _mouseAllowed: false,
+            _disarmPointerCapture: vi.fn(),
+            _hideShortcutsSlide: vi.fn(),
+            _touchPadAvailable: () => false,
+            _controlsHelpOptions: P._controlsHelpOptions,
+            _closeStreamPanel: P._closeStreamPanel,
+        });
+        const buttons = () => [...document.querySelectorAll('.send-keys-grid button')];
+        const press = (label) =>
+            buttons()
+                .find((b) => b.textContent === label)
+                .click();
+        P._openControlsHelp.call(v, true);
+        expect(buttons()).toHaveLength(0);
+        v._mouseAllowed = true;
+        P._openControlsHelp.call(v, true);
+        expect(buttons()).toHaveLength(16);
+        press('Alt');
+        press('Alt');
+        press('Ctrl');
+        press('Shift');
+        expect(v.sent).toEqual([]);
+        press('F12');
+        expect(v.sent.map((m) => [m.type, m.code, m.keyCode])).toEqual([
+            ['keydown', 'ControlLeft', 0x11],
+            ['keydown', 'ShiftLeft', 0x10],
+            ['keydown', 'F12', 0x7b],
+            ['keyup', 'F12', 0x7b],
+            ['keyup', 'ShiftLeft', 0x10],
+            ['keyup', 'ControlLeft', 0x11],
+        ]);
+        expect(v.sent[2]).toMatchObject({
+            ctrlKey: true,
+            shiftKey: true,
+            altKey: false,
+            chord: true,
+        });
+        expect(v._heldPhysKeys.size).toBe(0);
+        expect(buttons()).toHaveLength(0);
+        P._openControlsHelp.call(v, true);
+        press('Esc');
+        expect(v.sent.slice(6).map((m) => [m.type, m.keyCode])).toEqual([
+            ['keydown', 27],
+            ['keyup', 27],
+        ]);
+        expect(v._heldPhysKeys.size).toBe(0);
+    });
+
     it('returns keyboard input to the stream when toolbar help closes', () => {
         const root = document.body.appendChild(document.createElement('div'));
         root.innerHTML = '<button class="stream-help-btn">?</button><div tabindex="-1"></div>';

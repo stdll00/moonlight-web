@@ -177,6 +177,14 @@ Open the same desktop or running app from each paired browser over HTTPS. With s
 
 Sunshine and Apollo must support simultaneous streams of the same app. If the host is known to allow just one, MoonlightWeb declines the new connection and keeps the existing stream. **Quit** on the running app still ends it for everyone. Plain HTTP TV access, the Windows sign-in screen, and streams with PINs retain their existing restrictions.
 
+### Join the current screen (fork)
+
+Start a game on the TV, then open the same server over HTTPS in a paired browser on your Mac. Choose **Join current screen** at the start of the app grid, check the app and resolution, and enter the join PIN if prompted. The Mac sends keyboard input and shows the received resolution in the lower left. Joining uses the existing stream size and never launches the game. Leaving on the Mac keeps the TV connected.
+
+This requires both `multi_session_enabled` and `allow_multiple_devices` (on by default) and a native host or a GameStream host that supports simultaneous streams. The extra stream uses encoder capacity and bandwidth. Sign-in screens, booths and independent Wolf or MultiSeat sessions are excluded.
+
+For mouse input, open the header with the handle at the top and click the keyboard beside **?**. Select any combination of **Ctrl**, **Alt** and **Shift**, then click **Esc** or **F1–F12**. The shortcut is sent once and the panel closes. The button requires keyboard access. The physical Fn key stays local.
+
 ## Session sharing
 
 The **sharing board** invites up to four people into your session, each with their own stream, resolution and bitrate. Open it from the **Share** button of a running stream, or from a host's ⋯ menu before anything is streaming (the first guest's PIN then starts the app).

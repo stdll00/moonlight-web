@@ -282,6 +282,20 @@ describe('the join', () => {
         });
     });
 
+    it('joins the selected screen with proof and without viewport overrides', async () => {
+        const post = vi
+            .spyOn(BackendClient, 'post')
+            .mockResolvedValueOnce({ nonce: 'N', host_id: 'HID' })
+            .mockResolvedValueOnce({ status: 'ok' });
+        await BackendClient.joinStream('host-A', 7, '', { screenId: 'screen-a' });
+        expect(post).toHaveBeenNthCalledWith(1, '/api/share/owner-proof', {});
+        expect(post).toHaveBeenLastCalledWith('/api/hosts/host-A/join', {
+            app_id: 7,
+            screen_id: 'screen-a',
+            owner_proof: { nonce: 'N', sig: 'SIG' },
+        });
+    });
+
     it('sends no PIN and no app it was not given', async () => {
         const post = vi
             .spyOn(BackendClient, 'post')

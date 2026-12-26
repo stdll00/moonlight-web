@@ -21,6 +21,7 @@
 
 #include <QObject>
 #include <QPointer>
+#include <QSize>
 #include <QString>
 #include <QVector>
 
@@ -76,6 +77,9 @@ public:
         // guest's seat and a free slot.
         int videoHeight = 0;
         int videoWidth = 0;
+        // Issued only after the worker answers. Never expose its stream or session token.
+        QString screenId;
+        QSize screenSize;
         // A guest's seat: the owner of the stream it shows (MultiSessionGate::
         // streamOwnerOf), set as its stream starts. Unknown on the owner's slots.
         StreamOwner streamOwner;
@@ -145,6 +149,7 @@ public:
     static QString wsPath(int index);
 
     bool live(int index) const;
+    int screenSlot(const QString& host, int appId, const QString& screenId) const;
     int liveCount() const;
     /// A slot streams, or is being set up for a stream (a client or a session
     /// on it, its worker not there yet): a restart of the server for a setting

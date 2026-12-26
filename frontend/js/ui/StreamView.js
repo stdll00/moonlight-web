@@ -28,6 +28,7 @@ import { DecoderErrorTrail } from '../stream/DecoderErrorTrail.js';
 import { StallTest, parseStallTest } from '../stream/StallTest.js';
 import { BackendClient } from '../api/BackendClient.js';
 import { Toast } from './Toast.js';
+import { sendKeysGrid } from './SendKeys.js';
 import { StatsGraph } from './StatsGraph.js';
 import { AudioPipeline } from '../audio/AudioPipeline.js';
 import * as streamVolume from '../audio/streamVolume.js';
@@ -776,6 +777,7 @@ export class StreamView {
         // the owner's bar and its own settings otherwise. _guestUi: an
         // invitation's guest, with only what its join screen gave it.
         this._joined = this._playerMode && opts.joined === true;
+        this._existingScreen = this._joined && opts.existingScreen;
         this._guestUi = this._playerMode && !this._joined;
         // ── A TV on plain HTTP (issue #42) ──────────────────────────────────
         // Signed in by the code it showed, never paired with a PIN: no browser
@@ -2682,6 +2684,14 @@ export class StreamView {
                                    )}</button>`
                         : ''
                 }
+                <button type="button" class="btn btn-secondary stream-keys-btn stream-ctl-prestart"
+                        aria-haspopup="dialog" aria-label="${escapeHtml(t('stream.sendKeys'))}"
+                        title="${escapeHtml(t('stream.sendKeys'))}" ${this._mouseAllowed ? '' : 'hidden'}>
+                    <svg width="20" height="16" viewBox="0 0 20 16" fill="none" stroke="currentColor" aria-hidden="true">
+                        <rect x="1" y="2" width="18" height="12" rx="2"/>
+                        <path d="M4 6h2m1 0h2m1 0h2m1 0h3M4 8.5h2m1 0h2m1 0h2m1 0h3M6 11h8" stroke-width="1.5"/>
+                    </svg>
+                </button>
                 <button type="button" class="btn btn-secondary stream-help-btn" aria-haspopup="dialog"
                         aria-label="${escapeHtml(t('stream.controlsHelp'))}"
                         title="${escapeHtml(t('stream.controlsHelp'))}">?</button>
@@ -2878,6 +2888,14 @@ export class StreamView {
 
         /** @type {HTMLElement} */ (el.querySelector('#btn-stream-quit')).onclick = () =>
             this._handleManualQuit();
+        if (this._existingScreen) {
+            this._screenSizeBadge = document.createElement('span');
+            this._screenSizeBadge.className = 'stream-session-size';
+            this._screenSizeBadge.textContent = `${this._existingScreen.width}×${this._existingScreen.height}`;
+            el.appendChild(this._screenSizeBadge);
+        }
+        this._sendKeysBtn = /** @type {HTMLButtonElement} */ (el.querySelector('.stream-keys-btn'));
+        this._sendKeysBtn.addEventListener('click', () => this._openControlsHelp(true));
         for (const btn of el.querySelectorAll('.stream-help-btn')) {
             btn.addEventListener('click', () => this._openControlsHelp());
         }
@@ -4941,6 +4959,7 @@ export class StreamView {
         const consoleBtn = this._rootEl.querySelector('#btn-stream-console');
         if (consoleBtn) consoleBtn.classList.remove('stream-ctl-prestart');
         if (this._kbdBtn) this._kbdBtn.classList.remove('stream-ctl-prestart');
+        this._sendKeysBtn?.classList.remove('stream-ctl-prestart');
         this._mountGamepadButton();
         this._mountTouchPad();
         this._mountMicButton();
@@ -11715,6 +11734,9 @@ export class StreamView {
         this._mouseAllowed = allowed;
         console.log(`[StreamView] Mouse ${allowed ? 'given to' : 'taken from'} this viewer`);
         if (this._kbdBtn) this._kbdBtn.hidden = !allowed;
+        if (this._sendKeysBtn) this._sendKeysBtn.hidden = !allowed;
+        if (!allowed && this._streamPanel?.querySelector('.send-keys-grid'))
+            this._closeStreamPanel();
         this._syncNativeZoomButton();
         if (allowed) {
             this._lockRefusalKnown();
@@ -11931,7 +11953,7 @@ export class StreamView {
         return !!el.closest(
             'input, textarea, select, [contenteditable="true"], ' +
                 '.share-popin-overlay, .share-board-overlay, .gamepad-remap-overlay, ' +
-                '.ms-people-overlay, .stream-help-btn',
+                '.ms-people-overlay, .stream-help-btn, .stream-keys-btn',
         );
     }
 
@@ -14469,7 +14491,20 @@ export class StreamView {
             shortcutsGridHtml(opts);
     }
 
-    _openControlsHelp() {
+    // All decoder paths report their actual frame here, including a change
+    // of the source display while watching it.
+    get _resolution() {
+        return this._frameResolution;
+    }
+
+    set _resolution(size) {
+        this._frameResolution = size;
+        if (size && this._screenSizeBadge && this._screenSizeBadge.textContent !== size)
+            this._screenSizeBadge.textContent = size;
+    }
+
+    _openControlsHelp(sendKeys = false) {
+        if (sendKeys && !this._mouseAllowed) return;
         if (this._streamPanel || !this._rootEl || this._quitting || this._manualQuitting) return;
         this._closeRemoteMenu();
         this._hideShortcutsSlide();
@@ -14482,21 +14517,46 @@ export class StreamView {
         this._holdPads('stream-panel');
 
         const opts = this._controlsHelpOptions();
-        const title = escapeHtml(t('stream.controlsHelp'));
-        const keyboard = { touch: false, isMac: opts.isMac };
+        const title = escapeHtml(t(sendKeys ? 'stream.sendKeys' : 'stream.controlsHelp'));
+        const keyboard = { touch: false, touchScreen: false, isMac: opts.isMac };
         const panel = document.createElement('div');
         panel.className = 'share-popin-overlay stream-panel';
         panel.innerHTML = `
             <div class="share-popin stream-panel-box" role="dialog" aria-modal="true" aria-label="${title}">
                 <h2>${title}</h2>
-                <h3>${escapeHtml(shortcutsTitle(opts))}</h3>
+                ${
+                    sendKeys
+                        ? ''
+                        : `<h3>${escapeHtml(shortcutsTitle(opts))}</h3>
                 ${shortcutsGridHtml(opts)}
-                ${opts.touch || opts.remote ? `<h3>${escapeHtml(shortcutsTitle(keyboard))}</h3>${shortcutsGridHtml(keyboard)}` : ''}
+                ${opts.touch || opts.remote ? `<h3>${escapeHtml(shortcutsTitle(keyboard))}</h3>${shortcutsGridHtml(keyboard)}` : ''}`
+                }
                 <div class="stream-panel-actions">
-                    ${this._playerMode ? '' : `<button type="button" class="btn btn-secondary" data-open-settings>${escapeHtml(t('settings.title'))}</button>`}
+                    ${sendKeys || this._playerMode ? '' : `<button type="button" class="btn btn-secondary" data-open-settings>${escapeHtml(t('settings.title'))}</button>`}
                     <button type="button" class="btn" data-close-panel data-nav-initial>${escapeHtml(t('common.close'))}</button>
                 </div>
             </div>`;
+        if (sendKeys) {
+            panel.classList.add('stream-key-panel');
+            const grid = sendKeysGrid(
+                (code, mods, down) => {
+                    if (!this._mouseAllowed || this._streamPanel !== panel) return;
+                    this._sendKeyEvent({
+                        type: down ? 'keydown' : 'keyup',
+                        keyCode: StreamView.WINDOWS_VK_BY_CODE[code],
+                        code,
+                        key: code,
+                        chord: true,
+                        ...mods,
+                    });
+                },
+                () => this._closeStreamPanel(),
+            );
+            panel.querySelector('.stream-panel-actions').before(grid);
+            panel.addEventListener('click', (e) => {
+                if (e.target === panel) this._closeStreamPanel();
+            });
+        }
         panel.addEventListener('keydown', (e) => {
             if (e.key !== 'Escape' || e.defaultPrevented) return;
             e.preventDefault();

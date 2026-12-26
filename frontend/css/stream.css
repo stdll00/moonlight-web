@@ -2928,3 +2928,39 @@ body.streaming-active::after {
     padding: 14px 18px;
     font-size: 1rem;
 }
+
+.stream-session-size {
+    position: absolute;
+    bottom: max(10px, env(safe-area-inset-bottom));
+    left: max(10px, env(safe-area-inset-left));
+    z-index: 12;
+    pointer-events: none;
+    border-radius: 4px;
+    padding: 3px 7px;
+    color: #fff;
+    background: rgb(0 0 0 / 65%);
+    font: 12px var(--font-mono);
+}
+.stream-header .stream-keys-btn {
+    padding-inline: 8px;
+    margin-inline-end: 6px;
+}
+.stream-keys-btn[hidden] {
+    display: none;
+}
+.stream-key-panel .stream-panel-box {
+    width: min(400px, 100%);
+}
+.send-keys-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+}
+.send-keys-grid button {
+    min-height: 40px;
+    padding-inline: 4px;
+}
+.send-keys-grid [aria-pressed='true'] {
+    color: var(--on-accent);
+    background: var(--neon-cyan);
+}

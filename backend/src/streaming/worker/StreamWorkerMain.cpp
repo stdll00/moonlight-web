@@ -1460,6 +1460,7 @@ int runStreamWorker(QCoreApplication& app)
     session->setBackend(backend);
     session->setClientUniqueId(cfg["clientUniqueId"].toString());
     session->setPreferResume(cfg["preferResume"].toBool(false));
+    session->setResumeOnly(cfg["resumeOnly"].toBool(false));
     // Absent (an older parent) → Public: the conservative reading, since every
     // non-Public verdict grants something.
     session->setClientKind(NetClassify::fromString(cfg["clientKind"].toString()));

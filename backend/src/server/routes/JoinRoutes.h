@@ -62,6 +62,8 @@ struct JoinRoutesDeps
     };
     /// The owner stream of @p hostUuid, on @p appId when one is named (>0).
     std::function<Stream(const QString& hostUuid, int appId)> ownerStream;
+    /// Explicit app-grid joins resolve one live screen, never an invitation or a cold start.
+    std::function<Stream(const HttpRequest&, const QString&, int, const QString&)> screen;
     /// The stream join PIN: empty while none is asked (AppSettings::multiSessionPin).
     std::function<QString()> pin;
     /// Whether a token is an ephemeral session (AuthManager::isEphemeralSession)
@@ -103,7 +105,8 @@ std::optional<HttpResponse> joinedLevelRefusal(ShareManager& share, const QStrin
 
 /// POST /api/hosts/:id/join — {app_id?, pin?, owner_proof} (issue #68): a
 /// device already signed in joins the stream someone else is watching on that
-/// host. Only while multi_session_enabled is on (HttpRequest::multiSession), to
+/// host. Normal joins require multi_session_enabled. An explicit screen_id also
+/// requires the screen policy, a matching live owner and HTTPS. Both are limited to
 /// a signed-in session that proves its pairing key for that action on that
 /// host, and with the stream join PIN while it is on. The PIN only ever travels
 /// in the POST body, never in a URL, a log or an answer. Its seat has every

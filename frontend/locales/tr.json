@@ -336,6 +336,7 @@
         "openSecure": "Güvenli sayfayı aç"
     },
     "apps": {
+        "joinScreen": "Mevcut ekrana katıl",
         "backToHosts": "← Ana Bilgisayarlara dön",
         "empty": "Uygulama bulunamadı",
         "loading": "Uygulamalar yükleniyor...",
@@ -1065,6 +1066,7 @@
         "unavailable": "Geri bildirim şu anda kullanılamıyor"
     },
     "stream": {
+        "sendKeys": "Tuş gönder",
         "stop": "Durdur",
         "stopStreaming": "Yayını Durdur",
         "connecting": "Bağlanıyor...",

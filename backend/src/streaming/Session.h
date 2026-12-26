@@ -360,6 +360,7 @@ public:
     /// resolution/bitrate). The launch↔resume self-heal still covers a stale
     /// hint (e.g. the app just exited).
     void setPreferResume(bool prefer) { m_PreferResume = prefer; }
+    void setResumeOnly(bool only) { m_ResumeOnly = only; }
 
     /// Set the actual HTTPS port used by HttpServer (may differ from 443
     /// due to port fallback). Used to construct the correct wsUrl() for
@@ -570,6 +571,7 @@ private:
     QString m_ClientUniqueId;
     /// Resume directly instead of launching (see setPreferResume).
     bool m_PreferResume = false;
+    bool m_ResumeOnly = false;
     QNetworkReply* m_LaunchReply = nullptr;
     /// Track which start paths we've tried, so launch↔resume fallback (used when
     /// the registry hint is stale) terminates instead of looping.
