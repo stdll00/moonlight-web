@@ -93,8 +93,12 @@ describe('SettingsView on-screen controller section', () => {
         expect(field('mode').value).toBe('auto');
         expect(field('vibrate').checked).toBe(true);
         expect(field('outside').value).toBe('mouse');
-        // Size, opacity and layout are the editor's now, behind one button.
-        for (const gone of ['scale', 'opacity', 'layout']) expect(field(gone)).toBeNull();
+        // Size, opacity, layout, the keyboard and mouse profile and its camera
+        // speed are the editor's, behind one button.
+        for (const gone of ['scale', 'opacity', 'layout', 'profile', 'camera']) {
+            expect(field(gone)).toBeNull();
+        }
+        expect(view.container.textContent).not.toContain('settings.touchPadProfile');
         expect(field('edit').textContent).toContain('text:settings.touchPadCustomizeButton');
     });
 
@@ -121,6 +125,11 @@ describe('SettingsView on-screen controller section', () => {
         expect(view._touchPadSummary()).not.toContain('text:settings.touchPadStyle');
         view._touchPad = touchPadSettings({ touch_pad_style: 'switch' });
         expect(view._touchPadSummary().split(' · ')[0]).toBe('text:settings.touchPadStyleSwitch');
+        // The keyboard and mouse profile leads it in its place.
+        view._touchPad = touchPadSettings({ touch_pad_style: 'ps', touch_pad_profile: 'kbm' });
+        const line = view._touchPadSummary();
+        expect(line.split(' · ')[0]).toBe('text:settings.touchPadProfileKbm');
+        expect(line).not.toContain('text:settings.touchPadStyle');
     });
 
     it('keeps an Xbox pad unless a known style was saved', () => {
@@ -131,7 +140,12 @@ describe('SettingsView on-screen controller section', () => {
 
     it('reads back what the viewer set, and what the editor last gave', () => {
         setTouch(true);
-        view._touchPad = touchPadSettings({ touch_pad_scale: 1.2, touch_pad_opacity: 0.45 });
+        view._touchPad = touchPadSettings({
+            touch_pad_scale: 1.2,
+            touch_pad_opacity: 0.45,
+            touch_pad_profile: 'kbm',
+            touch_pad_camera: 1.5,
+        });
         paint();
         field('mode').value = 'always';
         field('vibrate').checked = false;
@@ -144,6 +158,9 @@ describe('SettingsView on-screen controller section', () => {
             outside: 'ignore',
             layout: { preset: 'default', landscape: {}, portrait: {} },
             style: 'xbox',
+            profile: 'kbm',
+            keys: {},
+            camera: 1.5,
         });
     });
 
@@ -207,5 +224,37 @@ describe('SettingsView on-screen controller section', () => {
 
         editor.options.onClosed();
         expect(view._touchPadEditor).toBeNull();
+    });
+
+    it('hands the editor the profile, keys and camera speed, and keeps what it gives', () => {
+        setTouch(true);
+        view._touchPad = touchPadSettings({ touch_pad_keys: { a: 'KeyF' }, touch_pad_camera: 2 });
+        paint();
+        field('edit').click();
+        const editor = editors[editors.length - 1];
+        expect(editor.options.profile).toBe('pad');
+        expect(editor.options.keys).toEqual({ a: 'KeyF' });
+        expect(editor.options.camera).toBe(2);
+        // Picked in the editor's controller type list, kept at Done.
+        editor.options.onChange(view._touchPad.layout, {
+            scale: 0.85,
+            opacity: 0.7,
+            style: 'xbox',
+            profile: 'kbm',
+            keys: { rt: 'MouseLeft' },
+            camera: 0.75,
+        });
+        const read = view._readTouchPadSection();
+        expect(read.keys).toEqual({ rt: 'MouseLeft' });
+        expect(read.profile).toBe('kbm');
+        expect(read.camera).toBe(0.75);
+        expect(field('summary').textContent).toContain('text:settings.touchPadProfileKbm');
+        // And back to a pad the same way.
+        editors[editors.length - 1].options.onChange(view._touchPad.layout, {
+            ...view._touchPad,
+            profile: 'pad',
+        });
+        expect(view._readTouchPadSection().profile).toBe('pad');
+        expect(view._readTouchPadSection().camera).toBe(0.75);
     });
 });

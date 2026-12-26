@@ -166,6 +166,9 @@ export class AdminView {
         this._localIp = '';
         // Every IPv4 the backend can be reached on, best (default-route) first.
         this._localIps = [];
+        // The plain HTTP link of each TV listed in lan_http_clients (issue #42):
+        // this machine's address on that TV's subnet. [{client, url}]
+        this._tvLinks = [];
         this._uniqueId = '';
         this._transportMode = 'auto';
         this._availableTransports = [];
@@ -175,6 +178,7 @@ export class AdminView {
         // Off in server.json: the router is never asked, which is not the
         // same thing as a router that did not answer.
         this._upnpEnabled = true;
+        this._upnpNoRouter = false;
         this._customDomain = false;
         this._mediaPortFirst = 48550;
         this._mediaPortLast = 48573;
@@ -449,6 +453,9 @@ export class AdminView {
                     : this._localIp
                       ? [this._localIp]
                       : [];
+            this._tvLinks = Array.isArray(status.lan_http_links)
+                ? status.lan_http_links.filter((l) => l && l.url && l.client)
+                : [];
             this._uniqueId = status.unique_id || '';
             this._consentVersion = status.consent_version || 0;
             this._transportMode = status.transport_mode || 'auto';
@@ -462,6 +469,8 @@ export class AdminView {
                     ? status.router_address_kind
                     : 'unknown';
             this._upnpEnabled = status.upnp_enabled !== false;
+            // No router answered UPnP at all (not "still looking").
+            this._upnpNoRouter = status.upnp_no_router === true;
             this._customDomain = status.custom_domain === true;
             this._mediaPortFirst = status.media_port_first || this._mediaPortFirst;
             this._mediaPortLast = status.media_port_last || this._mediaPortLast;
@@ -1527,6 +1536,14 @@ export class AdminView {
                                 ? `<p id="internet-behind-nat">${t('admin.behindAnotherNat')}</p>`
                                 : ''
                         }
+                        ${
+                            // No router answered UPnP: what that changes, and
+                            // the one port to forward by hand if streams from
+                            // outside fail.
+                            this._upnpEnabled && this._upnpNoRouter
+                                ? `<p id="internet-upnp-no-router">${t('admin.upnpNoRouter', { port: this._mediaPortFirst })}</p>`
+                                : ''
+                        }
                     </div>
 
                     <!-- Error display -->
@@ -1637,7 +1654,7 @@ export class AdminView {
 
                 <!-- Local Access -->
                 ${
-                    this._localIps.length
+                    this._localIps.length || this._tvLinks.length
                         ? `
                 <div class="settings-section">
                     <h3 class="settings-section-title">${t('admin.localAccess')}</h3>
@@ -1651,6 +1668,20 @@ export class AdminView {
                             <button class="btn btn-secondary btn-copy-local" type="button"
                                     data-url="${this.esc(this._buildLocalUrl(ip))}">${t('common.copy')}</button>
                         </div>`,
+                            )
+                            .join('')}
+                        ${this._tvLinks
+                            .map(
+                                (l) => `
+                        <div class="admin-url-row">
+                            <a href="${this.esc(l.url)}" target="_blank" rel="noopener"
+                               class="tunnel-url-link">${this.esc(l.url)}</a>
+                            <button class="btn btn-secondary btn-copy-local" type="button"
+                                    data-url="${this.esc(l.url)}">${t('common.copy')}</button>
+                        </div>
+                        <p class="admin-url-note">${this.esc(
+                            t('admin.localAccessTv', { address: l.client }),
+                        )}</p>`,
                             )
                             .join('')}
                         <p class="settings-hint">
@@ -1957,10 +1988,10 @@ export class AdminView {
                           spellcheck="false"
                           data-token="${this.esc(s.token)}"
                           title="${this.esc(t('admin.editNameTitle'))}">${this.esc(cells.machine)}</span>${plainHttpBadge}${streamingBadge}${shortTvLine}</td>
-                <td>${this._formatDate(s.created_at)}</td>
-                <td>${ip}</td>
-                <td>${location}</td>
-                <td>
+                <td data-label="${this.esc(t('admin.colAuthorized'))}">${this._formatDate(s.created_at)}</td>
+                <td data-label="${this.esc(t('admin.colIp'))}">${ip}</td>
+                <td data-label="${this.esc(t('admin.colLocation'))}">${location}</td>
+                <td class="session-action-cell">
                     <button class="btn btn-danger btn-small btn-session-revoke"
                             data-token="${this.esc(s.token)}"
                             data-machine="${this.esc(cells.machine)}"
@@ -2536,23 +2567,7 @@ export class AdminView {
         // item the OS refused to write must not show as written.
         const autostartChk = this.container.querySelector('#chk-autostart');
         if (autostartChk) {
-            autostartChk.addEventListener('change', async () => {
-                const enabled = autostartChk.checked;
-                try {
-                    const res = await BackendClient.saveAdminSettings({
-                        autostart_enabled: enabled,
-                    });
-                    this._autostartEnabled = res?.autostart_enabled === true;
-                    autostartChk.checked = this._autostartEnabled;
-                    Toast.success(
-                        this._autostartEnabled ? t('admin.autostartOn') : t('admin.autostartOff'),
-                    );
-                } catch (err) {
-                    console.error('[Admin] Failed to save start-at-login setting:', err);
-                    Toast.error(t('admin.saveFailed', { message: err.message }));
-                    autostartChk.checked = !enabled; // revert
-                }
-            });
+            autostartChk.addEventListener('change', () => this._saveAutostart(autostartChk));
         }
 
         // ── Viewers' microphones (issue #69) ───────────────────────────────
@@ -3486,6 +3501,30 @@ export class AdminView {
                         </p>
                     </div>
         `;
+    }
+
+    /**
+     * Save the start-at-login box. The server answers with what the OS now
+     * holds, and the box follows that answer rather than the click. A refusal
+     * by the system says what to do about it, not only that it failed.
+     * @param {HTMLInputElement} chk
+     */
+    async _saveAutostart(chk) {
+        const enabled = chk.checked;
+        try {
+            const res = await BackendClient.saveAdminSettings({ autostart_enabled: enabled });
+            this._autostartEnabled = res?.autostart_enabled === true;
+            chk.checked = this._autostartEnabled;
+            Toast.success(
+                this._autostartEnabled ? t('admin.autostartOn') : t('admin.autostartOff'),
+            );
+        } catch (err) {
+            console.error('[Admin] Failed to save start-at-login setting:', err);
+            if (err?.responseBody?.code === 'autostart_denied')
+                Toast.error(t('admin.autostartDenied'));
+            else Toast.error(t('admin.saveFailed', { message: err.message }));
+            chk.checked = !enabled; // revert
+        }
     }
 
     /**

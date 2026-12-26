@@ -638,18 +638,21 @@ DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
     // finger and needs the host's position only to correct itself. Sparse by
     // construction (throttled at the source), so it rides the input channel
     // like the shape does.
-    connect(m_Shim, &IMediaEngine::cursorMoved, this, [this](double x, double y, bool visible) {
-        if (m_Stopping.load() || !m_InputDc) return;
-        QJsonObject m;
-        m["type"] = "cursorpos";
-        m["x"] = x;
-        m["y"] = y;
-        m["visible"] = visible;
-        QByteArray j = QJsonDocument(m).toJson(QJsonDocument::Compact);
-        try {
-            m_InputDc->send(std::string(j.constData(), j.size()));
-        } catch (const std::exception&) {}
-    });
+    connect(m_Shim, &IMediaEngine::cursorMoved, this,
+            [this](double x, double y, bool visible, bool follow) {
+                if (m_Stopping.load() || !m_InputDc) return;
+                QJsonObject m;
+                m["type"] = "cursorpos";
+                m["x"] = x;
+                m["y"] = y;
+                m["visible"] = visible;
+                // Only for a page that draws the pointer where the host has it.
+                if (follow) m["follow"] = true;
+                QByteArray j = QJsonDocument(m).toJson(QJsonDocument::Compact);
+                try {
+                    m_InputDc->send(std::string(j.constData(), j.size()));
+                } catch (const std::exception&) {}
+            });
 
     // The input gate (native host): the viewer's presses are being dropped,
     // or no longer are. On change only, so it costs nothing in steady state.
@@ -1147,7 +1150,7 @@ void DataChannelRelay::setupPeerConnection(const rtc::Configuration& config)
                    state == rtc::PeerConnection::State::Failed ||
                    state == rtc::PeerConnection::State::Closed) {
             if (!m_Stopping.exchange(true)) {
-                m_Connected = false;
+                if (m_Connected.exchange(false)) m_LinkLost = true;
                 qInfo() << "[DataChannelRelay] PC disconnected/failed/closed";
                 QMetaObject::invokeMethod(
                     this,
@@ -1912,7 +1915,8 @@ void DataChannelRelay::onShimConnectionTerminated(int errorCode)
     // the browser reads the close as a connection error. Any other code is
     // the host side failing (Sunshine crashed, its encoder hung the GPU, the
     // native engine died): the browser link is fine, so say which side went.
-    sendExitNotice(errorCode == ML_ERROR_GRACEFUL_TERMINATION ? "host-ended" : "host-lost");
+    static_assert(ML_ERROR_GRACEFUL_TERMINATION == 0, "exitNoticeForTermination reads 0");
+    sendExitNotice(exitNoticeForTermination(errorCode));
     if (!m_Stopping.exchange(true)) {
         m_Connected = false;
         emit sessionEnded();
@@ -1966,6 +1970,14 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
     // Somebody using the stream, for the idle timeout (InputActivity).
     InputActivity::noteIfActivity(type);
 
+    // A page coming back in another codec says which: one line in the log,
+    // and nothing else done with it — no answer, stamped or not.
+    if (type == QLatin1String("codec_fallback")) {
+        if (const auto line = m_CodecFallbackLog.take(msg))
+            qInfo().noquote() << "[DataChannelRelay] Page codec fallback:" << *line;
+        return;
+    }
+
     // A message the client stamped (the click → flag probe, the uplink bench)
     // is answered once handled, whatever its type: when it arrived, and, by the
     // reply's own time, when its handling (the injection) ended. Measurement
@@ -2011,6 +2023,18 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
         // GameStream host can be told to stop drawing its cursor.
         if (auto* native = qobject_cast<NativeMediaEngine*>(m_Shim))
             native->setCompositeCursor(msg["composite"].toBool(true), msg["cursorPx"].toInt(0));
+        return;
+    }
+
+    if (type == "cursorfollow") {
+        // The page draws the host's pointer where the host has it: its mouse is
+        // captured on a shared feed, whose picture never carries the pointer,
+        // or it has no mouse on the host at all and shows where the pointer
+        // is. It then wants the position as it moves (`cursorpos` with
+        // `follow`). About its own view only, so any guest may ask (InputPolicy).
+        // Native host only.
+        if (auto* native = qobject_cast<NativeMediaEngine*>(m_Shim))
+            native->setPointerFollow(msg["on"].toBool(false));
         return;
     }
 

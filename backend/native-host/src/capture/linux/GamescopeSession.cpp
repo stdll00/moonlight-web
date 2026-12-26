@@ -527,8 +527,16 @@ bool openGamescopeSession(const GamescopeApp& app, int width, int height, int re
 
     const std::string unit = unitFor(app.card);
     GamescopeRecord found;
-    if (parseGamescopeRecord(readFile(recordPath(app.card)), found) && found.unit == unit &&
-        unitActive(unit)) {
+    if (app.fresh && unitActive(unit)) {
+        // Before the desktop's Steam is looked for: the Steam this unit runs
+        // is not the desktop's, and its ExecStop quits it.
+        log::warning("[native] gamescope: the " + app.card +
+                     " session runs, but its picture is gone — starting it anew");
+        run({"systemctl", "--user", "stop", unit + "-linger.timer", unit + "-linger.service",
+             unit + ".service"},
+            nullptr, 50000);
+    } else if (parseGamescopeRecord(readFile(recordPath(app.card)), found) &&
+               found.unit == unit && unitActive(unit)) {
         out.record = found;
         out.pid = mainPidOf(unit);
         log::info("[native] gamescope: the " + app.card + " session runs — " +
@@ -657,6 +665,18 @@ bool openGamescopeSession(const GamescopeApp& app, int width, int height, int re
 bool gamescopeSessionAlive(const GamescopeRecord& record)
 {
     return unitActive(record.unit);
+}
+
+std::string gamescopeLogTail(const GamescopeRecord& record)
+{
+    const std::string prefix = "moonlightweb-gamescope-";
+    if (record.unit.compare(0, prefix.size(), prefix) != 0) return std::string();
+    std::string tail = logTail(recordPath(record.unit.substr(prefix.size())) + ".log");
+    const std::string home = homeDir();
+    if (!home.empty())
+        for (size_t at = tail.find(home); at != std::string::npos; at = tail.find(home, at + 1))
+            tail.replace(at, home.size(), "~");
+    return tail;
 }
 
 void keepGamescopeSession(const GamescopeRecord& record, int lingerSeconds)

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "FeedCursor.h"
 #include "FrameSentSink.h"
 #include "IMediaEngine.h"
 #include "NativeTouch.h"
@@ -190,6 +191,10 @@ public:
         /// This stream starts again after a crash — see SessionConfig::
         /// cpuAfterCrash. False unless the server says so.
         bool cpuAfterCrash = false;
+        /// The GPU the owner chose on the display's card to encode it — see
+        /// SessionConfig::encodeGpuName. Empty unless the server says so.
+        QString encodeGpuName;
+        int encodeGpuNumber = 1;
         /// The bench's keys from the settings file, as the server read them at
         /// /start (AppSettings::nativeTuning): the way to a session the
         /// environment cannot reach. Taken only when MW_NATIVE_TUNING is absent
@@ -353,6 +358,13 @@ public:
     /// (desktop). @p cursorFramePx is how wide the drawn pointer should be, in
     /// frame pixels, or 0 for its natural size — see Session. Safe at any time.
     void setCompositeCursor(bool composite, int cursorFramePx);
+
+    /// Whether this page draws the pointer where the host has it (its mouse
+    /// captured on a shared feed, or no mouse at all) and so wants the
+    /// pointer's position as it moves, once per frame, marked `follow`
+    /// (cursorMoved). Turning it on says the shape and the position again: the
+    /// page has just started drawing and has neither. Safe at any time.
+    void setPointerFollow(bool follow);
 
     /// How fast the client wants frames to keep coming while nothing on the
     /// host's screen moves — see Session::setFrameFloorFps. 0 leaves the engine
@@ -520,6 +532,12 @@ signals:
     /// when the grant is new. Nothing depends on it: ignoring the token costs
     /// one dialog per session, it does not break the stream.
     void portalGrantReceived(const QString& token);
+
+    /// The GPU this session encodes on, as the engine names it
+    /// (SessionInfo::gpuName), once its capture runs: for the display card,
+    /// which says it while the stream lasts (device.encodeGpuNow). A guest on
+    /// the shared feed encodes nothing and never says it.
+    void encodeGpuKnown(const QString& name);
 
     /// The session turned Windows' Mouse Keys on (@p on, @p saved being what
     /// it found before: flags, maxSpeed, timeToMaxSpeed, ctrlSpeed), or no
@@ -696,6 +714,20 @@ private:
     std::atomic<int> m_AudioSamplesPerFrame{240};
     /// The feed's audio packets dropped for a frame size it did not announce.
     std::atomic<int64_t> m_FeedAudioMisfits{0};
+    /// Pointer shapes from the feed that feedcursor::read refused.
+    std::atomic<int64_t> m_FeedShapesRefused{0};
+    /// The feed's last pointer shape, said again to a page that draws the
+    /// pointer again (setCompositeCursor). This object's thread only.
+    feedcursor::Shape m_FeedShape;
+    bool m_HaveFeedShape = false;
+    /// The feed's last pointer position, said again when the page starts to
+    /// follow the pointer (setPointerFollow). This object's thread only.
+    feedcursor::Position m_FeedPosition;
+    bool m_HaveFeedPosition = false;
+    /// Position reports refused by feedcursor::readPosition.
+    std::atomic<int64_t> m_FeedPositionsRefused{0};
+    /// setPointerFollow: read by the capture thread (onCursor).
+    std::atomic<bool> m_PointerFollow{false};
 
     // ── The guests' shared feed ─────────────────────────────────────────────
 

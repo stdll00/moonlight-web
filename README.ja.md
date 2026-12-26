@@ -73,6 +73,8 @@ Moonlight‑Web はゲーミング PC をストリーミングの配信元にし
 
 **PyroWave（有線 LAN 専用）** がコーデックの選択肢に加わります。Ethernet につながったデバイスから Windows のネイティブホストをストリーミングする場合に使えます: 毎フレームがまるごと送られ（120 fps で約 130 Mbit/s）、ページが GPU でデコードします — WebGPU、または WebGPU が使えない環境（Linux の Chrome、Safari 18）では WebGL2。どちらも参照デコーダーと照合済みです。NVIDIA の PC では HEVC より約 1 ms 早く映像が届きますが、文字のシャープさは劣り、HDR は使えません。対応するホストがない場合、この項目は理由つきでグレー表示になり、実行できない選択は「自動」としてストリーミングされます。
 
+**GPU が複数ある PC では、ディスプレイごとにエンコードする GPU を選べます。** Windows では、ディスプレイのカードにそれをエンコードできる GPU が並び、先頭は **自動**（そのディスプレイ自身の GPU）です。選ぶのはホストの管理者で、そのディスプレイの次のストリームから反映され、実行中のストリームはエンコーダーを変えません。他の人には、どの GPU かが表示されるだけです。
+
 > エンジンは Windows のサービスの下でも、ログオン中のユーザーのセッションで動きます。動かせない場合（使えるエンコーダーがない）はカードが隠れ、アプリがペアリングするホストを提案します。**画面のない** PC でも、インストーラーが用意する署名済みの仮想モニター **「MoonlightWeb Virtual Display」** でカードが残ります（Mac は自分で作ります）。ARM 版 Windows は Microsoft 署名のドライバーしか受け付けないため、まだありません: 画面をつないだままにするか、HDMI ダミープラグを挿してください。仮想モニターはストリーム中だけ有効になり、終わるとディスプレイ構成が元に戻ります。Windows では画面より速く、実測したリフレッシュレートの整数倍で動きます: 実際は 119.872 Hz で動く「120 Hz」パネルなら 239.744 Hz、最大 330 Hz、合う倍数がなければ 240 Hz。PC が描いたものが早くストリームに届き（Intel や AMD の GPU で 6〜17 ms 短縮）、ストリームは画面のレートを保ち、両者のずれで映像が失われることもありません。キャプチャがそのレートを保てない PC は、次のストリームから画面本来のレートに戻ります。Windows では、**管理 › ストリームが他の画面をオフにすることを許可**にチェックを入れると、PC の画面（仮想ディスプレイでも実際の画面でも）をストリーミングしている間はその画面だけになります: 他の画面は暗くなってウィンドウはストリーミング中の画面に移り、終わると元に戻ります。まだ選んでいないすべてのブラウザーでオンになり、**設定 › ホストの他の画面をオフにする**でそのブラウザーだけオフにできます。カードはグレーで表示されたまま残ります。招待したゲストが画面をオフにすることはなく、別のストリームが動いている間もオフになりません。
 
 **FPS を「自動」にすると、ストリームは画面より速くなれます。** ホストの映像が画面のリフレッシュより速く変わり、デバイスが追いつける場合、Windows ホストはストリームを最大 240 まで引き上げます。引き上げが続くのは、見える映像が新しくなっている間だけです: Ethernet の PC で 1〜14 ms、Wi-Fi の Mac で 3〜15 ms 新しくなります。遅れたデバイスは 3 秒以内に自分のレートに戻り、それを記憶します: その PC への次のストリームでは、最初の 15 分間は再挑戦しません。テレビは自分のレートを保ちます。
@@ -146,6 +148,8 @@ Android TV ボックスもテレビのブラウザーからクライアントに
 **リモコンで:** TV Bro を **直接ナビゲーション** に切り替えます（リンクの上で OK を長押しして、十字キーのアイコンを選ぶ）。矢印キーでカード間を移動し、OK で起動します。ストリーム中は矢印キーと OK が PC に送られ、**OK の長押し** でストリームのメニュー（再開、マウス、統計、停止）が開きます: テレビのブラウザーは戻るボタンを自分用に使うためです。メニューの **マウス** でリモコンが PC のマウスになります: 矢印キーでポインターを動かし、OK でクリック、Ch+ / Ch− でスクロール。テレビにペアリングしたパッドでもページを操作でき、**Select + Start + LB + RB** で同じメニューが開きます。\
 **TV Bro 自身のカーソル**（既定のモード）では、画面の端でページがスクロールし、ストリーム中のクリックはカーソルの真下に届きます。どのページにも画面上の出口（✕、閉じる）があります。テレビの「自動」より高い設定（Mi TV で 1080p60）を指定すると、起動時にそう表示され、指定どおりにストリーミングします。
 
+**PC の証明書を受け付けないテレビのブラウザー** は、そのアドレスを `lan_http_clients` に登録すると、家庭内のネットワークでプレーンな HTTP でページを開けます（[方法と、その意味](docs/wiki/06-Security.md#65b-plain-http-for-listed-tvs)）。テレビには QR コードと短いコードが表示され、テレビで PIN を入力することはありません。入れるのは管理者、または管理ページで許可している間は、この PC とペアリング済みの家のどのデバイスでもよく、2〜12 時間（既定は 8 時間）です。
+
 ---
 
 <a id="other-hosts-it-can-pair-with"></a>
@@ -172,7 +176,7 @@ Android TV ボックスもテレビのブラウザーからクライアントに
 
 > ⚠️ MultiSeat のシートごとのストリーム経路は、**まだ通しでテストしていません**: シートを用意するには空いている Windows セッションが必要で、テスト環境では用意できないためです。
 
-MoonlightWeb をフロントエンドとしてだけ使いたい場合は、[`settings.json`](#advanced-config--settingsjson) で `"native_host_enabled": false` にすると、このマシンのカードが隠れます。
+MoonlightWeb をフロントエンドとしてだけ使いたい場合は、[`server.json`](#advanced-config--serverjson) で `"native_host_enabled": false` にすると、このマシンのカードが隠れます。
 
 ---
 
@@ -197,7 +201,7 @@ MoonlightWeb をフロントエンドとしてだけ使いたい場合は、[`se
 | **視聴者** は見て聞くだけです。 | **フルコントロール** ではキーボードとマウスを渡します。 |
 
 - **レベルはゲーム中に変えられます**。ゲストが押していたキーは離されます。権限はサーバー側で強制され、ゲストのクリップボード同期はオフです。
-- Windows ホストの **管理者ウィンドウ**（管理者として開いたコンソール、管理者として実行したゲーム）は、`settings.json` で開放しない限りゲストには閉じたままです（[方法とリスク](docs/wiki/06-Security.md#64c-invited-players-and-administrator-windows)）。
+- Windows ホストの **管理者ウィンドウ**（管理者として開いたコンソール、管理者として実行したゲーム）は、`server.json` で開放しない限りゲストには閉じたままです（[方法とリスク](docs/wiki/06-Security.md#64c-invited-players-and-administrator-windows)）。
 - **1 つの招待に 1 台のマシン。** 最初に PIN を入力したデバイスがリンクの持ち主になり、他からの試みは拒否されてボードに表示されます。
 - **再生成** で新しいリンクと PIN が発行され、古いものは切断されます。
 - **リンクのアドレス**: 自動（入口リンク、PC にインターネットアクセスがなければ LAN）、またはボードからホストごとに LAN、Tailscale、別のネットワークに固定できます。
@@ -210,6 +214,14 @@ MoonlightWeb をフロントエンドとしてだけ使いたい場合は、[`se
 > セッション共有はビルド時のスイッチです（`backend/src/server/ShareManager.h` の
 > `kSessionSharingEnabled`）。オフにすると、共有のルートはすべて
 > 404 を返し、UI に入口も表示されません。
+
+### 1 つのストリームに複数のデバイス
+
+既定はオンです。この PC とペアリング済みのデバイスが、別のデバイスがストリーミング中のアプリを開くと、それを終わらせる代わりに **そのストリームに参加** でき、オーナーには確認されずに参加します。先に PIN を求めるには、下の **ストリーム参加 PIN** をオンにします。この機能をオフにするには、`server.json` で `"multi_session_enabled": false` にして、再起動します。誰のストリームも奪われません: 停止すると抜けるだけで、アプリは最後の 1 台が抜けたときに終わります。参加したデバイスは、オーナーの設定に合わせた共有のストリームを 1 つ見ます。
+
+プレーン HTTP の TV も、ペアリング済みのデバイスが入れたあとなら、実行中のストリームに参加できます。新しいデバイスは、管理者だけでなく、ペアリング済みのどのデバイスからも QR コードと短いコードで入れられ、その許可は数時間（既定で 8 時間）続きます。
+
+**ストリーム参加 PIN**（`"multi_session_pin": true`）: 管理ページに 4 桁のコードが、スイッチ、**再生成**、**コピー** とともに表示されます（`--join-pin`、`--new-join-pin` でも）。オンの間は、管理者のもの以外のデバイスがストリームを始めるか参加するときに、コードが求められます。オンにする前に [何を許すことになるか](docs/wiki/06-Security.md#64d-several-devices-on-one-stream) を読んでください。
 
 ---
 
@@ -440,16 +452,18 @@ Compose ファイル: [`docker/docker-compose.yml`](docker/docker-compose.yml)�
 
 ---
 
-<a id="advanced-config--settingsjson"></a>
-## 詳細設定 — `settings.json`
+<a id="advanced-config--serverjson"></a>
+## 詳細設定 — `server.json`
 
-ほとんどの設定は UI にあり、**サーバー側** の `settings.json` に保存されます:
+ほとんどの設定は UI にあり、**サーバー側** の `server.json` に保存されます:
 
 | OS | パス |
 |---|---|
-| **Windows** | `%APPDATA%\MoonlightWeb\MoonlightWeb\settings.json` |
-| **macOS** | `~/Library/Application Support/MoonlightWeb/MoonlightWeb/settings.json` |
-| **Linux** | `~/.local/share/MoonlightWeb/MoonlightWeb/settings.json` |
+| **Windows** | `%APPDATA%\MoonlightWeb\MoonlightWeb\server.json` |
+| **macOS** | `~/Library/Application Support/MoonlightWeb/MoonlightWeb/server.json` |
+| **Linux** | `~/.local/share/MoonlightWeb/MoonlightWeb/server.json` |
+
+0.5.0 まではこのファイルの名前は `settings.json` でした。0.5.1 は最初の起動時にそれを `server.json` にコピーし、以後はそちらを読みます。`settings.json` はそのまま残ります。
 
 UI にない主なキー: `domain`（独自の FQDN）、`cert_pem` / `cert_key`（自分の証明書。パスまたは環境変数名）、`audio_time_stretch`、`latency_flag_enabled`、`keyboard_layout_fidelity`、`keyboard_debug`、`http_port` / `https_port`、`stun_server`、`update_relay_enabled`、`session_metrics_enabled`、`session_location_enabled`、`metrics_consent`、`native_host_enabled`、`share_guests_admin_windows`、`share_in_booth_mode`、`booth_stream_pin`（未確定、変わる可能性あり）、`remember_me_days`、そして管理者による上限 `max_allowed_frame_rate`、`max_allowed_bitrate`（Mbps）、`max_allowed_stream_resolution`（`"1920x1080"`）。どの視聴者の設定もこれを超えられません（`0` = 上限なし。`moonlightweb --max-allowed-frame-rate 60` などでも設定可）。\
 手動で編集した後はサーバーを再起動してください。すべてのキーは [設定リファレンス](docs/wiki/07-Settings-Reference.md) で説明しています。
@@ -496,7 +510,7 @@ UI にない主なキー: `domain`（独自の FQDN）、`cert_pem` / `cert_key`
 <a id="ssl--your-own-domain--certificate"></a>
 ### SSL — 自分のドメインと証明書
 
-LAN ではサーバーは **自己署名** 証明書を使います。本物の名前と証明書を使うには、`settings.json` で設定します:
+LAN ではサーバーは **自己署名** 証明書を使います。本物の名前と証明書を使うには、`server.json` で設定します:
 
 ```json
 {

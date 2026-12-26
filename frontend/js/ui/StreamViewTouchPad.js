@@ -29,8 +29,14 @@ import { touchEnabled, watchTouchEnabled, detectTv } from '../util/BrowserDetect
 import {
     TouchPadState,
     pictureSeat,
+    touchPadKeyButton,
+    touchPadKeyMap,
+    touchPadKeyVk,
+    wasdLabels,
     TOUCH_PAD_DEFAULT_SCALE,
     TOUCH_PAD_DEFAULT_OPACITY,
+    TOUCH_PAD_MOUSE_BUTTONS,
+    TOUCH_PAD_NO_KEY,
 } from '../stream/TouchPadState.js';
 import { Icons } from './icons.js';
 import { placeGamepadButton } from './streamBarButtons.js';
@@ -45,6 +51,18 @@ const UNPLUG_HOLD_MS = 600;
  * back: a tap on the keyboard's own toolbar blurs it and refocuses at once.
  */
 const KEYBOARD_GONE_MS = 200;
+/**
+ * Mouse counts per second with the camera stick (keyboard and mouse profile)
+ * pushed all the way, at the camera speed of 100 %, before the mouse
+ * sensitivity of Settings. As a TrackPoint, the tilt sets the speed: its
+ * square, so a small push is fine aim and a full one crosses the screen.
+ */
+const CAMERA_SPEED = 1000;
+/**
+ * The longest step one frame may count: a page that was hidden and paused its
+ * frames does not jump on its return.
+ */
+const CAMERA_MAX_STEP_MS = 50;
 
 /** Whether a mouse or a trackpad is around, as the browser sees it. */
 function hasFinePointer() {
@@ -89,8 +107,35 @@ export class StreamViewTouchPad {
             vibrate: true,
             outside: 'mouse',
             style: 'xbox',
+            profile: 'pad',
+            keys: {},
+            camera: 1,
         };
         return prefs[name] === undefined ? defaults[name] : prefs[name];
+    }
+
+    /**
+     * Whether the controller is a keyboard and a mouse to the host. An
+     * invitation's guest has the pad: their place is a controller's. A device
+     * that joined its owner's stream follows its settings, as the owner does,
+     * when its keyboard and mouse reach the host. Decided once, with the
+     * controller: a mouse given or taken later does not turn it into another.
+     * @this {StreamViewInstance}
+     */
+    _touchPadKbm() {
+        if (this._touchPadState) return !!this._touchPadKeyMap;
+        if (this._touchPadPref('profile') !== 'kbm') return false;
+        return !this._playerMode || (this._joined === true && this._mouseAllowed !== false);
+    }
+
+    /**
+     * Whether it is plugged in: as a pad, in the GamepadManager; as a keyboard
+     * and a mouse, here alone, as no pad is declared to the host for it.
+     * @this {StreamViewInstance}
+     */
+    _touchPadPlugged() {
+        if (this._touchPadKbm()) return this._touchPadKbmPlugged === true;
+        return !!this._gamepadManager && this._gamepadManager.hasVirtual();
     }
 
     /**
@@ -234,12 +279,29 @@ export class StreamViewTouchPad {
                 ? (pattern) => navigator.vibrate(pattern)
                 : null;
         const poke = () => this._gamepadManager && this._gamepadManager.pokeVirtual();
-        this._touchPadState = new TouchPadState({ vibrate, onLateChange: poke });
+        const kbm = this._touchPadKbm();
+        const language = navigator.language || '';
+        this._touchPadKeyMap = kbm ? touchPadKeyMap(this._touchPadPref('keys')) : null;
+        this._touchPadState = new TouchPadState({
+            vibrate,
+            onLateChange: poke,
+            wasd: kbm,
+            onKeys: (keys) => this._touchPadKeys(keys),
+            onCamera: (type, ax, ay) => this._touchPadCamera(type, ax, ay),
+            keyButtons: kbm,
+            onButton: (index, down) => this._touchPadButton(index, down),
+        });
         this._touchPadView = new TouchPadView(area, this._touchPadState, {
             scale: this._touchPadPref('scale'),
             opacity: this._touchPadPref('opacity'),
             // The names on the buttons; the host is still told of an Xbox pad.
             style: this._touchPadPref('style'),
+            // WASD: the letters the viewer's own keyboard has at those places.
+            wasdLabels: kbm ? wasdLabels(this._layoutMap || null, language) : null,
+            // Each button wearing its key.
+            keys: this._touchPadKeyMap,
+            layoutMap: this._layoutMap || null,
+            language,
             ignoreOutside: this._touchPadPref('outside') === 'ignore',
             // The viewer's own arrangement, which orientation picks from.
             layout: this._touchPadLayout(),
@@ -264,16 +326,187 @@ export class StreamViewTouchPad {
     }
 
     /**
+     * Keyboard and mouse profile: the left stick now holds these keys.
+     * @this {StreamViewInstance}
+     * @param {Set<string>} keys codes from WASD_KEYS
+     */
+    _touchPadKeys(keys) {
+        if (!this._touchPadWasdHeld) this._touchPadWasdHeld = new Set();
+        const held = this._touchPadWasdHeld;
+        for (const code of Array.from(held)) {
+            if (keys.has(code)) continue;
+            held.delete(code);
+            this._touchPadHoldKey(code, false);
+        }
+        for (const code of keys) {
+            if (held.has(code)) continue;
+            held.add(code);
+            this._touchPadHoldKey(code, true);
+        }
+    }
+
+    /**
+     * Keyboard and mouse profile: a button taken or let go sends what the
+     * viewer's map gives it, a key or a mouse button, or nothing.
+     * @this {StreamViewInstance}
+     * @param {number} index the pad's button (PAD)
+     * @param {boolean} down
+     */
+    _touchPadButton(index, down) {
+        const map = this._touchPadKeyMap;
+        const code = map ? map[touchPadKeyButton(index)] : '';
+        if (!code || code === TOUCH_PAD_NO_KEY) return;
+        if (Object.hasOwn(TOUCH_PAD_MOUSE_BUTTONS, code)) {
+            this._touchPadHoldMouse(TOUCH_PAD_MOUSE_BUTTONS[code], down);
+        } else {
+            this._touchPadHoldKey(code, down);
+        }
+    }
+
+    /**
+     * One hold more or less on a key. Two controls may give the same key (the
+     * stick's W and a button the viewer gave W): it goes down with the first
+     * and up with the last. Keys go by their place, as gaming mode sends them,
+     * and through the keyboard's own path, so a blur or a stall lets go of
+     * them like any key held — then there is nothing more to send at the end.
+     * @this {StreamViewInstance}
+     * @param {string} code a key's place
+     * @param {boolean} down
+     */
+    _touchPadHoldKey(code, down) {
+        if (!this._touchPadKeyHolds) this._touchPadKeyHolds = new Map();
+        const holds = this._touchPadKeyHolds;
+        const before = holds.get(code) || 0;
+        const after = Math.max(0, before + (down ? 1 : -1));
+        if (after) holds.set(code, after);
+        else holds.delete(code);
+        if (!this.webrtc || before > 0 === after > 0) return;
+        if (!down && !(this._heldPhysKeys && this._heldPhysKeys.has(code))) return;
+        const keyCode =
+            touchPadKeyVk(code) ||
+            /** @type {any} */ (this.constructor).codeToWindowsVk?.(code) ||
+            0;
+        if (!keyCode) return;
+        this._sendKeyEvent({
+            type: down ? 'keydown' : 'keyup',
+            keyCode,
+            code,
+            key: '',
+            char: null,
+            gaming: true,
+            hold: down,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            metaKey: false,
+        });
+    }
+
+    /**
+     * One hold more or less on a mouse button, as _touchPadHoldKey: the camera
+     * stick holds the right one, and a button given the right click must not
+     * let go of it while a thumb still turns the camera.
+     * @this {StreamViewInstance}
+     * @param {number} button 1-based, as the host counts
+     * @param {boolean} down
+     */
+    _touchPadHoldMouse(button, down) {
+        if (!this._touchPadMouseHolds) this._touchPadMouseHolds = new Map();
+        const holds = this._touchPadMouseHolds;
+        const before = holds.get(button) || 0;
+        const after = Math.max(0, before + (down ? 1 : -1));
+        if (after) holds.set(button, after);
+        else holds.delete(button);
+        if (!this.webrtc || before > 0 === after > 0) return;
+        if (down) this._sendMouseButton(button, true);
+        else if (this._heldMouseButtons && this._heldMouseButtons.has(button)) {
+            this._sendMouseButton(button, false);
+        }
+    }
+
+    /**
+     * Keyboard and mouse profile: the right stick moves the mouse as a
+     * TrackPoint does, the tilt setting its speed for as long as the finger
+     * holds it, at the speed the viewer set (touch_pad_camera). It holds no
+     * button: a game that turns its camera with one has it on a button.
+     * @this {StreamViewInstance}
+     * @param {'down'|'tilt'|'up'} type
+     * @param {number} [ax] the tilt, -1 to 1, as an axis
+     * @param {number} [ay]
+     */
+    _touchPadCamera(type, ax = 0, ay = 0) {
+        if (type === 'tilt') this._touchPadTrack(ax, ay);
+        else if (type === 'up') this._touchPadTrack(0, 0);
+    }
+
+    /**
+     * The camera stick's tilt now: the mouse moves at its speed on each frame
+     * until it is back at rest.
+     * @this {StreamViewInstance}
+     * @param {number} ax
+     * @param {number} ay
+     */
+    _touchPadTrack(ax, ay) {
+        if (!ax && !ay) {
+            if (this._touchPadTrackFrame) cancelAnimationFrame(this._touchPadTrackFrame);
+            this._touchPadTrackFrame = 0;
+            this._touchPadTrackTilt = null;
+            return;
+        }
+        const was = this._touchPadTrackTilt;
+        this._touchPadTrackTilt = {
+            ax,
+            ay,
+            at: was ? was.at : performance.now(),
+            carryX: was ? was.carryX : 0,
+            carryY: was ? was.carryY : 0,
+        };
+        if (!this._touchPadTrackFrame) {
+            this._touchPadTrackFrame = requestAnimationFrame((t) => this._touchPadTrackStep(t));
+        }
+    }
+
+    /**
+     * One frame of the camera stick: the mouse goes as far as its speed takes
+     * it since the last one, in whole counts, the rest kept for the next.
+     * @this {StreamViewInstance}
+     * @param {number} now
+     */
+    _touchPadTrackStep(now) {
+        this._touchPadTrackFrame = 0;
+        const tilt = this._touchPadTrackTilt;
+        if (!tilt) return;
+        const ms = Math.min(CAMERA_MAX_STEP_MS, Math.max(0, now - tilt.at));
+        tilt.at = now;
+        if (this.webrtc) {
+            const mag = Math.hypot(tilt.ax, tilt.ay);
+            const per = (CAMERA_SPEED * this._touchPadPref('camera') * mag * ms) / 1000;
+            const x = tilt.ax * per + tilt.carryX;
+            const y = tilt.ay * per + tilt.carryY;
+            const outX = Math.trunc(x);
+            const outY = Math.trunc(y);
+            tilt.carryX = x - outX;
+            tilt.carryY = y - outY;
+            if (outX || outY) this._sendRelativeMouse(outX, outY);
+        }
+        this._touchPadTrackFrame = requestAnimationFrame((t) => this._touchPadTrackStep(t));
+    }
+
+    /**
      * Plug it in. `yields` is for one the viewer did not ask for: a real pad
      * showing up takes its place.
      * @this {StreamViewInstance}
      */
     _plugTouchPad({ yields = false } = {}) {
         const gm = this._gamepadManager;
-        if (!gm || gm.hasVirtual()) return;
+        if (!gm || this._touchPadPlugged()) return;
         this._ensureTouchPad();
         this._touchPadYields = yields;
-        gm.attachVirtual(this._touchPadState, { yields });
+        // A keyboard and a mouse are no pad: the host is told of none, so a
+        // game does not turn its prompts into a controller's, and a real pad
+        // arriving takes nothing from it.
+        if (this._touchPadKbm()) this._touchPadKbmPlugged = true;
+        else gm.attachVirtual(this._touchPadState, { yields });
     }
 
     /** @this {StreamViewInstance} */
@@ -281,6 +514,7 @@ export class StreamViewTouchPad {
         const gm = this._gamepadManager;
         if (this._touchPadState) this._touchPadState.releaseAll();
         if (gm) gm.detachVirtual();
+        this._touchPadKbmPlugged = false;
         this._touchPadShown = false;
         this._syncTouchPad();
     }
@@ -332,7 +566,7 @@ export class StreamViewTouchPad {
             this._toggleVirtualKeyboard();
             this._plugTouchPad({ yields });
             this._touchPadShown = true;
-        } else if (!gm.hasVirtual()) {
+        } else if (!this._touchPadPlugged()) {
             this._plugTouchPad({ yields });
             this._touchPadShown = true;
         } else if (!this._touchPadShown) {
@@ -373,7 +607,7 @@ export class StreamViewTouchPad {
         if (!this._guestUi || !this._touchPadAvailable() || !this._gamepadManager) return null;
         return {
             label: t('settings.touchPad'),
-            active: this._gamepadManager.hasVirtual(),
+            active: this._touchPadPlugged(),
             onPick: () => this._chooseTouchPad(),
         };
     }
@@ -400,7 +634,7 @@ export class StreamViewTouchPad {
     _syncTouchPad() {
         const available = this._touchPadAvailable();
         const gm = this._gamepadManager;
-        const plugged = !!gm && gm.hasVirtual();
+        const plugged = this._touchPadPlugged();
         const on = available && plugged && this._touchPadShown === true;
         for (const el of [this._touchPadBtn, this._touchPadHandle]) {
             if (!el) continue;
@@ -411,7 +645,7 @@ export class StreamViewTouchPad {
         this._touchPadView.setVisible(on && !this._kbdVisible && this._padHolds.size === 0);
         this._placeTouchPadHandle();
         this._seatPictureOnTouchPad();
-        if (plugged) gm.pokeVirtual();
+        if (gm && gm.hasVirtual()) gm.pokeVirtual();
     }
 
     /**
@@ -534,7 +768,7 @@ export class StreamViewTouchPad {
     _touchPadSnapshot() {
         if (!this._touchPadStarted || !this._gamepadManager) return null;
         return {
-            plugged: this._gamepadManager.hasVirtual(),
+            plugged: this._touchPadPlugged(),
             shown: this._touchPadShown === true,
             yields: this._touchPadYields === true,
         };
@@ -573,6 +807,7 @@ export class StreamViewTouchPad {
         this._stopTouchWatch = null;
         if (this._touchPadKbdTimer) clearTimeout(this._touchPadKbdTimer);
         this._touchPadKbdTimer = null;
+        this._touchPadTrack(0, 0);
         if (this._touchPadView) this._touchPadView.destroy();
         this._touchPadView = null;
         this._touchPadState = null;
@@ -585,5 +820,6 @@ export class StreamViewTouchPad {
         this._touchPadStarted = false;
         this._touchPadStartQueued = false;
         this._touchPadShown = false;
+        this._touchPadKbmPlugged = false;
     }
 }

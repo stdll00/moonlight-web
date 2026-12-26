@@ -94,12 +94,14 @@ void run_launch_env_tests()
     SECTION("Launcher: the environment of a handed mode");
 
     // Kept by exact name or by prefix, with a value.
-    CHECK(mw_launch_env_kept("USER=bruno"));
+    CHECK(mw_launch_env_kept("USER=orvane"));
     CHECK(mw_launch_env_kept("WAYLAND_DISPLAY=wayland-0"));
     CHECK(mw_launch_env_kept("XAUTHORITY=/run/user/1000/gdm/Xauthority"));
     CHECK(mw_launch_env_kept("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"));
     CHECK(mw_launch_env_kept("MW_LAN_ONLY=1"));
     CHECK(mw_launch_env_kept("MW_SERVICE=1"));
+    // The bench's knobs (MW_NATIVE_TUNING) are read by the worker, not the app.
+    CHECK(mw_launch_env_kept("MW_NATIVE_TUNING=convert=readback"));
     CHECK(mw_launch_env_kept("LC_ALL=C"));
     CHECK(mw_launch_env_kept("XDG_SESSION_TYPE=x11"));
     CHECK(mw_launch_env_kept("NOTIFY_SOCKET=/run/systemd/notify"));

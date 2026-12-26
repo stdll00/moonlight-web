@@ -135,6 +135,7 @@ bool UPNPClient::discover(int timeoutMs)
     emit error("miniupnpc not compiled in");
     return false;
 #else
+    m_NoRouter = false;
     if (m_Available) {
         qInfo() << "[UPNP] Already discovered, cleaning up first";
         cleanup();
@@ -147,16 +148,21 @@ bool UPNPClient::discover(int timeoutMs)
 
     devlist = upnpDiscover(timeoutMs, nullptr, nullptr, 0, 0, 2, &discoverError);
     if (!devlist) {
-        qWarning() << "[UPNP] No UPnP devices found, error=" << discoverError;
+        // A home whose router has UPnP off, or none: common, and nothing this
+        // host can fix. INFO, so it does not read as a fault in the reports.
+        qInfo() << "[UPNP] No UPnP devices found, error=" << discoverError
+                << "(the router's UPnP is off or absent: no port is forwarded)";
         emit error(
             QString("UPnP discovery failed: no devices found (error=%1)").arg(discoverError));
+        m_NoRouter = true;
         return false;
     }
 
     devlist = dropUnreachableDevices(devlist, 1500);
     if (!devlist) {
-        qWarning() << "[UPNP] No UPnP device answers over TCP";
+        qInfo() << "[UPNP] No UPnP device answers over TCP (no port is forwarded)";
         emit error(QStringLiteral("UPnP discovery failed: no device answers over TCP"));
+        m_NoRouter = true;
         return false;
     }
 
@@ -180,6 +186,7 @@ bool UPNPClient::discover(int timeoutMs)
         qWarning() << "[UPNP] No valid IGD found, status=" << igdStatus;
         emit error(QString("No valid IGD gateway found (status=%1)").arg(igdStatus));
         cleanup();
+        m_NoRouter = true;
         return false;
     }
 
@@ -209,9 +216,12 @@ bool UPNPClient::discover(int timeoutMs)
         cleanup();
         return false;
     } else {
-        qWarning() << "[UPNP] UPnP device found, but it is not a router: not used, status="
-                   << igdStatus;
+        // A TV, a NAS or a repeater answered; the router did not, its UPnP
+        // being off: as common as no device at all, and said the same way.
+        qInfo() << "[UPNP] UPnP device found, but it is not a router: not used, status="
+                << igdStatus << "(the router's UPnP is off or absent: no port is forwarded)";
         cleanup();
+        m_NoRouter = true;
         return false;
     }
 

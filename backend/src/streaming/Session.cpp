@@ -35,6 +35,7 @@
 #include "../backend/IdentityManager.h"
 #include "../backend/streambackend/MediaDescriptor.h"
 #include "../server/AppSettings.h"
+#include "../server/LanHttp.h"
 #include "../LatencyFlag.h"
 
 extern "C" {
@@ -567,6 +568,20 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
             return;
         }
 
+        // What the page asked for is not on the host now: a display unplugged
+        // or asleep, an app removed from the host's settings. Its list is
+        // stale, and the code tells it to fetch the list again (410 Gone).
+        if (refusal.kind == BackendError::NotFound && !refusal.code.isEmpty()) {
+            QJsonObject errObj;
+            errObj["error"] = refusal.message;
+            errObj["code"] = refusal.code;
+            errObj["status"] = 410;
+            m_Respond(HttpResponse::json(errObj, 410));
+            emit sessionFailed(refusal.message);
+            deleteLater();
+            return;
+        }
+
         // Sunshine 503 = the host could not initialize video capture/encoding.
         // Almost always a display problem on the HOST: no display connected, or
         // the session is locked with the screen asleep — a blanked output stops
@@ -763,7 +778,9 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
         nativeParams.minFrameHeight = m_MinFrameHeight;
         // Who is on the other end, for the administrator-window gate.
         nativeParams.viewerAdmin = m_ViewerAdmin;
-        nativeParams.defaultDesktopOnly = m_PlainHttp;
+        // A TV on plain HTTP: held to the user's own desktop where the host
+        // offers that hold (LanHttp::kHoldsDesktop), asked without it elsewhere.
+        nativeParams.defaultDesktopOnly = m_PlainHttp && LanHttp::kHoldsDesktop;
         // The "mute host audio" stream setting, honoured here as the GameStream
         // path honours it through localAudioPlayMode.
         nativeParams.muteHostAudio = m_Config.muteHostAudio;
@@ -781,6 +798,9 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
                                        nativeParams.videoPipeline);
         // Back after a crash: this one stream on the CPU (Linux).
         nativeParams.cpuAfterCrash = m_CpuAfterCrash;
+        // The encoder GPU the owner chose on the display's card, if any.
+        nativeParams.encodeGpuName = m_EncodeGpuName;
+        nativeParams.encodeGpuNumber = m_EncodeGpuNumber;
         // The bench's knobs from the settings file, when someone added them.
         nativeParams.tuningSpec = m_NativeTuning;
         // A guest on the shared feed: the pictures come down its pipe.
@@ -792,6 +812,7 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
         // the settings file, and in a worker that is another process entirely.
         connect(native, &NativeMediaEngine::portalGrantReceived, this,
                 &StreamSession::portalGrantReceived);
+        connect(native, &NativeMediaEngine::encodeGpuKnown, this, &StreamSession::encodeGpuKnown);
 
         startEngine = [native, nativeParams]() { native->startCapture(nativeParams); };
     } else {

@@ -104,6 +104,10 @@ public:
     /// One queue per subscriber that is in, by id.
     std::map<int, feed::FreshestQueue> m_Queues;
     QJsonObject m_Info;
+    /// The pointer's last shape (setCursorShape), for a newcomer.
+    QJsonObject m_CursorShape;
+    /// Its last position (setCursorPosition), for a newcomer.
+    QJsonObject m_CursorPosition;
     std::atomic<bool> m_FlushPending{false};
 
     /// From any thread: have the pipe's thread write what waits.
@@ -284,6 +288,10 @@ private:
                 feed::FreshestQueue& q = m_Queues[id];
                 // What it joins, before any picture.
                 if (!m_Info.isEmpty()) q.pushControl(controlBytes(m_Info));
+                // And the pointer it draws at its own mouse.
+                if (!m_CursorShape.isEmpty()) q.pushControl(controlBytes(m_CursorShape));
+                // And where the host has it, for a page that draws it there.
+                if (!m_CursorPosition.isEmpty()) q.pushPosition(controlBytes(m_CursorPosition));
             }
             m_Owner->m_Subscribers.fetch_add(1, std::memory_order_acq_rel);
             qInfo() << "[FeedPublisher] subscriber" << id << "in (slot" << sub.slot << ")";
@@ -710,6 +718,32 @@ void FeedPublisher::setInfo(const QJsonObject& info)
         m_Server->m_Info = info;
         for (auto& [id, q] : m_Server->m_Queues)
             q.pushControl(bytes);
+    }
+    m_Server->scheduleFlush();
+}
+
+void FeedPublisher::setCursorShape(const QJsonObject& shape)
+{
+    if (!m_Server) return;
+    const std::vector<uint8_t> bytes = controlBytes(shape);
+    {
+        std::lock_guard<std::mutex> lock(m_Server->m_Mutex);
+        m_Server->m_CursorShape = shape;
+        for (auto& [id, q] : m_Server->m_Queues)
+            q.pushControl(bytes);
+    }
+    m_Server->scheduleFlush();
+}
+
+void FeedPublisher::setCursorPosition(const QJsonObject& position)
+{
+    if (!m_Server) return;
+    const std::vector<uint8_t> bytes = controlBytes(position);
+    {
+        std::lock_guard<std::mutex> lock(m_Server->m_Mutex);
+        m_Server->m_CursorPosition = position;
+        for (auto& [id, q] : m_Server->m_Queues)
+            q.pushPosition(bytes);
     }
     m_Server->scheduleFlush();
 }

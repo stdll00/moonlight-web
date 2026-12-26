@@ -30,7 +30,8 @@ void run_input_policy_tests()
         "mouseup",       "mousewheel",     "mousehwheel",       "cursormode", "ping",
         "requestidr",    "request_idr",    "invalidateref",     "framefloor", "clientrefresh",
         "clientbitrate", "clientfpscap",   "clientstats",       "linkstats",  "decodequeue",
-        "vsyncgrid",     "fpsstep",        "aroadnack",         "aroadack"};
+        "vsyncgrid",     "fpsstep",        "aroadnack",         "aroadack",   "codec_fallback",
+        "cursorfollow"};
     const QStringList tvMayNot = {
         "secureattention",    "unblockinput", "clipboardpaste", "hidattach",
         "hiddetach",          "hidreply",     "uprobe",         "",
@@ -95,6 +96,74 @@ void run_input_policy_tests()
     CHECK(allowed("ping", guest));
     CHECK(allowed("inputstate", guest));
 
+    SECTION("InputPolicy — the host logs a page codec fallback once, from a closed set");
+
+    // Every player may say it: the owner, a TV, a guest who only watches.
+    Policy viewOnly;
+    viewOnly.gamepad = false;
+    viewOnly.keyboardMouse = false;
+    viewOnly.hid = false;
+    CHECK(allowed("codec_fallback", owner));
+    CHECK(allowed("codec_fallback", tv));
+    CHECK(allowed("codec_fallback", viewOnly));
+    CHECK(allowedPlainHttp("codec_fallback"));
+    Policy tvViewOnly = viewOnly;
+    tvViewOnly.plainHttp = true;
+    CHECK(allowed("codec_fallback", tvViewOnly));
+
+    // Asking where the host's pointer is, to draw it: about what a guest sees,
+    // so a guest without the mouse may ask, on plain HTTP too.
+    CHECK(allowed("cursorfollow", owner));
+    CHECK(allowed("cursorfollow", viewOnly));
+    CHECK(allowed("cursorfollow", tvViewOnly));
+    CHECK(allowedPlainHttp("cursorfollow"));
+    // While the pointer's mode itself stays with the mouse, and asking changes
+    // nothing of what the guest may do: its mouse and keys stay refused.
+    CHECK(!allowed("cursormode", viewOnly));
+    for (const char* type :
+         {"mousemove", "mousedown", "mouseup", "mousewheel", "keydown", "keyup", "textinput"}) {
+        CHECK(allowed("cursorfollow", viewOnly));
+        CHECK(!allowed(QString::fromLatin1(type), viewOnly));
+        CHECK(!allowed(QString::fromLatin1(type), tvViewOnly));
+    }
+
+    // The line: the codecs the host streams, anything else as "other", HDR only
+    // for a JSON true.
+    CHECK(codecFallbackLine(QJsonObject{{"from", "hevc"}, {"to", "h264"}, {"hdr", false}}) ==
+          QStringLiteral("hevc -> h264 SDR"));
+    CHECK(codecFallbackLine(QJsonObject{{"from", "hevc"}, {"to", "av1"}, {"hdr", true}}) ==
+          QStringLiteral("hevc -> av1 HDR"));
+    CHECK(codecFallbackLine(QJsonObject{{"from", "av1"}, {"to", "h264"}}) ==
+          QStringLiteral("av1 -> h264 SDR"));
+    const QString odd = QString(4096, QLatin1Char('x')) + QStringLiteral("\n[Session] \x1b[31m");
+    for (const QString& s : {odd, QStringLiteral("HEVC"), QStringLiteral("h264 "),
+                             QStringLiteral(""), QStringLiteral("vp9")}) {
+        const QString line = codecFallbackLine(QJsonObject{{"from", s}, {"to", s}});
+        CHECK(line == QStringLiteral("other -> other SDR"));
+    }
+    // Wrong field types: no line at all.
+    CHECK(codecFallbackLine(QJsonObject{}).isEmpty());
+    CHECK(codecFallbackLine(QJsonObject{{"from", 1}, {"to", "h264"}}).isEmpty());
+    CHECK(codecFallbackLine(QJsonObject{{"from", "hevc"}, {"to", QJsonArray{}}}).isEmpty());
+    CHECK(codecFallbackLine(QJsonObject{{"from", "hevc"}, {"to", "h264"}, {"hdr", "true"}})
+              .isEmpty());
+    CHECK(codecFallbackLine(QJsonObject{{"from", "hevc"}, {"to", "h264"}, {"hdr", 1}}).isEmpty());
+
+    // One line in a relay's life: the first message uses it up, malformed or not.
+    {
+        CodecFallbackLog log;
+        const QJsonObject good{{"from", "hevc"}, {"to", "h264"}, {"hdr", false}};
+        const auto first = log.take(good);
+        CHECK(first.has_value() && *first == QStringLiteral("hevc -> h264 SDR"));
+        CHECK(!log.take(good).has_value());
+        CHECK(!log.take(good).has_value());
+    }
+    {
+        CodecFallbackLog log;
+        CHECK(!log.take(QJsonObject{{"from", 1}}).has_value());
+        CHECK(!log.take(QJsonObject{{"from", "hevc"}, {"to", "h264"}}).has_value());
+    }
+
     SECTION("InputActivity — somebody using the stream, for the idle timeout");
 
     // A person: keys, the mouse (a finger comes as the mouse), a pen as a pen,
@@ -106,12 +175,12 @@ void run_input_policy_tests()
     // What a page sends on its own, and the held-input state it repeats while
     // something is down: never somebody using the stream.
     for (const char* t :
-         {"ping",         "inputstate",    "locksync",   "cursormode",        "requestidr",
-          "request_idr",  "invalidateref", "framefloor", "clientrefresh",     "clientbitrate",
-          "clientfpscap", "clientstats",   "linkstats",  "decodequeue",       "vsyncgrid",
-          "fpsstep",      "aroadnack",     "aroadack",   "gamepaddisconnect", "hidattach",
-          "hiddetach",    "hidreply",      "uprobe",     "unblockinput",      "",
-          "KEYDOWN",      "keydown "})
+         {"ping",         "inputstate",    "locksync",       "cursormode",        "requestidr",
+          "request_idr",  "invalidateref", "framefloor",     "clientrefresh",     "clientbitrate",
+          "clientfpscap", "clientstats",   "linkstats",      "decodequeue",       "vsyncgrid",
+          "fpsstep",      "aroadnack",     "aroadack",       "gamepaddisconnect", "hidattach",
+          "hiddetach",    "hidreply",      "uprobe",         "unblockinput",      "",
+          "KEYDOWN",      "keydown ",      "codec_fallback", "cursorfollow"})
         CHECK(!InputActivity::isActivity(QString::fromLatin1(t)));
 
     // Noted, then read once: the worker's beat says it, then nothing until
@@ -119,6 +188,9 @@ void run_input_policy_tests()
     InputActivity::take();
     CHECK(!InputActivity::take());
     InputActivity::noteIfActivity(QStringLiteral("ping"));
+    CHECK(!InputActivity::take());
+    // A page's codec fallback keeps no session alive, whoever sends it.
+    InputActivity::noteIfActivity(QStringLiteral("codec_fallback"));
     CHECK(!InputActivity::take());
     InputActivity::noteIfActivity(QStringLiteral("mousemove"));
     InputActivity::noteIfActivity(QStringLiteral("keydown"));

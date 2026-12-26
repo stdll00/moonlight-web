@@ -30,7 +30,9 @@
  * turning the device sets the other. It is a line of text, not a choice.
  *
  * The pad style only renames the buttons (TouchPadView's labels): the host is
- * told of an Xbox pad whatever it is, and the places stay an Xbox pad's.
+ * told of an Xbox pad whatever it is, and the places stay an Xbox pad's. The
+ * same list offers the keyboard and mouse profile, where the buttons wear keys
+ * instead: picked there, it shows the camera's speed and each button's key.
  *
  * The stage fills the screen. Everything else is in one bar that floats over
  * the controller: it opens unfolded, folds to a pill, and moves by its grip,
@@ -39,8 +41,24 @@
  * and are not kept.
  */
 import { t } from '../i18n/i18n.js';
-import { TOUCH_PAD_STYLES, TouchPadState, layoutOrientation } from '../stream/TouchPadState.js';
-import { TouchPadView, touchPadLabel } from './TouchPadView.js';
+import {
+    TOUCH_PAD_CAMERA_MAX,
+    TOUCH_PAD_CAMERA_MIN,
+    TOUCH_PAD_DEFAULT_KEYS,
+    TOUCH_PAD_KEY_CHOICES,
+    TOUCH_PAD_MOUSE_BUTTONS,
+    TOUCH_PAD_NO_KEY,
+    TOUCH_PAD_STYLES,
+    TouchPadState,
+    layoutOrientation,
+    touchPadKeyMap,
+    touchPadKeys,
+    wasdLabels,
+} from '../stream/TouchPadState.js';
+import { escapeHtml } from '../util/escapeHtml.js';
+import { takeKeyByPress } from './KeyMappingDialog.js';
+import { StreamView } from './StreamView.js';
+import { TouchPadView, touchPadKeyLabel, touchPadLabel } from './TouchPadView.js';
 
 /** How small or large a control may be made, as `layoutTouchPad` reads it. */
 const SIZE_MIN = 0.8;
@@ -52,6 +70,11 @@ const SCALE_MIN = 80;
 const SCALE_MAX = 140;
 const OPACITY_MIN = 20;
 const OPACITY_MAX = 100;
+/** The keyboard and mouse profile's camera speed, in percent (100 = as is). */
+const CAMERA_MIN = Math.round(TOUCH_PAD_CAMERA_MIN * 100);
+const CAMERA_MAX = Math.round(TOUCH_PAD_CAMERA_MAX * 100);
+/** In the controller type list, the keyboard and mouse profile. */
+const KBM = 'kbm';
 
 const PRESETS = [
     ['default', 'settings.touchPadLayoutDefault'],
@@ -107,6 +130,31 @@ const ORIENT_ICON = `<svg class="tp-orient-icon" width="20" height="20" viewBox=
     <g class="tp-orient-phone"><rect x="3.5" y="6.5" width="9" height="15" rx="2"/><path d="M7 18.5h2"/></g>
     <path d="M15 3.5a6.5 6.5 0 0 1 5.6 6.2"/><path d="m22.2 7.6-1.6 2.3-2.3-1.6"/></svg>`;
 
+/** The cross's four keys, in its order, with the arrow each arm wears. */
+const DPAD_KEYS = [
+    ['up', '▲'],
+    ['down', '▼'],
+    ['left', '◀'],
+    ['right', '▶'],
+];
+
+/** The choices whose name is a word in the viewer's language. */
+const CHOICE_KEYS = {
+    [TOUCH_PAD_NO_KEY]: 'settings.touchPadKeyNone',
+    MouseLeft: 'settings.touchPadKeyMouseLeft',
+    MouseRight: 'settings.touchPadKeyMouseRight',
+    MouseMiddle: 'settings.touchPadKeyMouseMiddle',
+    Escape: 'settings.touchPadKeyEscape',
+    Space: 'settings.touchPadKeySpace',
+    Enter: 'settings.touchPadKeyEnter',
+    Backspace: 'settings.touchPadKeyBackspace',
+    ShiftLeft: 'settings.touchPadKeyShift',
+    ArrowUp: 'settings.touchPadKeyArrowUp',
+    ArrowDown: 'settings.touchPadKeyArrowDown',
+    ArrowLeft: 'settings.touchPadKeyArrowLeft',
+    ArrowRight: 'settings.touchPadKeyArrowRight',
+};
+
 const clone = (layout) => JSON.parse(JSON.stringify(layout));
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const percent = (v, lo, hi) => clamp(Math.round(Number(v) * 100), lo, hi);
@@ -116,14 +164,24 @@ export class TouchPadLayoutEditor {
      * @param {HTMLElement} container the element the overlay is added to.
      * @param {{ layout: ReturnType<import('../stream/TouchPadState.js').touchPadLayouts>,
      *           scale?: number, opacity?: number, style?: string,
+     *           profile?: string, keys?: Record<string, string>, camera?: number,
      *           onChange?: (layout: any,
-     *                       look: {scale: number, opacity: number, style: string}) => void,
+     *                       look: {scale: number, opacity: number, style: string,
+     *                              profile: string, keys: Record<string, string>,
+     *                              camera: number}) => void,
      *           onClosed?: () => void }} options
-     *   `layout`, `scale`, `opacity` and `style` are what the viewer had (scale
-     *   and opacity as fractions, 1 = 100%); `onChange` is told of all four once
-     *   they press Done; `onClosed` when the overlay is gone.
+     *   `layout`, `scale`, `opacity`, `style`, `profile`, `keys` and `camera`
+     *   are what the viewer had (scale, opacity and camera as fractions,
+     *   1 = 100%; keys as touchPadKeys keeps them); `onChange` is told of them
+     *   all once they press Done; `onClosed` when the overlay is gone. With the
+     *   keyboard and mouse `profile`, picked here or before, the controller is
+     *   drawn as it then is (WASD, the camera, a key on each button), and a
+     *   button picked is given its key here.
      */
-    constructor(container, { layout, scale, opacity, style, onChange, onClosed } = {}) {
+    constructor(
+        container,
+        { layout, scale, opacity, style, profile, keys, camera, onChange, onClosed } = {},
+    ) {
         this._container = container;
         this._onChange = onChange || null;
         this._onClosed = onClosed || null;
@@ -132,6 +190,14 @@ export class TouchPadLayoutEditor {
         this._scale = percent(scale === undefined ? 1 : scale, SCALE_MIN, SCALE_MAX);
         this._opacity = percent(opacity === undefined ? 1 : opacity, OPACITY_MIN, OPACITY_MAX);
         this._style = TOUCH_PAD_STYLES.includes(style) ? style : 'xbox';
+        this._kbm = profile === KBM;
+        this._camera = percent(camera === undefined ? 1 : camera, CAMERA_MIN, CAMERA_MAX);
+        // Every button's key, the viewer's own on the defaults.
+        this._keys = touchPadKeyMap(keys || {});
+        this._layoutMap = null;
+        this._language = (typeof navigator !== 'undefined' && navigator.language) || '';
+        // The control whose keys the bar shows (see _syncKeys).
+        this._keysFor = undefined;
         this._background = 'default';
         this._folded = false;
         this._barAt = null;
@@ -200,8 +266,10 @@ export class TouchPadLayoutEditor {
         ).join('');
         const styles = TOUCH_PAD_STYLES.map(
             (id) =>
-                `<option value="${id}" ${id === this._style ? 'selected' : ''}>${t(STYLE_KEYS[id])}</option>`,
+                `<option value="${id}" ${!this._kbm && id === this._style ? 'selected' : ''}>${t(STYLE_KEYS[id])}</option>`,
         ).join('');
+        // One more type, where the buttons send keys and clicks instead.
+        const kbm = `<option value="${KBM}" ${this._kbm ? 'selected' : ''}>${t('settings.touchPadProfileKbm')}</option>`;
         const range = (cls, label, min, max, step) => `
                     <label class="${cls}">
                         <span>${t(label)} <strong></strong>%</span>
@@ -231,8 +299,11 @@ export class TouchPadLayoutEditor {
                     </p>
                     <label class="tp-layout-editor-style">
                         <span>${t('settings.touchPadEditorStyle')}</span>
-                        <select>${styles}</select>
+                        <select>${styles}${kbm}</select>
                     </label>
+                    <div class="tp-layout-editor-camera" ${this._kbm ? '' : 'hidden'}>
+                        ${range('tp-layout-editor-camera-speed', 'settings.touchPadCamera', CAMERA_MIN, CAMERA_MAX, 5)}
+                    </div>
                     <div class="tp-bar-presets" role="group"
                          aria-label="${t('settings.touchPadEditorPreset')}">${presets}</div>
                     <div class="tp-bar-look">
@@ -244,6 +315,12 @@ export class TouchPadLayoutEditor {
                         <input type="range" min="${SIZE_MIN}" max="${SIZE_MAX}" step="${SIZE_STEP}"
                                value="1" disabled />
                     </label>
+                    <div class="tp-layout-editor-keys" ${this._kbm ? '' : 'hidden'}>
+                        <div class="tp-key-rows"></div>
+                        <button type="button" class="btn btn-secondary tp-keys-reset" data-act="keys-reset">
+                            ${t('settings.touchPadEditorKeysReset')}
+                        </button>
+                    </div>
                     <div class="tp-bar-foot">
                         <span class="tp-bar-bg-label">${t('settings.touchPadEditorBackground')}</span>
                         ${backgrounds}
@@ -271,7 +348,12 @@ export class TouchPadLayoutEditor {
             scale: this._scale / 100,
             opacity: this._opacity / 100,
             style: this._style,
+            // As a stream draws it in the keyboard and mouse profile.
+            keys: this._kbm ? this._keys : null,
+            wasdLabels: this._kbm ? wasdLabels(null, this._language) : null,
+            language: this._language,
         });
+        if (this._kbm) this._readLayoutMap();
         this._view.mount();
         const layer = this._stage.querySelector('.touch-pad');
         if (layer) layer.classList.add('is-editing');
@@ -297,11 +379,18 @@ export class TouchPadLayoutEditor {
                     scale: this._scale / 100,
                     opacity: this._opacity / 100,
                     style: this._style,
+                    profile: this._kbm ? KBM : 'pad',
+                    keys: touchPadKeys(this._keys),
+                    camera: this._camera / 100,
                 });
             }
             this.close();
         });
         act('cancel', () => this.close());
+        act('keys-reset', () => {
+            this._keys = { ...TOUCH_PAD_DEFAULT_KEYS };
+            this._showKeys();
+        });
         act('reset', () => {
             this._draft[this._orientation()] = {};
             this._selected = null;
@@ -334,8 +423,13 @@ export class TouchPadLayoutEditor {
         });
         this._el.querySelector('.tp-layout-editor-style select').addEventListener('change', (e) => {
             const style = e.target.value;
+            if (style === KBM) {
+                this._setKbm(true);
+                return;
+            }
             if (!TOUCH_PAD_STYLES.includes(style)) return;
             this._style = style;
+            this._setKbm(false);
             this._view.setLook({ style });
             for (const h of this._handles) {
                 h.setAttribute('aria-label', nameOf(h.dataset.control, style));
@@ -347,6 +441,12 @@ export class TouchPadLayoutEditor {
             this._showLook();
             this._view.setLook({ opacity: this._opacity / 100 });
         });
+        this._el
+            .querySelector('.tp-layout-editor-camera-speed input')
+            .addEventListener('input', (e) => {
+                this._camera = clamp(Number(e.target.value), CAMERA_MIN, CAMERA_MAX);
+                this._showLook();
+            });
         this._el
             .querySelector('.tp-bar-grip')
             .addEventListener('pointerdown', (e) => this._grabBar(e));
@@ -371,6 +471,31 @@ export class TouchPadLayoutEditor {
         this._refresh();
     }
 
+    /**
+     * The keyboard and mouse profile, on or off from the controller type
+     * list: the controller wears its keys or its pad's names again, and the
+     * camera's speed and the keys of the control picked show only with it.
+     * The places, size and look stay as they are. Nothing is kept before Done.
+     */
+    _setKbm(on) {
+        if (on === this._kbm) return;
+        this._kbm = on;
+        for (const cls of ['.tp-layout-editor-camera', '.tp-layout-editor-keys']) {
+            /** @type {HTMLElement} */ (this._el.querySelector(cls)).hidden = !on;
+        }
+        this._keysFor = undefined;
+        if (on) {
+            this._view.setKeys(this._keys, wasdLabels(this._layoutMap, this._language));
+            if (!this._layoutMap) this._readLayoutMap();
+            this._syncKeys();
+        } else {
+            this._el.querySelector('.tp-key-rows').textContent = '';
+            this._view.setKeys(null);
+        }
+        this._refresh();
+        this._placeBar();
+    }
+
     _fold(folded) {
         this._folded = folded;
         this._bar.classList.toggle('is-folded', folded);
@@ -388,7 +513,7 @@ export class TouchPadLayoutEditor {
         }
     }
 
-    /** The two sliders of the whole controller, and the preset in use. */
+    /** The sliders of the whole controller, and the preset in use. */
     _showLook() {
         const show = (cls, value) => {
             const label = this._el.querySelector(cls);
@@ -397,6 +522,7 @@ export class TouchPadLayoutEditor {
         };
         show('.tp-layout-editor-scale', this._scale);
         show('.tp-layout-editor-opacity', this._opacity);
+        show('.tp-layout-editor-camera-speed', this._camera);
         for (const b of this._el.querySelectorAll('[data-preset]')) {
             b.setAttribute('aria-pressed', String(b.dataset.preset === this._draft.preset));
         }
@@ -624,5 +750,123 @@ export class TouchPadLayoutEditor {
                   size: Math.round(size * 100),
               })
             : t('settings.touchPadEditorHint');
+        this._syncKeys();
+    }
+
+    /**
+     * The browser's keyboard layout, where it tells it: the letters on the
+     * buttons and in the list are then the viewer's own (Z for W on AZERTY).
+     */
+    _readLayoutMap() {
+        try {
+            globalThis.navigator?.keyboard
+                ?.getLayoutMap?.()
+                .then((map) => {
+                    if (!this._view) return;
+                    this._layoutMap = map;
+                    this._view.setLayoutMap(map);
+                    // Back on the pad meanwhile: its names stay.
+                    if (!this._kbm) return;
+                    this._view.setKeys(this._keys, wasdLabels(map, this._language));
+                    this._keysFor = undefined;
+                    this._syncKeys();
+                })
+                .catch(() => {});
+        } catch {
+            // No layout: the language's guess stays.
+        }
+    }
+
+    /** The keys a control can be given: the cross has four, a stick none. */
+    _keyNamesOf(id) {
+        if (id === 'dpad') return DPAD_KEYS;
+        return Object.hasOwn(TOUCH_PAD_DEFAULT_KEYS, id) ? [[id, nameOf(id, this._style)]] : [];
+    }
+
+    /** What the list calls a key: a word, or what the button would wear. */
+    _choiceName(code) {
+        if (CHOICE_KEYS[code]) return t(CHOICE_KEYS[code]);
+        const label = touchPadKeyLabel(code, this._layoutMap, this._language);
+        return label.text || code;
+    }
+
+    /**
+     * Keyboard and mouse profile: under the size slider, the key of the
+     * control picked, by a list or by a press. Rebuilt only when another
+     * control is picked, so a drag never takes the list from under a finger.
+     */
+    _syncKeys() {
+        if (!this._kbm || !this._el) return;
+        const id = this._selected;
+        if (id === this._keysFor) return;
+        this._keysFor = id;
+        const rows = this._el.querySelector('.tp-key-rows');
+        rows.textContent = '';
+        // The keys the stream can send, as the keyboard mapping takes them.
+        const valid = new Set(StreamView.KEY_CODES);
+        for (const [name, title] of this._keyNamesOf(id)) {
+            const row = document.createElement('div');
+            row.className = 'tp-key-row';
+            row.dataset.keyName = name;
+            row.innerHTML = `
+                <span class="tp-key-name">${escapeHtml(
+                    t('settings.touchPadEditorKey', { name: title }),
+                )}</span>
+                <select class="settings-select tp-key-select"
+                        aria-label="${escapeHtml(t('settings.touchPadEditorKey', { name: title }))}"></select>
+                <input type="text" class="tp-key-press" autocomplete="off" autocapitalize="off"
+                       autocorrect="off" spellcheck="false"
+                       placeholder="${escapeHtml(t('settings.touchPadEditorKeyPress'))}" />`;
+            const select = /** @type {HTMLSelectElement} */ (row.querySelector('select'));
+            select.addEventListener('change', () => this._setKey(name, select.value));
+            const press = /** @type {HTMLInputElement} */ (row.querySelector('input'));
+            const taker = takeKeyByPress(
+                press,
+                valid,
+                () => this._layoutMap,
+                (code) => {
+                    this._setKey(name, code);
+                    taker.clear();
+                },
+            );
+            rows.appendChild(row);
+        }
+        this._showKeys();
+    }
+
+    /** Each list on the key its button has now, the controller drawn with them. */
+    _showKeys() {
+        if (!this._el) return;
+        for (const el of this._el.querySelectorAll('.tp-key-row')) {
+            const row = /** @type {HTMLElement} */ (el);
+            const name = row.dataset.keyName;
+            const code = this._keys[name] || TOUCH_PAD_NO_KEY;
+            const select = row.querySelector('select');
+            const choices = TOUCH_PAD_KEY_CHOICES.includes(code)
+                ? TOUCH_PAD_KEY_CHOICES
+                : [code, ...TOUCH_PAD_KEY_CHOICES];
+            select.innerHTML = choices
+                .map(
+                    (c) =>
+                        `<option value="${escapeHtml(c)}" ${c === code ? 'selected' : ''}>${escapeHtml(
+                            this._choiceName(c),
+                        )}</option>`,
+                )
+                .join('');
+        }
+        if (this._view) this._view.setKeys(this._keys, wasdLabels(this._layoutMap, this._language));
+        this._refresh();
+    }
+
+    /** One button's key, in the draft: nothing is kept before Done. */
+    _setKey(name, code) {
+        if (!Object.hasOwn(TOUCH_PAD_DEFAULT_KEYS, name)) return;
+        const valid =
+            code === TOUCH_PAD_NO_KEY ||
+            Object.hasOwn(TOUCH_PAD_MOUSE_BUTTONS, code) ||
+            /^[A-Z][A-Za-z0-9]{1,23}$/.test(code);
+        if (!valid) return;
+        this._keys = { ...this._keys, [name]: code };
+        this._showKeys();
     }
 }

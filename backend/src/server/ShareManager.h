@@ -189,6 +189,8 @@ public:
         /// Opened by a booth's stream PIN (activateBound) rather than by the
         /// board: its name is the joining machine's, and it ends with its stream.
         bool booth = false;
+        /// A joined seat a TV on plain HTTP holds (markPlainHttp).
+        bool plainHttp = false;
     };
 
     explicit ShareManager(QObject* parent = nullptr);
@@ -252,6 +254,20 @@ public:
     /// one seat per host: boothSeatOf() finds it, so a second join hands the
     /// same seat back instead of filling the room.
     void markHolder(int slot, const QString& holder);
+    /// A joined seat that a TV on plain HTTP holds: said on the board and to
+    /// the one who started the stream. Runtime only, like the seat.
+    void markPlainHttp(int slot);
+    bool isPlainHttpSeat(int slot);
+    /// The level a joined seat got when it was opened, and the address key it
+    /// was opened from: set once, on a new seat only, gone with the seat.
+    /// Runtime only, never saved, never logged.
+    void markEntry(int slot, const QString& level, const QString& address);
+    /// The level @p slot's joined seat was opened at; empty for any other slot.
+    QString entryLevel(int slot);
+    /// The address key @p slot's joined seat was opened from; empty otherwise.
+    QString entryAddress(int slot);
+    /// Who holds @p slot's joined seat (markHolder); empty otherwise.
+    QString holderOf(int slot);
     int boothSeatOf(const QString& hostUuid, const QString& holder);
     /// Whether @p holder holds a joined seat below the "full" level on
     /// @p hostUuid, or on any host when @p hostUuid is empty. Read from the
@@ -486,7 +502,10 @@ private:
         /// named after the machine that joined, never saved.
         bool booth = false;
         QString label;
-        QString holder; ///< booth only: who joined (markHolder), a digest
+        QString holder;         ///< booth only: who joined (markHolder), a digest
+        bool plainHttp = false; ///< booth only: a TV on plain HTTP (markPlainHttp)
+        QString entryLevel;     ///< booth only: the level it was opened at (markEntry)
+        QString entryAddress;   ///< booth only: the address key it was opened from
         /// The owner of the stream this seat is for (setSeatOwner). Runtime
         /// only, never saved.
         StreamOwner seatOwner;

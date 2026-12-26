@@ -47,6 +47,7 @@
 #include "DisplayOutputs.h"
 #include "../SignInScreen.h"
 #include "InputDesktop.h"
+#include "ScreenLocked.h"
 #include "SessionLockWatch.h"
 #include "StreamPriority.h"
 #include "Win32PointerSystem.h"
@@ -356,7 +357,14 @@ public:
             log::info("[native] \"Match my screen\" falls back to Auto: fitting " +
                       std::to_string(m_Config.width) + "x" + std::to_string(m_Config.height));
 
-        if (!openCapture(error)) return false;
+        if (!openCapture(error)) {
+            // The secure desktop refused at the start: said to the owner as
+            // what is on the screen and what to do (ScreenLocked.h). Access
+            // denied only: other refusals that may pass name no screen.
+            if (m_OpenRefusalMayPass && error.find("0x80070005") != std::string::npos)
+                error = platform::screenlock::startError(platform::runningAsSystem(), error);
+            return false;
+        }
         if (!convert::ColorConvert::supportsSource(m_Capture->format())) {
             error = "the display delivers frames in a format this build cannot convert (" +
                     std::to_string(static_cast<int>(m_Capture->format())) + ")";
@@ -780,6 +788,13 @@ public:
                          " rows past the first " + std::to_string(ClickTrace::kMaxRows) +
                          " not kept");
         return m_ClickTrace.csv();
+    }
+
+    void setCursorPositionEveryFrame(bool everyFrame) override
+    {
+        // Read by the capture thread at its next report, which goes out at once.
+        m_PositionEveryFrame.store(everyFrame);
+        m_PositionResend.store(true);
     }
 
     void setCompositeCursor(bool composite, int cursorFramePx) override
@@ -1321,8 +1336,31 @@ private:
         return started;
     }
 
+    /// The capture could not be opened by any road: one warning per session
+    /// that says which road ended it, whether the worker is SYSTEM, and which
+    /// desktop has the input — the error report keeps warnings only, and the
+    /// info lines above them say the rest. Windows' own desktop names only
+    /// (an application may name a desktop of its own: "other").
+    void sayNoCaptureRoad(const char* road, const std::string& detail)
+    {
+        if (m_SaidNoCaptureRoad) return;
+        m_SaidNoCaptureRoad = true;
+        const std::string seen = platform::inputDesktopName();
+        const char* desktop = seen.empty()             ? "unreadable"
+                              : seen == "Default"      ? "Default"
+                              : seen == "Winlogon"     ? "Winlogon"
+                              : seen == "Screen-saver" ? "Screen-saver"
+                              : seen == "Disconnect"   ? "Disconnect"
+                                                       : "other";
+        log::warning(std::string("[native] no capture: ") + road +
+                     (detail.empty() ? std::string() : " (" + detail + ")") + "; the worker is " +
+                     (platform::runningAsSystem() ? "SYSTEM" : "not SYSTEM") +
+                     ", the input desktop is " + desktop);
+    }
+
     bool openCapture(std::string& error)
     {
+        m_OpenRefusalMayPass = false;
         // Follow the desktop switch before asking for a duplication. DXGI
         // duplicates the desktop of the CALLING thread, and refuses outright
         // ("only a SecureUI is displayed") when that thread sits on `Default`
@@ -1406,6 +1444,8 @@ private:
             // does on such a machine.
             log::info("[native] capture=dda: Desktop Duplication refused this display (" +
                       ddaError + "), and no fallback is taken");
+            sayNoCaptureRoad("capture=dda", "");
+            m_OpenRefusalMayPass = ddaMayReturn;
             error = ddaError;
             return false;
         }
@@ -1413,12 +1453,16 @@ private:
         if (signInOnly) {
             log::info("[native] sign-in screen: Desktop Duplication refused this display (" +
                       ddaError + "), and no other capture is taken there");
+            sayNoCaptureRoad("sign-in screen mode", "");
+            m_OpenRefusalMayPass = ddaMayReturn;
             error = ddaError;
             return false;
         }
 
         std::string wgcWhy;
         if (!capture::WgcCapture::available(&wgcWhy)) {
+            sayNoCaptureRoad("Windows.Graphics.Capture unavailable", wgcWhy);
+            m_OpenRefusalMayPass = ddaMayReturn;
             // No fallback to offer: report the FIRST failure, which is the one
             // that describes this machine. "WGC is unavailable" would send the
             // reader after the wrong thing entirely — but the log says why,
@@ -1436,6 +1480,8 @@ private:
             // Both failed. The DDA reason is the one worth carrying: WGC is the
             // afterthought, and its message would hide why the primary path
             // could not serve this display.
+            sayNoCaptureRoad("the fallback failed too", "");
+            m_OpenRefusalMayPass = ddaMayReturn;
             error = ddaError + " (and the fallback failed too: " + wgcError + ")";
             return false;
         }
@@ -3974,6 +4020,7 @@ private:
     void reportCursorPosition()
     {
         if (!m_Callbacks.onCursor) return;
+        if (m_PositionResend.exchange(false)) m_PositionGate.reset();
         if (m_CompositeCursor.load()) {
             // Nothing to say while we draw it; and the client that takes it
             // over next has seen nothing, so the first position must go out.
@@ -3994,7 +4041,11 @@ private:
         // The capture keeps the image's corner; the client wants the hotspot.
         const float fx = static_cast<float>(cursor.x + m_Capture->cursorHotspotX()) * scale;
         const float fy = static_cast<float>(cursor.y + m_Capture->cursorHotspotY()) * scale;
-        if (!m_PositionGate.due(visible, static_cast<int>(fx), static_cast<int>(fy), steadyNowUs()))
+        const int64_t intervalUs = m_PositionEveryFrame.load()
+                                       ? CursorPositionGate::kFrameIntervalUs
+                                       : CursorPositionGate::kIntervalUs;
+        if (!m_PositionGate.due(visible, static_cast<int>(fx), static_cast<int>(fy), steadyNowUs(),
+                                intervalUs))
             return;
         CursorUpdate update;
         update.positionOnly = true;
@@ -5028,6 +5079,11 @@ private:
     /// locateOutput() has run once: from then on it says when the display
     /// moved, rather than where it is. Capture thread only, after start().
     bool m_OutputLocated = false;
+    /// sayNoCaptureRoad() has spoken: once per session.
+    bool m_SaidNoCaptureRoad = false;
+    /// The last openCapture() failed on a Desktop Duplication refusal that
+    /// may pass (the secure desktop), with no capture in its place.
+    bool m_OpenRefusalMayPass = false;
     /// Windows.Graphics.Capture stands in for a duplication refused for a
     /// reason that may pass (DxgiDuplication::refusalMayPass): the loop looks
     /// for it to come back — duplicationBack(), when to look next, and how
@@ -5162,6 +5218,10 @@ private:
     float m_ReportedScale = 0.0f;
     /// When the pointer's position last went out to a self-drawing client.
     CursorPositionGate m_PositionGate;
+    /// setCursorPositionEveryFrame: once per frame rather than now and then,
+    /// and the next report out whatever it says.
+    std::atomic<bool> m_PositionEveryFrame{false};
+    std::atomic<bool> m_PositionResend{false};
     bool m_LoggedFirstKeyframe = false;
     /// Bytes the last emit() produced. The refinement loop reads it to know
     /// when a still picture has stopped improving.

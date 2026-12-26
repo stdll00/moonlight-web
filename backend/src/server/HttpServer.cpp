@@ -996,6 +996,32 @@ void HttpServer::logProxyHint(const HttpRequest& req)
     }
 }
 
+// A request from this machine under a name that is not ours: a tunnel or a
+// reverse proxy on this PC (cloudflared, Tailscale Serve, ngrok, nginx...)
+// forwards every visitor from loopback, or a rebinding page tries its luck.
+// Either way the request was already refused the host machine's privilege by
+// RequestGuard and goes on as a remote one; this only says so, once per name
+// within the limits of m_ForeignHosts, not once per request.
+void HttpServer::logForeignHost(const HttpRequest& req)
+{
+    static QElapsedTimer clock;
+    if (!clock.isValid()) clock.start();
+    const QString host = RequestGuard::hostName(req.headers.value(QStringLiteral("host")));
+    switch (m_ForeignHosts.take(host, clock.elapsed())) {
+    case RequestGuard::ProxyHintLimiter::Verdict::Write:
+        Logger::info(QStringLiteral("[HttpServer] Requests from this machine under the name '%1' "
+                                    "(a tunnel or proxy on this PC, or another page): treated as "
+                                    "remote, without this machine's rights")
+                         .arg(host));
+        break;
+    case RequestGuard::ProxyHintLimiter::Verdict::Suppressed:
+        Logger::info(QStringLiteral("[HttpServer] Further names from this machine not logged for "
+                                    "10 min"));
+        break;
+    case RequestGuard::ProxyHintLimiter::Verdict::Silent: break;
+    }
+}
+
 // --- HTTP redirect ----------------------------------------------------------
 
 void HttpServer::onHttpConnection()
@@ -1438,11 +1464,7 @@ void HttpServer::serveRequest(HttpRequest req, Arrival arrival, ResponseCallback
         respond(HttpResponse::json(obj, RequestGuard::blockStatus(decision.outcome)));
         return;
     }
-    if (decision.hostUntrusted) {
-        Logger::warning(QString("[HttpServer] Local privilege denied for untrusted Host '%1' "
-                                "(possible DNS rebinding) on %2")
-                            .arg(req.headers.value("host"), req.path));
-    }
+    if (decision.hostUntrusted) logForeignHost(req);
 
     // A host session made through a line by an earlier version, without a
     // browser key: it takes the key of this line, once, on its first request
@@ -2253,7 +2275,17 @@ void HttpServer::serveLanHttp(HttpRequest req, ResponseCallback respond)
     // mw_session or a mw_player a client sent in clear. And it is never this
     // machine, never its owner's browser, never an administrator.
     req.headers.remove("cookie");
-    if (!gate.cookieHeader.isEmpty()) req.headers["cookie"] = gate.cookieHeader;
+    // The seat this TV holds on somebody else's stream, if it holds one: its
+    // player cookie, which the server keeps for it, on the player routes only
+    // (LanSeats). The key was proved above; nothing the TV sent is kept.
+    QString cookieHeader = gate.cookieHeader;
+    if (m_LanHttpSeatCookie && m_AuthManager && LanHttp::seatRoute(req.path)) {
+        const QString sessionId = m_AuthManager->lanHttpSessionId(token, req.clientAddress);
+        if (!sessionId.isEmpty())
+            cookieHeader =
+                LanHttp::withSeatCookie(cookieHeader, req.path, m_LanHttpSeatCookie(sessionId));
+    }
+    if (!cookieHeader.isEmpty()) req.headers["cookie"] = cookieHeader;
     req.isLocal = false;
     req.isHostMachine = false;
     req.isThisMachine = false;
@@ -2262,9 +2294,11 @@ void HttpServer::serveLanHttp(HttpRequest req, ResponseCallback respond)
     req.tunnelKey.clear();
     req.adminLocked = m_AdminLocked;
     req.boothShare = false;
-    // A join is proved with a browser's pairing key, which a device on plain
-    // HTTP has none of: it starts and stops its own stream, and joins nobody's.
-    req.multiSession = false;
+    // Several devices on one stream, as on HTTPS: the multi-session gate
+    // decides its starts and its stops, and it may join a stream somebody
+    // else is watching. Its session stands for the key proof it cannot make
+    // (JoinRoutes).
+    req.multiSession = m_MultiSession;
 
     if (m_AdminLocked && RequestGuard::lockedByNoAdmin(req.method, req.path, false)) {
         QJsonObject obj;
@@ -2281,8 +2315,19 @@ void HttpServer::serveLanHttp(HttpRequest req, ResponseCallback respond)
     m_Router->dispatchAsync(req, [respond](const HttpResponse& resp) {
         HttpResponse out = resp;
         if (!out.headers.contains("Cache-Control")) out.headers["Cache-Control"] = "no-store";
+        // A seat's player cookie stays with the server: a TV is never given
+        // one, whichever route made it.
+        if (LanHttp::setsSeatCookie(out.headers.value("Set-Cookie")))
+            out.headers.remove("Set-Cookie");
         respond(out);
     });
+}
+
+bool HttpServer::lanHttpListed(const QString& address)
+{
+    if (!m_LanHttpClients) return false;
+    refreshLanHttpView();
+    return LanHttp::admits(address, m_LanHttpUsable, m_OwnAddresses);
 }
 
 void HttpServer::upgradeLanHttp(QTcpSocket* clientSocket, const QByteArray& requestData,

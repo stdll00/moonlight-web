@@ -114,12 +114,37 @@ export function clearPinRebind() {
 }
 
 /**
+ * Was this tab sent to the PIN screen of `hostId` because this browser has a
+ * new pairing key? Set by the entry page (bootstrap/v1/boot.js, markKeyRenewed)
+ * when the machine refused the session cookie of the old key. Read once: the
+ * mark is removed whatever it holds, and only the exact value '1' counts.
+ */
+export function takeKeyRenewed(hostId) {
+    if (!hostId) return false;
+    const key = `mw-key-renewed:${hostId}`;
+    try {
+        const said = sessionStorage.getItem(key) === '1';
+        sessionStorage.removeItem(key);
+        return said;
+    } catch {
+        return false;
+    }
+}
+
+/**
  * The same refusal seen from the other side: the HOST refused our key. It ends
  * the launch for the same reason, and says something else to the person: the
  * host proved nothing wrong about itself, this browser is the one that is not
  * paired with the session it holds.
  */
 export const KEY_REFUSED = 'key_refused';
+
+/**
+ * The host refused a hello that named no key: this browser could not read its
+ * own pairing key (site data blocked or cleared, a private window). Final like
+ * KEY_REFUSED; the words tell the person what to allow before pairing again.
+ */
+export const KEY_UNREADABLE = 'key_unreadable';
 
 /**
  * This browser holds no key of the host's to check its offer with: its stored
@@ -197,6 +222,7 @@ export function isBindRefusal(reason) {
         reason === IDENTITY_REFUSED ||
         reason === IDENTITY_CHANGED ||
         reason === KEY_REFUSED ||
+        reason === KEY_UNREADABLE ||
         reason === HOST_KEY_MISSING
     );
 }
@@ -287,6 +313,8 @@ function openDb() {
         };
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
+        // Another tab holds an older version open: this open would wait for it.
+        req.onblocked = () => reject(new Error('the pairing key store is blocked'));
     });
 }
 
@@ -415,7 +443,9 @@ export async function rememberHostIdentity(hostPublicKeyBase64, hostId, { forHos
  * A fresh key pair for a pairing about to be proved (a PIN, a certificate, a
  * key), held in memory only: commitPairing() writes it once the host has bound
  * it, and nothing is written otherwise. Every proved pairing sends a key of its
- * own, never one an earlier session held.
+ * own, never one an earlier session held. Not through the rendezvous: there a
+ * login registers the line's own key (loginIdentity), since a line keeps the
+ * key its hello presented and a new key needs a new line.
  *
  * Returns null where the browser gives no safe way to keep one (see
  * loadOrCreateIdentity); throws PLAIN_LOOPBACK on the first-run wizard's
@@ -434,6 +464,33 @@ export async function makePendingIdentity() {
         };
     } catch (e) {
         console.warn('[MW-BIND] Could not make a pairing key:', e.message);
+        return null;
+    }
+}
+
+/**
+ * The key a login proves and registers (a PIN, a certificate, a home-screen
+ * key). Through the rendezvous, the line's own key: the one the bootstrap's
+ * hello presented on this line, kept in the record it shares with this page.
+ * The host binds the session to that key, and answers a session bound to any
+ * other on this line as another browser's. It is read, never made: a line
+ * whose key cannot be read gives null, and the login stops there. Elsewhere,
+ * a fresh key (makePendingIdentity).
+ */
+export async function loginIdentity() {
+    if (!tunnelHostId()) return makePendingIdentity();
+    if (!globalThis.crypto?.subtle || !globalThis.indexedDB) return null;
+    try {
+        const db = await openDb();
+        const record = await dbGet(db, recordId());
+        if (!record?.privateKey || !record?.publicKeySpki) return null;
+        return {
+            privateKey: record.privateKey,
+            publicKeySpki: record.publicKeySpki,
+            publicKeyBase64: bytesToBase64(record.publicKeySpki),
+        };
+    } catch (e) {
+        console.warn("[MW-BIND] Could not read the line's key:", e.message);
         return null;
     }
 }
@@ -544,14 +601,69 @@ export async function commitPairing(pending, hostPublicKeyBase64, hostId, option
  * Start a connection's MW-BIND-v1 exchange: load this browser's identity and
  * draw the nonce the host's signature will have to cover.
  *
- * Returns null when this browser has no pairing key at all, which is the
- * pre-MW-BIND-v1 case; the caller then runs the old unsigned exchange.
+ * Never rejects. Resolves to { identity, why: '' }, or to { identity: null, why }
+ * when this browser has no key to announce, why being one word of
+ * NO_KEY_REASONS: no WebCrypto or IndexedDB, a store that refused or failed, a
+ * store that did not answer within timeoutMs, the first-run wizard's loopback
+ * origin, or anything else. The caller then sends noKeyHelloMessage(why).
  */
-export async function beginHandshake() {
-    const identity = await loadOrCreateIdentity();
-    if (!identity) return null;
-    identity.nonceB = generateNonce();
-    return identity;
+export async function beginHandshake({ timeoutMs = HANDSHAKE_TIMEOUT_MS } = {}) {
+    try {
+        if (onPlainLoopback()) return { identity: null, why: 'loopback' };
+        if (!globalThis.crypto?.subtle || !globalThis.indexedDB) {
+            return { identity: null, why: 'no_crypto' };
+        }
+        let timer;
+        const late = new Promise((resolve) => {
+            timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
+        });
+        // A store that answers after the deadline is not waited for, and what
+        // it gives then is not used: the hello has gone already.
+        const identity = await Promise.race([loadOrCreateIdentity(), late]);
+        clearTimeout(timer);
+        if (identity === TIMED_OUT) return { identity: null, why: 'timeout' };
+        if (!identity) return { identity: null, why: 'store' };
+        identity.nonceB = generateNonce();
+        return { identity, why: '' };
+    } catch (e) {
+        return { identity: null, why: e?.message === PLAIN_LOOPBACK ? 'loopback' : 'error' };
+    }
+}
+
+/** How long the key store may take before the hello says it could not be read. */
+export const HANDSHAKE_TIMEOUT_MS = 3000;
+
+const TIMED_OUT = Symbol('timed out');
+
+/**
+ * Why this browser has no key to announce, as beginHandshake says it: one word
+ * of a fixed list, the only thing the host is told and writes down.
+ */
+export const NO_KEY_REASONS = Object.freeze(['no_crypto', 'store', 'timeout', 'loopback', 'error']);
+
+/**
+ * The hello of a browser that cannot read its pairing key: it names no key, and
+ * says why in one word of NO_KEY_REASONS. A session paired with a key refuses it
+ * at once (bind_refused, no_key); a session without one takes it like any
+ * hello, as it took the silence before.
+ */
+export function noKeyHelloMessage(why) {
+    return {
+        type: 'hello',
+        protocol: PROTOCOL,
+        key_id: '',
+        why: NO_KEY_REASONS.includes(why) ? why : 'error',
+    };
+}
+
+/**
+ * What the host's bind_refused message means for the launch: KEY_UNREADABLE
+ * when it refused a hello that named no key, KEY_REFUSED for any other code.
+ * Read only from the launch's own signalling socket, and only until the
+ * exchange is over (see the relays).
+ */
+export function bindRefusedReason(msg) {
+    return msg?.why === 'no_key' ? KEY_UNREADABLE : KEY_REFUSED;
 }
 
 /**
@@ -686,10 +798,13 @@ export async function signShareOwnerProof(hostId, nonceBase64, action, slot) {
  * (multi_session_enabled, issue #68): the backend's OwnerProof::boothMessage
  * builds the same, field for field (both pinned to one vector in the TNR). A
  * label of its own, kept from its first use, and the stream's host in place of
- * a row: a board's signature never stands for one of these.
+ * a row: a board's signature never stands for one of these. Sending a device
+ * away also signs its @p seat, last; no other action names one.
  */
-export function boothDigestInput(hostId, nonce, action, hostUuid) {
-    return buildSignedMessage([`${PROTOCOL}|booth`, hostId, nonce, action, hostUuid]);
+export function boothDigestInput(hostId, nonce, action, hostUuid, seat = '') {
+    const fields = [`${PROTOCOL}|booth`, hostId, nonce, action, hostUuid];
+    if (seat) fields.push(seat);
+    return buildSignedMessage(fields);
 }
 
 /**
@@ -702,8 +817,9 @@ export function boothDigestInput(hostId, nonce, action, hostUuid) {
  * @param {string} nonceBase64  the challenge (POST /api/share/owner-proof)
  * @param {string} action       'booth_join', the join's historical name
  * @param {string} hostUuid     the host whose stream it is about
+ * @param {string} [seat]       the seat a 'joined_send_away' is for
  */
-export async function signBoothProof(hostId, nonceBase64, action, hostUuid) {
+export async function signBoothProof(hostId, nonceBase64, action, hostUuid, seat = '') {
     const identity = await loadOrCreateIdentity();
     if (!identity) return null;
     try {
@@ -712,6 +828,7 @@ export async function signBoothProof(hostId, nonceBase64, action, hostUuid) {
             base64ToBytes(nonceBase64),
             action,
             hostUuid || '',
+            seat,
         );
         const sig = await crypto.subtle.sign(SIGN_PARAMS, identity.privateKey, signed);
         return bytesToBase64(new Uint8Array(sig));

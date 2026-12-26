@@ -23,6 +23,7 @@
 
 #include <QJsonObject>
 #include <QObject>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -143,6 +144,9 @@ public:
         if (keyboardMouseMoved) onKeyboardMousePolicyChanged();
     }
     const InputMsg::Policy& inputPolicy() const { return m_InputPolicy; }
+    /// The signalling fallback logs a page's codec fallback through this one,
+    /// so the relay's single line covers both paths.
+    InputMsg::CodecFallbackLog& codecFallbackLog() { return m_CodecFallbackLog; }
 
     /// The viewer's microphone (MicUplink.h), already started: the audio
     /// section is then offered sendrecv and what the browser sends on it is
@@ -211,6 +215,11 @@ public:
 
     virtual bool isConnected() const = 0;
 
+    /// The session ended because the link to a connected browser went (ICE
+    /// disconnected, failed or closed under a stream), not the host, a stop or
+    /// a failed start. The server holds what the stream had for its page.
+    bool linkLost() const { return m_LinkLost.load(); }
+
     /// The engine producing this session's media, for an explicit
     /// stopConnection() before cleanup. A relay only ever sees the interface:
     /// whether the frames come from a remote GameStream host or from this
@@ -230,10 +239,17 @@ signals:
     /// All DataChannels/tracks are open and ready for data.
     void dataChannelsOpen();
 
+    /// ICE settled on a pair: over TCP or not. Emitted on a libdatachannel
+    /// thread; carries nothing else (no address, no port).
+    void pairSelected(bool tcp);
+
     /// Session ended (disconnect / error).
     void sessionEnded();
 
 protected:
+    /// Set once, before sessionEnded(), by a relay whose browser link went.
+    std::atomic<bool> m_LinkLost{false};
+
     /// The HID passthrough was given or taken under a running stream. Runs on
     /// the thread that set the policy, after it is in place. The relays tell
     /// the page again (hidcaps) and, when it was taken, remove the devices
@@ -325,6 +341,9 @@ protected:
     /// thread, read-only afterwards — same lifetime discipline as
     /// m_ClipboardEnabled.
     InputMsg::Policy m_InputPolicy;
+
+    /// A page's codec fallback, logged once in the relay's life.
+    InputMsg::CodecFallbackLog m_CodecFallbackLog;
 
     /// See setMicUplink. Null: no microphone, the audio section sendonly.
     std::shared_ptr<MicUplink> m_Mic;

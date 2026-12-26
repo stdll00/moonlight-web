@@ -34,6 +34,7 @@ import * as streamVolume from '../audio/streamVolume.js';
 import { MicUplink, loadMicDevice, micSupported } from '../audio/MicUplink.js';
 import { JitterController } from '../stream/JitterController.js';
 import { TouchScreenPointer } from '../stream/TouchScreenPointer.js';
+import { HostPointer, hostPointerWanted } from '../stream/HostPointer.js';
 import { FramePacer, pacerTunables, pacingCapOf } from '../stream/FramePacer.js';
 import {
     currentRefreshMilliHz,
@@ -192,7 +193,7 @@ import {
     FIT_NO_FS_COMBO,
     FIT_NONE,
 } from './gamingHelperFit.js';
-import { placeGamepadButton, placeKeyboardButton } from './streamBarButtons.js';
+import { placeGamepadButton, placeKeyboardButton, quitLabelKey } from './streamBarButtons.js';
 import { StreamViewKeyboard } from './StreamViewKeyboard.js';
 import { StreamViewTouch } from './StreamViewTouch.js';
 import { StreamViewTouchPad } from './StreamViewTouchPad.js';
@@ -753,6 +754,9 @@ export class StreamView {
         // "Hide the full-screen handle" (settings, phones and tablets) — see
         // _mountFsHandle. A three-finger tap still brings the header down.
         this._hideFsHandle = opts.hideFsHandle === true;
+        // "Hide the header" (settings, off by default): out of fullscreen the
+        // picture then fills the page — see _winBarWanted.
+        this._hideHeader = opts.hideHeader === true;
         // Backend stream slot this view runs on (0 = /ws ports, 1 = /ws1) and
         // the uniqueid it launched with — quit() scopes its /quit with them so
         // retiring one leg of a dual stream never cancels the other.
@@ -795,7 +799,7 @@ export class StreamView {
         this._shareMenu = null;
         /** @type {GuestPresence|null} a guest's header count (issue #47) */
         this._presence = null;
-        /** @type {JoinedPeople|null} a booth owner's People button (issue #68) */
+        /** @type {JoinedPeople|null} a stream owner's People button (issue #68) */
         this._joinedPeople = null;
         this._shareExitOverlay = null;
         this._stallPopinOverlay = null;
@@ -831,6 +835,14 @@ export class StreamView {
         this._touchSupported = false;
         /** @type {import('../stream/TouchInput.js').NativeTouches | null} */
         this._nativeTouches = null;
+        // Its Zoom button: on, the fingers zoom the picture here instead.
+        this._nativeZoom = false;
+        /** @type {HTMLButtonElement | null} */
+        this._nativeZoomBtn = null;
+        /** @type {Set<number>} */
+        this._zoomFingers = new Set();
+        /** @type {{ count: number, cx: number, cy: number, dist: number } | null} */
+        this._zoomPrev = null;
         // iOS/iPadOS never grants the pointer lock: there a refusal is final,
         // and the mouse turns to relative look (A23). Elsewhere a refusal is
         // a moment (Chrome right after Escape), and the next click asks again.
@@ -1610,6 +1622,13 @@ export class StreamView {
         // The decoded shape: its bitmap size and the extent of its ink, which is
         // what the phone sizes the pointer on (see PHONE_CURSOR_CSS_PX).
         this._clientCursorImg = null;
+        // The host's pointer drawn where the host has it, for a page whose
+        // mouse is captured on a shared feed or that has no mouse on the host
+        // (stream/HostPointer.js): its place, its decoded shape, and what the
+        // host was last told about it.
+        this._hostPointer = new HostPointer();
+        this._hostPointerImg = null;
+        this._sentCursorFollow = null;
         /** Gaming mode focus state: true when pointer lock is active (cursor captured).
          *  false initially (cursor visible, absolute mouse tracking).
          *  Set to true on first click, reset when pointer lock is lost. */
@@ -2185,6 +2204,9 @@ export class StreamView {
         // Native fullscreen on a phone or a tablet, which has the same way back
         // to the header (#62), and when it began (StreamViewFullscreen).
         this._touchFullscreen = false;
+        // Native fullscreen on a computer: the header is gone there too, and
+        // the handle and the combo bring it down (StreamViewFullscreen).
+        this._deskFullscreen = false;
         this._touchFsEnteredAt = 0;
         // Set by the page's own exits, so the browser's are told apart (#62).
         this._fsExitAsked = false;
@@ -2228,6 +2250,7 @@ export class StreamView {
         this._onFsChangeLock = () => {
             this._stopEdgeTurn();
             this._syncKeyboardLock();
+            this._syncDeskFullscreen();
             this._updateMobileFsButtonVisibility();
         };
         // Transient on-screen hint element (reused for the fullscreen-exit tip).
@@ -2662,13 +2685,13 @@ export class StreamView {
                 <button type="button" class="btn btn-secondary stream-help-btn" aria-haspopup="dialog"
                         aria-label="${escapeHtml(t('stream.controlsHelp'))}"
                         title="${escapeHtml(t('stream.controlsHelp'))}">?</button>
-                <button class="btn stream-quit-btn" id="btn-stream-quit">${
-                    this._playerMode
-                        ? t('player.leave')
-                        : IS_MOBILE_OR_TABLET
-                          ? t('stream.stop')
-                          : t('stream.stopStreaming')
-                }</button>
+                <button class="btn stream-quit-btn" id="btn-stream-quit">${t(
+                    quitLabelKey({
+                        playerMode: this._playerMode,
+                        joined: this._joined,
+                        compact: IS_MOBILE_OR_TABLET,
+                    }),
+                )}</button>
             </div>
             <button type="button" class="btn btn-secondary stream-help-btn stream-help-fs-btn"
                     aria-haspopup="dialog" aria-label="${escapeHtml(t('stream.controlsHelp'))}"
@@ -2680,6 +2703,7 @@ export class StreamView {
                 <div id="stream-latency-mark" class="stream-latency-mark" hidden></div>
                 <div id="stream-input-layer" class="stream-input-layer" tabindex="-1"></div>
                 <img id="stream-client-cursor" class="stream-client-cursor" alt="" hidden>
+                <img id="stream-host-pointer" class="stream-client-cursor" alt="" hidden>
                 <div class="stream-click-hint" id="stream-hint">
                     ${t('stream.clickToCapture')}
                 </div>
@@ -2734,6 +2758,8 @@ export class StreamView {
         this.videoEl = /** @type {HTMLVideoElement} */ (el.querySelector('#stream-video'));
         // The header out of the way from the start, a handle to bring it (#83).
         this._syncWinBar();
+        // A stream that starts fullscreen has the handle at once.
+        this._syncDeskFullscreen();
         // The video never receives pointer/touch events directly: input is
         // handled by the overlay (touch) and canvas (mouse). This also blocks
         // iOS gestures that would drag or zoom the <video> element.
@@ -2797,6 +2823,10 @@ export class StreamView {
         // The pointer a touch screen draws for itself — see MOBILE_CURSOR_CLIENT_DRAWN.
         this._clientCursorEl = /** @type {HTMLImageElement} */ (
             el.querySelector('#stream-client-cursor')
+        );
+        // The host's pointer, where the host has it (stream/HostPointer.js).
+        this._hostPointerEl = /** @type {HTMLImageElement} */ (
+            el.querySelector('#stream-host-pointer')
         );
         if (this._latencyFlag) this._initLatencyProbe(el);
 
@@ -4924,14 +4954,14 @@ export class StreamView {
     }
 
     /**
-     * In a booth where devices may join a stream, the People button of
-     * whoever started this one: what the devices that join it may do. Never
-     * on a device that joined, never outside a booth; the server answers for
-     * the rest (JoinedPeople.mount). Idempotent.
+     * Where devices may join a stream, the People button of whoever started
+     * this one: what the devices that join it may do. Never on a device that
+     * joined, never on a TV on plain HTTP; the server answers for the rest
+     * (JoinedPeople.mount). Idempotent.
      */
     _mountJoinedPeople() {
         if (this._playerMode || this._plainHttp || this._joinedPeople || !this._rootEl) return;
-        if (!BackendClient.adminLocked || !BackendClient.multiSession || !this.host?.uuid) return;
+        if (!BackendClient.multiSession || !this.host?.uuid) return;
         const header = /** @type {HTMLElement} */ (this._rootEl.querySelector('.stream-header'));
         if (!header) return;
         const quitBtn = /** @type {HTMLElement} */ (this._rootEl.querySelector('#btn-stream-quit'));
@@ -5222,6 +5252,8 @@ export class StreamView {
         // share_in_booth_mode (issue #40).
         if (BackendClient.adminLocked && !BackendClient.boothShare) return;
         const menu = new ShareMenu(header, quitBtn, this.host);
+        // Once the People button is on, it says when a device joins: one toast.
+        menu.joinedAnnounced = () => !!(this._joinedPeople && this._joinedPeople.btn);
         this._shareMenu = menu;
         menu.mount().then((mounted) => {
             if (!mounted && this._shareMenu === menu) this._shareMenu = null;
@@ -6216,6 +6248,10 @@ export class StreamView {
             // its default is to composite.
             this._sentCursorComposite = null;
             this._sentCursorPx = null;
+            // And whether we draw the host's pointer: the new link knows nothing
+            // of it, and the old link's position is not this one's.
+            this._sentCursorFollow = null;
+            this._hostPointer.reset();
             this._sendCursorMode();
             // Same treatment, same reason: the host starts on its own floor and
             // has heard nothing about ours.
@@ -8919,9 +8955,11 @@ export class StreamView {
             // yet by definition.
             if (firstShape || this._clientPointerFresh()) this._applyHostCursor();
             this._clientCursorShapeChanged();
+            this._hostPointerShapeChanged();
             return;
         }
         if (msg.type === 'cursorpos') {
+            if (this._hostPointer.noteReport(msg)) this._placeHostPointer();
             this._clientCursorHostSaid(msg);
             return;
         }
@@ -10626,7 +10664,10 @@ export class StreamView {
         const composite =
             !!this.pointerLocked || (IS_MOBILE_OR_TABLET && !MOBILE_CURSOR_CLIENT_DRAWN);
         const cursorPx = composite ? this._compositeCursorPx() : 0;
-        if (composite === this._sentCursorComposite && cursorPx === this._sentCursorPx) return;
+        if (composite === this._sentCursorComposite && cursorPx === this._sentCursorPx) {
+            this._syncHostPointer();
+            return;
+        }
         // Only the transition into compositing invalidates what we hold; a size
         // change is the same host drawing the same pointer.
         const taken = composite && this._sentCursorComposite !== true;
@@ -10648,6 +10689,9 @@ export class StreamView {
             this._clientCursorImg = null;
         }
         this._placeClientCursor();
+        // After the mode, on the same channel: a host that takes the pointer
+        // into its picture has stopped reporting it before it hears this.
+        this._syncHostPointer();
     }
 
     // ── The pointer a touch screen draws for itself ──────────────────────────
@@ -10661,7 +10705,15 @@ export class StreamView {
 
     /** Whether this view draws the pointer itself, right now. */
     _clientCursorActive() {
-        return MOBILE_CURSOR_CLIENT_DRAWN && IS_MOBILE_OR_TABLET && !this.pointerLocked;
+        // Not for a viewer without the mouse: the finger moves nothing on the
+        // host, and the pointer drawn is the host's, where the host has it
+        // (_placeHostPointer).
+        return (
+            MOBILE_CURSOR_CLIENT_DRAWN &&
+            IS_MOBILE_OR_TABLET &&
+            !this.pointerLocked &&
+            this._mouseAllowed !== false
+        );
     }
 
     /** Frame height, the way _pictureWidth gives the width. */
@@ -10756,10 +10808,10 @@ export class StreamView {
      * looking like a pointer. Zoom walks it back down on its own, exactly as it
      * does on the host — see _compositeCursorPx.
      */
-    _clientCursorCssScale() {
+    _clientCursorCssScale(img = this._clientCursorImg) {
         const natural = this._pictureScale();
-        if (!IS_MOBILE || !this._clientCursorImg) return natural;
-        const ink = Math.max(this._clientCursorImg.inkW, this._clientCursorImg.inkH);
+        if (!IS_MOBILE || !img) return natural;
+        const ink = Math.max(img.inkW, img.inkH);
         if (!(ink > 0)) return natural;
         const magnify = PHONE_CURSOR_CSS_PX / (ink * natural);
         if (!isFinite(magnify) || !(magnify > 1)) return natural;
@@ -11229,6 +11281,9 @@ export class StreamView {
 
     /** Draw (or hide) the pointer where we think it is. */
     _placeClientCursor() {
+        // Everything that moves the picture calls this: the host's pointer,
+        // drawn over the same picture, follows it too.
+        this._placeHostPointer();
         const el = this._clientCursorEl;
         if (!el) return;
         const pos = this._clientCursorPos;
@@ -11246,6 +11301,91 @@ export class StreamView {
             el.hidden = true;
             return;
         }
+        this._drawPointerImage(el, pos, this._clientCursorImg);
+    }
+
+    // -- The host's pointer, where the host has it (stream/HostPointer.js) --
+
+    /**
+     * Whether this page draws the host's pointer where the host has it, and the
+     * host told so when that changes. Sent after the pointer mode, on the same
+     * channel (see _sendCursorMode). Native host only; any other ignores it.
+     */
+    _syncHostPointer() {
+        const wanted = hostPointerWanted({
+            pointerLocked: !!this.pointerLocked,
+            mouseAllowed: this._mouseAllowed,
+        });
+        if (this._hostPointer.setWanted(wanted) && wanted) this._hostPointerShapeChanged();
+        if (wanted !== this._sentCursorFollow) {
+            this._sentCursorFollow = wanted;
+            this._sendToHost({ type: 'cursorfollow', on: wanted });
+        }
+        this._placeHostPointer();
+    }
+
+    /** The host sent a shape: decode it for the host's pointer we draw. */
+    _hostPointerShapeChanged() {
+        if (!this._hostPointer.wanted) return;
+        const png = this._hostCursorPng;
+        if (!png) {
+            this._hostPointerImg = null;
+            this._placeHostPointer();
+            return;
+        }
+        if (this._hostPointerImg && this._hostPointerImg.png === png) {
+            this._placeHostPointer();
+            return;
+        }
+        const img = new Image();
+        img.onload = () => {
+            if (this._hostCursorPng !== png) return; // a newer shape won
+            const [inkW, inkH] = this._inkExtent(img);
+            this._hostPointerImg = { png, w: img.width, h: img.height, inkW, inkH };
+            this._placeHostPointer();
+        };
+        img.src = 'data:image/png;base64,' + png;
+    }
+
+    /** Draw (or hide) the host's pointer where the host has it. */
+    _placeHostPointer() {
+        const el = this._hostPointerEl;
+        if (!el || !this._hostPointer) return;
+        const pos = this._hostPointer.pos;
+        const fw = this._pictureWidth(),
+            fh = this._pictureHeight();
+        const show =
+            this._hostPointer.wanted &&
+            this._hostDrawsCursor &&
+            this._hostCursorVisible &&
+            !!pos &&
+            fw > 0 &&
+            fh > 0;
+        if (!show) {
+            el.hidden = true;
+            return;
+        }
+        // Inside the picture: a report off it would draw over the page's own
+        // controls.
+        const clamped = {
+            x: Math.max(0, Math.min(fw - 1, pos.x)),
+            y: Math.max(0, Math.min(fh - 1, pos.y)),
+        };
+        this._drawPointerImage(el, clamped, this._hostPointerImg);
+    }
+
+    /**
+     * Put a pointer image at a place in the picture (frame pixels, the
+     * hotspot): its shape when decoded, the ordinary arrow otherwise, sized to
+     * the picture, clipped like the picture when zoomed.
+     *
+     * @param {HTMLImageElement} el
+     * @param {{ x: number, y: number }} pos
+     * @param {{ png: string, w: number, h: number, inkW: number, inkH: number } | null} img
+     */
+    _drawPointerImage(el, pos, img) {
+        const fw = this._pictureWidth(),
+            fh = this._pictureHeight();
         const rect = this._mediaRect();
         if (!rect || !(rect.width > 0) || !(rect.height > 0)) {
             el.hidden = true;
@@ -11262,8 +11402,7 @@ export class StreamView {
                 return;
             }
         }
-        const img = this._clientCursorImg;
-        const s = this._clientCursorCssScale();
+        const s = this._clientCursorCssScale(img);
         let w, h, hx, hy;
         if (img) {
             const src = 'data:image/png;base64,' + img.png;
@@ -11576,6 +11715,7 @@ export class StreamView {
         this._mouseAllowed = allowed;
         console.log(`[StreamView] Mouse ${allowed ? 'given to' : 'taken from'} this viewer`);
         if (this._kbdBtn) this._kbdBtn.hidden = !allowed;
+        this._syncNativeZoomButton();
         if (allowed) {
             this._lockRefusalKnown();
             return;
@@ -12462,6 +12602,14 @@ export class StreamView {
             if (chk('z', 'KeyZ')) {
                 e.preventDefault();
                 this._exitGamingMode();
+                return;
+            }
+            // Header down: Ctrl+Alt+Shift+H (Win) / Cmd+Option+Ctrl+H (Mac).
+            // Frees the mouse and brings the header over the picture, where
+            // the handle has it; a mouse in gaming mode cannot reach the handle.
+            if (chk('h', 'KeyH')) {
+                e.preventDefault();
+                if (!e.repeat) this._bringHeaderDown();
                 return;
             }
             // Mouse mode toggle: Ctrl+Alt+Shift+M (Win) / Cmd+Option+Ctrl+M (Mac)
@@ -14267,6 +14415,8 @@ export class StreamView {
         // keyboard lock; entering it keeps the overlay hidden until capture.
         this._updateGamingOverlay();
         this._syncKeyboardLock();
+        // The header's handle says its combo in gaming mode, as a pill.
+        this._syncFsHandlePill();
         // What a still screen is worth changed with the mode. The input beat
         // would carry it within 100 ms anyway; sending it here means the mode
         // the viewer just chose is the mode the next frame is paced for.
@@ -14646,9 +14796,11 @@ export class StreamView {
                 );
                 return;
             }
+            console.info('[StreamView] Exit shown: stream.stoppedOnHostTitle');
             this._handleCalmExit(t('stream.stoppedOnHostTitle'), t('stream.stoppedOnHostBody'));
             return;
         }
+        console.info('[StreamView] Exit shown: player.endedTitle');
         this._sessionEndedByOwner = true;
         // The page after it (PlayerJoinView, or a joined device's app list)
         // says why.
@@ -14667,6 +14819,7 @@ export class StreamView {
         if (this._quitting || this._takenOver || this._manualQuitting) return;
         // A hidden standby leg keeps its own failure path (retire, no toast).
         if (this._standby) return;
+        console.warn('[StreamView] Exit shown: stream.hostLostTitle');
         this.webrtc.markStopping();
         this._handleForcedExit(t('stream.hostLostTitle'), t('stream.hostLostBody'));
     }
@@ -14688,6 +14841,7 @@ export class StreamView {
             this._handleSessionEnded();
             return;
         }
+        console.info('[StreamView] Exit shown: stream.hostEndedTitle');
         this._handleCalmExit(t('stream.hostEndedTitle'), t('stream.hostEndedBody'));
     }
 

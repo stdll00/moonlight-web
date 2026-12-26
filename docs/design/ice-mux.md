@@ -343,12 +343,24 @@ under the fragment it has just registered the agent with: a worker opens a
 window for its own agent and for no other. The listeners are bound before the
 worker's line is done with, so that a port answers by the time the browser
 learns of it. The window ends when the agent is connected or gone, when its
-worker is gone, or after 45 seconds, whichever comes first. Between two
+worker is gone, when its rung times out, or after 45 seconds, whichever comes
+first. A worker has one window at a time: its next rung's agent replaces the
+last one's window, never sits beside it. Between two
 windows nothing of MoonlightWeb listens there: the router's TCP hole on the
 number then leads to a closed port, or to another program of this machine
 that takes the number meanwhile. Each time a listener is closed the log has
 one line for it, with the port and why nothing is expected there any more
 (connected, no connection in time, gone, a try of the way here over).
+
+**Which rungs.** The `-tcp` rung, and the `-udp` rung of a browser on the
+Internet as well (`streaming/RelayStart.h`, `sharedTcpFor`): a browser whose
+UDP does not get out then connects over TCP on that rung, instead of after its
+whole ICE timeout. A UDP pair still goes ahead of a TCP one: on the shared
+ports the agent nominates a TCP pair only once its nomination timer has run
+(2 seconds after the pair was picked), so a UDP pair that answers meanwhile is
+the one kept (`libjuice-ice-mux.patch`, an agent with no shared TCP nominates
+as before). The copy on the router's 443 is never offered on the `-udp` rung.
+A browser on the LAN, and a LAN-only instance, keep UDP alone there.
 
 **What the server reads.** Of each connection, its first frame (RFC 4571: two
 bytes of length, then a STUN message of 20 to 1024 bytes) and never a byte
@@ -578,7 +590,20 @@ git show <change>^:backend/third_party/patches/libjuice-ice-mux.patch | git -C b
 git show <change>^:backend/third_party/patches/libdatachannel-ice-mux.patch | git -C backend/third_party/libdatachannel apply --reverse --check
 ```
 
-then the same without `--check`. Every other change in those folders stays.
+then the same without `--check`. A patch that CMake applies after the mux one
+in the same folder sits on top of it, and the earlier version reverses only
+once that one is out: take those out first, the last applied first, each from
+the tree's own file, then the earlier mux patch. In libjuice that is
+`libjuice-random.patch`, then `libjuice-no-inherit.patch`; in libdatachannel,
+`libdatachannel-ice-credentials.patch`:
+
+```
+git -C backend/third_party/libdatachannel/deps/libjuice apply --reverse ../../../patches/libjuice-random.patch
+git -C backend/third_party/libdatachannel/deps/libjuice apply --reverse ../../../patches/libjuice-no-inherit.patch
+```
+
+The next configure applies them all again. Every other change in those
+folders stays.
 `git checkout -- .` in the submodule also works but drops them, and leaves
 behind a file one of our patches added (the CMake message says so). A fresh
 clone, as in the CI, is not concerned.

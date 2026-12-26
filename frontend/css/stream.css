@@ -1566,6 +1566,20 @@ body.streaming-active::after {
 .touch-pad-btn.is-pill {
     border-radius: 999px;
 }
+/* Keyboard and mouse profile: a key's name past two letters, a mouse, nothing. */
+.touch-pad-btn.is-key-long,
+.touch-pad-dpad-arm.is-key-long {
+    font-size: 0.72em;
+}
+.touch-pad-mouse {
+    width: 1.5em;
+    height: 1.5em;
+    pointer-events: none;
+}
+.touch-pad-btn.is-key-none,
+.touch-pad-dpad-arm.is-key-none {
+    border-style: dashed;
+}
 .touch-pad-btn.is-down,
 .touch-pad-dpad-arm.is-down {
     background: rgba(255, 255, 255, 0.85);
@@ -1636,6 +1650,71 @@ body.streaming-active::after {
 }
 .touch-pad-ring.is-held .touch-pad-knob {
     transition: none;
+}
+/* WASD: the left stick as a cross in a circle, a discreet letter in each
+   quarter, the quarters held lit. The knob shrinks to a dot under the thumb. */
+.touch-pad-ring.is-wasd .touch-pad-ring-inner {
+    display: none;
+}
+.touch-pad-ring.is-wasd::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background:
+        linear-gradient(45deg, transparent calc(50% - 0.75px), rgba(255, 255, 255, 0.45) calc(50% - 0.75px), rgba(255, 255, 255, 0.45) calc(50% + 0.75px), transparent calc(50% + 0.75px)),
+        linear-gradient(-45deg, transparent calc(50% - 0.75px), rgba(255, 255, 255, 0.45) calc(50% - 0.75px), rgba(255, 255, 255, 0.45) calc(50% + 0.75px), transparent calc(50% + 0.75px));
+}
+.touch-pad-wasd-quarter {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+}
+.touch-pad-wasd-quarter.quarter-up {
+    clip-path: polygon(0 0, 100% 0, 50% 50%);
+}
+.touch-pad-wasd-quarter.quarter-right {
+    clip-path: polygon(100% 0, 100% 100%, 50% 50%);
+}
+.touch-pad-wasd-quarter.quarter-down {
+    clip-path: polygon(0 100%, 100% 100%, 50% 50%);
+}
+.touch-pad-wasd-quarter.quarter-left {
+    clip-path: polygon(0 0, 0 100%, 50% 50%);
+}
+.touch-pad-wasd-quarter.is-down {
+    background: rgba(255, 255, 255, 0.35);
+}
+.touch-pad-wasd-letter {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.55);
+    pointer-events: none;
+}
+.touch-pad-wasd-quarter.is-down .touch-pad-wasd-letter {
+    color: rgba(255, 255, 255, 0.95);
+}
+.quarter-up .touch-pad-wasd-letter {
+    left: 50%;
+    top: 22%;
+}
+.quarter-right .touch-pad-wasd-letter {
+    left: 78%;
+    top: 50%;
+}
+.quarter-down .touch-pad-wasd-letter {
+    left: 50%;
+    top: 78%;
+}
+.quarter-left .touch-pad-wasd-letter {
+    left: 22%;
+    top: 50%;
+}
+.touch-pad-ring.is-wasd .touch-pad-knob {
+    width: 22%;
+    height: 22%;
+    background: rgba(255, 255, 255, 0.5);
 }
 /* In fullscreen there is no header, so no button: this takes its place. Beside
    the controller it is one of its round buttons (is-with-pad, placed by the layout). */
@@ -1750,6 +1829,11 @@ body.streaming-active::after {
     z-index: 300;
     box-sizing: border-box;
     width: min(380px, calc(100% - 16px));
+    /* A phone on its side is shorter than the bar with a control's keys:
+       it scrolls, Done stays within reach. */
+    max-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 9px;
@@ -1878,7 +1962,13 @@ body.streaming-active::after {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
 }
+/* The keyboard and mouse profile's camera speed, under the controller type
+   that turns it on, as wide as the bar. */
+.tp-layout-editor-camera[hidden] {
+    display: none;
+}
 .tp-bar-look label,
+.tp-layout-editor-camera label,
 .tp-layout-editor-size {
     display: flex;
     flex-direction: column;
@@ -1894,6 +1984,62 @@ body.streaming-active::after {
 .tp-layout-editor-size-text {
     font-weight: 500;
     line-height: 1.35;
+}
+/* Keyboard and mouse profile: the key of the control picked, by a list or a press. */
+.tp-layout-editor-keys {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.tp-layout-editor-keys[hidden] {
+    display: none;
+}
+.tp-key-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.tp-key-rows:empty {
+    display: none;
+}
+/* The list has a line of its own, as wide as the bar: a long key name
+   ("← Seta para a esquerda") is read whole, in every language. */
+.tp-key-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: center;
+    gap: 4px 6px;
+}
+.tp-key-name {
+    grid-row: 1;
+    grid-column: 1;
+    font-weight: 600;
+}
+.tp-key-press {
+    grid-row: 1;
+    grid-column: 2;
+}
+.tp-key-select {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    width: 100%;
+    min-width: 0;
+}
+.tp-key-press {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.06);
+    color: inherit;
+}
+.tp-key-press.key-mapping-listening {
+    border-color: #2c8592;
+}
+.tp-keys-reset {
+    align-self: flex-start;
 }
 .tp-layout-editor-bar input[type='range'] {
     width: 100%;
@@ -2051,6 +2197,7 @@ body.streaming-active::after {
 
 /* ── Canvas CSS fallback fullscreen ────────────────────────────────────── */
 .stream-css-fs .stream-header,
+.stream-desk-fs .stream-header,
 .stream-win-bar .stream-header {
     display: none !important;
 }
@@ -2060,9 +2207,11 @@ body.streaming-active::after {
    fullscreen the stream starts that way unless the settings hide the handle
    (.stream-win-bar, #83): the picture keeps the header's height. */
 .stream-css-fs.stream-fs-bar .stream-header,
+.stream-desk-fs.stream-fs-bar .stream-header,
 .stream-touch-fs.stream-fs-bar .stream-header,
 .stream-win-bar.stream-fs-bar .stream-header,
 .stream-css-fs.stream-fs-bar-out .stream-header,
+.stream-desk-fs.stream-fs-bar-out .stream-header,
 .stream-touch-fs.stream-fs-bar-out .stream-header,
 .stream-win-bar.stream-fs-bar-out .stream-header {
     display: flex !important;
@@ -2077,11 +2226,13 @@ body.streaming-active::after {
    (StreamViewFullscreen._slideFsBarOut, FS_BAR_OUT_MS), taking no tap on the
    way up: what is under it is reached at once. */
 .stream-css-fs.stream-fs-bar .stream-header,
+.stream-desk-fs.stream-fs-bar .stream-header,
 .stream-touch-fs.stream-fs-bar .stream-header,
 .stream-win-bar.stream-fs-bar .stream-header {
     animation: stream-fs-bar-in 240ms ease-out;
 }
 .stream-css-fs.stream-fs-bar-out .stream-header,
+.stream-desk-fs.stream-fs-bar-out .stream-header,
 .stream-touch-fs.stream-fs-bar-out .stream-header,
 .stream-win-bar.stream-fs-bar-out .stream-header {
     animation: stream-fs-bar-out 200ms ease-in forwards;
@@ -2108,6 +2259,7 @@ body.streaming-active::after {
 }
 @media (prefers-reduced-motion: reduce) {
     .stream-css-fs.stream-fs-bar .stream-header,
+    .stream-desk-fs.stream-fs-bar .stream-header,
     .stream-touch-fs.stream-fs-bar .stream-header,
     .stream-win-bar.stream-fs-bar .stream-header {
         animation: none;
@@ -2162,12 +2314,27 @@ body.streaming-active::after {
     border-bottom: 1.5px solid rgba(255, 255, 255, 0.7);
     transform: translateX(-50%) rotate(45deg);
 }
+/* In mouse gaming mode it says the header's combo instead, since the captured
+   mouse cannot click it: a pill as wide as its words, without the chevron. */
+.stream-fs-handle.is-pill {
+    width: auto;
+    padding: 0 10px;
+    color: rgba(255, 255, 255, 0.7);
+    font-size: 11px;
+    line-height: 18px;
+    white-space: nowrap;
+}
+.stream-fs-handle.is-pill::after {
+    display: none;
+}
 .stream-css-fs .stream-fs-handle,
+.stream-desk-fs .stream-fs-handle,
 .stream-touch-fs .stream-fs-handle,
 .stream-win-bar .stream-fs-handle {
     display: block;
 }
 .stream-css-fs.stream-fs-bar .stream-fs-handle,
+.stream-desk-fs.stream-fs-bar .stream-fs-handle,
 .stream-touch-fs.stream-fs-bar .stream-fs-handle,
 .stream-win-bar.stream-fs-bar .stream-fs-handle,
 .stream-input-gate:not([hidden]) ~ .stream-fs-handle {
@@ -2178,6 +2345,7 @@ body.streaming-active::after {
    Out of fullscreen (#83) the button keeps its own rule: a phone held upright
    has none. */
 .stream-css-fs.stream-fs-bar .btn-stream-fs,
+.stream-desk-fs.stream-fs-bar .btn-stream-fs,
 .stream-touch-fs.stream-fs-bar .btn-stream-fs {
     display: inline-flex !important;
 }

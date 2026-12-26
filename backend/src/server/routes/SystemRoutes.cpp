@@ -21,6 +21,7 @@
 
 #include "server/HttpServer.h"
 #include "server/InternetAccessOff.h"
+#include "server/LanHttp.h"
 #include "server/RestRouter.h"
 #include "server/AppSettings.h"
 #include "common/DetachedProcess.h"
@@ -174,6 +175,29 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             const bool lanDirect =
                 !req.viaTunnel && req.hostTrusted && AuthManager::isLanAddress(req.clientAddress);
             if (lanDirect && rendezvousStatus) obj[QStringLiteral("rendezvous")] = rdv;
+        }
+        // The link each TV listed in lan_http_clients opens over plain HTTP
+        // (issue #42): this machine's address on the TV's own subnet, shown
+        // after the local addresses on the admin page. Local only, like them,
+        // and only while the plain HTTP port listens.
+        if (req.isLocal) {
+            QJsonArray tvLinks;
+            if (const quint16 httpPort = server.activeHttpPort()) {
+                QList<QPair<QHostAddress, int>> subnets;
+                for (const QNetworkInterface& i : QNetworkInterface::allInterfaces()) {
+                    const auto flags = i.flags();
+                    if (!flags.testFlag(QNetworkInterface::IsUp) ||
+                        flags.testFlag(QNetworkInterface::IsLoopBack))
+                        continue;
+                    for (const QNetworkAddressEntry& e : i.addressEntries())
+                        if (e.prefixLength() > 0) subnets.append({e.ip(), e.prefixLength()});
+                }
+                for (const LanHttp::TvLink& l :
+                     LanHttp::tvLinks(appSettings.lanHttpClients(), subnets, httpPort))
+                    tvLinks.append(QJsonObject{{QStringLiteral("client"), l.client},
+                                               {QStringLiteral("url"), l.url}});
+            }
+            obj[QStringLiteral("lan_http_links")] = tvLinks;
         }
         // The router keeps a TCP 443 forward this installation made under an
         // address this machine no longer has, and will not let it be removed
@@ -1376,7 +1400,18 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             if (!Autostart::isSupported())
                 return HttpResponse::error(409, "Start at login is not available here");
             const bool enabled = body["autostart_enabled"].toBool();
-            const bool ok = enabled ? Autostart::installLoginItem() : Autostart::removeLoginItem();
+            bool denied = false;
+            const bool ok = enabled ? Autostart::installLoginItem(&denied)
+                                    : Autostart::removeLoginItem(&denied);
+            // Refused by the system: the login item was made with more rights
+            // than this user has. The page says what to do about it.
+            if (!ok && denied)
+                return HttpResponse::json(
+                    QJsonObject{{QStringLiteral("error"),
+                                 QStringLiteral("Start at login was set up by the installer, "
+                                                "with administrator rights")},
+                                {QStringLiteral("code"), QStringLiteral("autostart_denied")}},
+                    403);
             if (!ok)
                 return HttpResponse::error(500, enabled ? "Could not enable start at login"
                                                         : "Could not disable start at login");
@@ -1521,9 +1556,6 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         obj["video_enhancement_algo"] = appSettings.videoEnhancementAlgo();
         // Audio time-stretch (WSOLA) — file-only setting, default false.
         obj["audio_time_stretch"] = appSettings.audioTimeStretch();
-        // Experimental keyboard mapping — file-only, default false: the browser
-        // shows its button only when the owner wrote true in server.json.
-        obj["keyboard_mapping"] = appSettings.keyboardMapping();
         // Click-to-photon latency flag: read-only here. It has no switch in the
         // UI and no write route — it is armed by hand in server.json and read
         // at startup, because it paints a tricolour band on the host's screen at

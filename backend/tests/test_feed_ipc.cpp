@@ -8,6 +8,7 @@
  */
 #include "test_framework.h"
 
+#include "streaming/FeedCursor.h"
 #include "streaming/FeedInfo.h"
 #include "streaming/FeedPublisher.h"
 #include "streaming/FeedSubscriber.h"
@@ -17,6 +18,7 @@
 #include <QJsonObject>
 #include <QLocalSocket>
 #include <QThread>
+#include <QtNumeric>
 
 #include <atomic>
 #include <cstdio>
@@ -519,5 +521,240 @@ void run_feed_ipc_tests()
         }
         std::fprintf(stderr, "  guests lost while the pipe opened: %d of %d\n", lost, kRounds);
         CHECK_EQ(lost, 0);
+    }
+
+    SECTION("Feed pointer shape: built by the feed, read back by a guest, image decoded");
+    {
+        const QByteArray png("\x89PNG\r\n\x1a\nshape", 13);
+        QJsonObject msg;
+        CHECK(feedcursor::build(png, 3, 300, true, QStringLiteral("pointer"), 1.5, &msg));
+        CHECK_EQ(msg.value(QStringLiteral("type")).toString(), QStringLiteral("cursorShape"));
+        feedcursor::Shape s;
+        CHECK(feedcursor::read(msg, &s));
+        CHECK(s.png == png);
+        CHECK_EQ(s.hotspotX, 3);
+        CHECK_EQ(s.hotspotY, 256); // clamped
+        CHECK(s.visible);
+        CHECK_EQ(s.kind, QStringLiteral("pointer"));
+        CHECK(s.scale == 1.5);
+
+        // The feed's side: bounds kept, an unknown name left out, no image,
+        // a scale that is no number or an image too large for the pipe.
+        CHECK(feedcursor::build(QByteArray(), -5, 0, false, QStringLiteral("bogus"), 100.0, &msg));
+        CHECK(!msg.contains(QStringLiteral("kind")));
+        CHECK(!msg.contains(QStringLiteral("png")));
+        CHECK_EQ(msg.value(QStringLiteral("hotspotX")).toInt(), 0);
+        CHECK(msg.value(QStringLiteral("scale")).toDouble() == 8.0);
+        CHECK(feedcursor::read(msg, &s));
+        CHECK(s.png.isEmpty());
+        CHECK(!s.visible);
+        QJsonObject untouched{{QStringLiteral("type"), QStringLiteral("x")}};
+        QJsonObject out = untouched;
+        CHECK(!feedcursor::build(png, 0, 0, true, QString(), qQNaN(), &out));
+        CHECK(!feedcursor::build(QByteArray(60000, 'a'), 0, 0, true, QString(), 1.0, &out));
+        CHECK(out == untouched);
+    }
+
+    SECTION("Feed pointer shape: a guest refuses a malformed one whole");
+    {
+        QJsonObject good;
+        CHECK(feedcursor::build(QByteArray("img", 3), 4, 5, true, QStringLiteral("text"), 1.0,
+                                &good));
+        feedcursor::Shape s;
+        CHECK(feedcursor::read(good, &s));
+        const auto refused = [&](const QString& key, const QJsonValue& value) {
+            QJsonObject bad = good;
+            bad[key] = value;
+            return !feedcursor::read(bad, &s);
+        };
+        CHECK(refused(QStringLiteral("extra"), 1));
+        CHECK(refused(QStringLiteral("type"), QStringLiteral("cursor")));
+        CHECK(refused(QStringLiteral("visible"), 1));
+        CHECK(refused(QStringLiteral("hotspotX"), 1.5));
+        CHECK(refused(QStringLiteral("hotspotY"), QStringLiteral("2")));
+        CHECK(refused(QStringLiteral("hotspotX"), qQNaN()));
+        CHECK(refused(QStringLiteral("scale"), QStringLiteral("1")));
+        CHECK(refused(QStringLiteral("scale"), qInf()));
+        CHECK(refused(QStringLiteral("kind"), 7));
+        CHECK(refused(QStringLiteral("png"), 7));
+        CHECK(refused(QStringLiteral("png"), QStringLiteral("@@not base64@@")));
+        CHECK(refused(QStringLiteral("png"),
+                      QString(feedcursor::kMaxPngBase64 + 4, QLatin1Char('A'))));
+        for (const char* key : {"visible", "hotspotX", "hotspotY", "scale"}) {
+            QJsonObject bad = good;
+            bad.remove(QLatin1String(key));
+            CHECK(!feedcursor::read(bad, &s));
+        }
+        // Kept, within bounds: a name no host gives is dropped, the image
+        // stays; a hotspot below the image is its corner.
+        QJsonObject odd = good;
+        odd[QStringLiteral("kind")] = QStringLiteral("url(x)");
+        odd[QStringLiteral("hotspotX")] = -3;
+        CHECK(feedcursor::read(odd, &s));
+        CHECK(s.kind.isEmpty());
+        CHECK_EQ(s.hotspotX, 0);
+        CHECK(s.png == QByteArray("img", 3));
+    }
+
+    SECTION("Feed pipe: the pointer shape reaches the guests in and each newcomer");
+    {
+        const QString name = feedpipe::newName(QStringLiteral("test"));
+        const QByteArray token = feedpipe::newToken();
+        FeedPublisher pub(name);
+        pub.grant(2, token);
+        CHECK(pub.start());
+        pub.setInfo(QJsonObject{{QStringLiteral("type"), QStringLiteral("info")}});
+        QJsonObject first;
+        CHECK(feedcursor::build(QByteArray("one", 3), 1, 1, true, QString(), 1.0, &first));
+        pub.setCursorShape(first);
+
+        std::mutex m;
+        std::vector<int> hotspots;
+        FeedSubscriber guest(name, token, 2);
+        QObject::connect(
+            &guest, &FeedSubscriber::controlReceived, &guest,
+            [&](const QJsonObject& msg) {
+                feedcursor::Shape s;
+                if (!feedcursor::read(msg, &s)) return;
+                std::lock_guard<std::mutex> lock(m);
+                hotspots.push_back(s.hotspotX);
+            },
+            Qt::DirectConnection);
+        CHECK(guest.start(3000, nullptr, nullptr));
+        CHECK(waitFor([&]() {
+            std::lock_guard<std::mutex> lock(m);
+            return hotspots.size() == 1 && hotspots[0] == 1;
+        }));
+        QJsonObject second;
+        CHECK(feedcursor::build(QByteArray("two", 3), 9, 9, true, QString(), 1.0, &second));
+        pub.setCursorShape(second);
+        CHECK(waitFor([&]() {
+            std::lock_guard<std::mutex> lock(m);
+            return hotspots.size() == 2 && hotspots[1] == 9;
+        }));
+        guest.stop();
+        pub.stop();
+    }
+
+    SECTION("Feed pointer position: built by the feed, read back by a guest, within bounds");
+    {
+        QJsonObject msg;
+        CHECK(feedcursor::buildPosition(640.5, 360.0, true, &msg));
+        feedcursor::Position p;
+        CHECK(feedcursor::readPosition(msg, &p));
+        CHECK(p.visible);
+        CHECK(p.x == 640.5 && p.y == 360.0);
+        // Past the bounds the feed clamps; a coordinate that is no number is
+        // not built at all.
+        CHECK(feedcursor::buildPosition(1.0e9, -1.0e9, true, &msg));
+        CHECK(feedcursor::readPosition(msg, &p));
+        CHECK(p.x == feedcursor::kMaxPosition && p.y == -feedcursor::kMaxPosition);
+        // A hidden pointer says nothing of where it went: 0,0.
+        CHECK(feedcursor::buildPosition(3000.0, 200.0, false, &msg));
+        CHECK(feedcursor::readPosition(msg, &p));
+        CHECK(!p.visible);
+        CHECK(p.x == 0.0 && p.y == 0.0);
+        QJsonObject untouched;
+        CHECK(!feedcursor::buildPosition(qQNaN(), 0.0, true, &untouched));
+        CHECK(!feedcursor::buildPosition(0.0, qInf(), true, &untouched));
+        CHECK(untouched.isEmpty());
+
+        // A guest reads only a well-formed position.
+        QJsonObject good;
+        CHECK(feedcursor::buildPosition(10.0, 20.0, true, &good));
+        const auto refused = [&p](const QJsonObject& bad) {
+            return !feedcursor::readPosition(bad, &p);
+        };
+        QJsonObject bad = good;
+        bad[QStringLiteral("type")] = QStringLiteral("cursorShape");
+        CHECK(refused(bad));
+        bad = good;
+        bad[QStringLiteral("extra")] = 1;
+        CHECK(refused(bad));
+        bad = good;
+        bad[QStringLiteral("visible")] = 1;
+        CHECK(refused(bad));
+        bad = good;
+        bad[QStringLiteral("x")] = QStringLiteral("10");
+        CHECK(refused(bad));
+        bad = good;
+        bad[QStringLiteral("y")] = feedcursor::kMaxPosition * 2;
+        CHECK(refused(bad));
+        bad = good;
+        bad.remove(QStringLiteral("x"));
+        CHECK(refused(bad));
+    }
+
+    SECTION("Feed pipe: the pointer position reaches the guests in and each newcomer");
+    {
+        const QString name = feedpipe::newName(QStringLiteral("test"));
+        const QByteArray token = feedpipe::newToken();
+        FeedPublisher pub(name);
+        pub.grant(4, token);
+        CHECK(pub.start());
+        pub.setInfo(QJsonObject{{QStringLiteral("type"), QStringLiteral("info")}});
+        QJsonObject first;
+        CHECK(feedcursor::buildPosition(1.0, 2.0, true, &first));
+        pub.setCursorPosition(first);
+
+        std::mutex m;
+        std::vector<double> xs;
+        FeedSubscriber guest(name, token, 4);
+        QObject::connect(
+            &guest, &FeedSubscriber::controlReceived, &guest,
+            [&](const QJsonObject& msg) {
+                feedcursor::Position p;
+                if (!feedcursor::readPosition(msg, &p)) return;
+                std::lock_guard<std::mutex> lock(m);
+                xs.push_back(p.x);
+            },
+            Qt::DirectConnection);
+        CHECK(guest.start(3000, nullptr, nullptr));
+        // The newcomer is told where the pointer already is.
+        CHECK(waitFor([&]() {
+            std::lock_guard<std::mutex> lock(m);
+            return xs.size() == 1 && xs[0] == 1.0;
+        }));
+        QJsonObject second;
+        CHECK(feedcursor::buildPosition(9.0, 9.0, true, &second));
+        pub.setCursorPosition(second);
+        CHECK(waitFor([&]() {
+            std::lock_guard<std::mutex> lock(m);
+            return !xs.empty() && xs.back() == 9.0;
+        }));
+        guest.stop();
+        pub.stop();
+    }
+
+    SECTION("Feed pipe: a guest that sends a pointer message is cut");
+    {
+        for (const char* type : {"cursorShape", "cursor", "cursorPos"}) {
+            const QString name = feedpipe::newName(QStringLiteral("test"));
+            const QByteArray token = feedpipe::newToken();
+            FeedPublisher pub(name);
+            pub.grant(3, token);
+            CHECK(pub.start());
+            pub.setInfo(QJsonObject{{QStringLiteral("type"), QStringLiteral("info")}});
+            std::atomic<int> received{0};
+            std::atomic<int> left{0};
+            QObject::connect(
+                &pub, &FeedPublisher::controlReceived, &pub,
+                [&](int, const QJsonObject&) { received.fetch_add(1); }, Qt::DirectConnection);
+            QObject::connect(
+                &pub, &FeedPublisher::subscriberLeft, &pub, [&](int, int) { left.fetch_add(1); },
+                Qt::DirectConnection);
+            FeedSubscriber guest(name, token, 3);
+            CHECK(guest.start(3000, nullptr, nullptr));
+            CHECK(waitFor([&]() { return pub.subscribers() == 1; }));
+            QJsonObject msg;
+            CHECK(feedcursor::build(QByteArray("x", 1), 0, 0, true, QString(), 1.0, &msg));
+            msg[QStringLiteral("type")] = QLatin1String(type);
+            guest.sendControl(msg);
+            // Cut at once (it may knock again, as any guest whose pipe broke).
+            CHECK(waitFor([&]() { return left.load() >= 1; }));
+            CHECK_EQ(received.load(), 0);
+            guest.stop();
+            pub.stop();
+        }
     }
 }

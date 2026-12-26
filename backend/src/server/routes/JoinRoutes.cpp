@@ -68,12 +68,13 @@ HttpResponse rateLimited(int seconds)
 std::optional<HttpResponse> proofRefusal(OwnerProof& proofs, const JoinRoutesDeps& deps,
                                          const HttpRequest& req, const QString& token,
                                          const QString& hostUuid, const QJsonObject& body,
-                                         const QString& action = kJoinAction)
+                                         const QString& action = kJoinAction,
+                                         const QString& seat = QString())
 {
     const QByteArray key = deps.pairingKey ? deps.pairingKey(token) : QByteArray();
     const OwnerProof::Result r = proofs.checkBooth(
         token, key, deps.hostKeyId ? deps.hostKeyId() : QString(), action, hostUuid,
-        body.value(QStringLiteral("owner_proof")).toObject(), deps.nowMs ? deps.nowMs() : 0);
+        body.value(QStringLiteral("owner_proof")).toObject(), deps.nowMs ? deps.nowMs() : 0, seat);
     switch (r) {
     case OwnerProof::Result::Ok: return std::nullopt;
     case OwnerProof::Result::NoKey: return refusal(QStringLiteral("pairing_key_required"), 403);
@@ -82,7 +83,10 @@ std::optional<HttpResponse> proofRefusal(OwnerProof& proofs, const JoinRoutesDep
         if (deps.reportAuthFailure) deps.reportAuthFailure(req.clientAddress);
         Logger::warning(action == kJoinAction
                             ? QStringLiteral("[Join] A join refused: its key proof does not hold")
-                            : QStringLiteral("[Join] A level change refused: its key proof does "
+                        : action == kLevelAction
+                            ? QStringLiteral("[Join] A level change refused: its key proof does "
+                                             "not hold")
+                            : QStringLiteral("[Join] A send-away refused: its key proof does "
                                              "not hold"));
         return refusal(QStringLiteral("owner_proof_refused"), 403);
     }
@@ -95,29 +99,63 @@ struct StreamOwnerCall
     QString hostUuid;
     QString token;
     StreamOwner caller;
+    bool booth = false; ///< asked in a booth (HttpRequest::adminLocked)
 };
 
-/// The checks every route of the levels makes, in this order: quitting (a
-/// write only), the key, booth mode, the host, the session, a stream on that
-/// host, and the caller its owner. Nothing is read from the body before.
-std::optional<HttpResponse> streamOwnerRefusal(const HttpRequest& req, const JoinRoutesDeps& deps,
-                                               bool write, StreamOwnerCall& out)
+/// Where a route of the levels answers.
+enum class Where
 {
+    Anywhere,   ///< in a booth and outside one
+    BoothOnly,  ///< in a booth only
+    OutsideOnly ///< outside a booth only
+};
+
+/// The checks every route of the levels makes, in this order: a TV on plain
+/// HTTP, quitting (a write only), the key, booth mode, the host, the session,
+/// a stream on that host, and the caller its owner. Nothing is read from the
+/// body before.
+std::optional<HttpResponse> streamOwnerRefusal(const HttpRequest& req, const JoinRoutesDeps& deps,
+                                               bool write, StreamOwnerCall& out,
+                                               Where where = Where::Anywhere)
+{
+    // A TV on plain HTTP sets nothing of anybody's stream, and reads nothing.
+    if (req.lanHttp) return refusal(QStringLiteral("plain_http"), 403);
     if (write && mw::quitting()) return mw::quittingRefusal();
-    // Several devices on one stream is off, or this is no booth: no such route.
-    if (!req.multiSession || !req.adminLocked) return refusal(QStringLiteral("not_found"), 404);
+    // Several devices on one stream is off, or not where this route is: no
+    // such route.
+    if (!req.multiSession) return refusal(QStringLiteral("not_found"), 404);
+    if ((where == Where::BoothOnly && !req.adminLocked) ||
+        (where == Where::OutsideOnly && req.adminLocked))
+        return refusal(QStringLiteral("not_found"), 404);
+    out.booth = req.adminLocked;
     out.hostUuid = req.pathParams.value(QStringLiteral("id"));
     if (out.hostUuid.isEmpty()) return refusal(QStringLiteral("host_required"), 400);
     out.token = deps.sessionToken ? deps.sessionToken(req) : QString();
     if (out.token.isEmpty()) return refusal(QStringLiteral("session_required"), 403);
+    out.caller = StreamOwner::of(req.isThisMachine, out.token);
+    // Outside a booth, only a stream started by a session: its key, the one
+    // the proof is checked against, is then the key of the browser that
+    // started it. Any request from this machine is "this machine".
+    if (!req.adminLocked && out.caller.kind != StreamOwner::Kind::Session)
+        return refusal(QStringLiteral("not_found"), 404);
     const JoinRoutesDeps::Stream stream =
         deps.ownerStream ? deps.ownerStream(out.hostUuid, -1) : JoinRoutesDeps::Stream{};
     if (!stream.live) return refusal(QStringLiteral("no_stream"), 409);
-    out.caller = StreamOwner::of(req.isThisMachine, out.token);
     // A device that joined is never the stream's owner: it sets no level, its
     // own included.
     if (!stream.owner.sameAs(out.caller)) return refusal(QStringLiteral("not_owner"), 403);
     return std::nullopt;
+}
+
+/// The joined seat @p slotText names on @p call's stream: -1 for anything
+/// else, which every caller answers with the same 404.
+int ownedSeat(ShareManager& share, const QString& slotText, const StreamOwnerCall& call)
+{
+    const int slot = RequestGuard::isSeatNumber(slotText) ? slotText.toInt() : -1;
+    if (!ShareManager::isPlayerSlot(slot) || !share.isBooth(slot) ||
+        share.hostForSlot(slot) != call.hostUuid || !share.seatOwner(slot).sameAs(call.caller))
+        return -1;
+    return slot;
 }
 
 /// The administrator's ceiling, one of the four levels.
@@ -141,9 +179,12 @@ HttpResponse levelsAnswer(ShareManager& share, JoinedLevels& levels, const JoinR
         seats.append(QJsonObject{{QStringLiteral("slot"), row.slot},
                                  {QStringLiteral("label"), row.name},
                                  {QStringLiteral("level"), row.permissions.accessLevel()},
-                                 {QStringLiteral("streaming"), row.streaming}});
+                                 {QStringLiteral("entry_level"), share.entryLevel(row.slot)},
+                                 {QStringLiteral("streaming"), row.streaming},
+                                 {QStringLiteral("plain_http"), row.plainHttp}});
     }
     return answer(QJsonObject{
+        {QStringLiteral("booth"), call.booth},
         {QStringLiteral("default_level"), levels.levelFor(call.hostUuid, call.caller, ceiling)},
         {QStringLiteral("ceiling"), ceiling},
         {QStringLiteral("seats"), seats}});
@@ -227,7 +268,14 @@ void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin
         if (!stream.supported) return refusal(QStringLiteral("multi_session_unsupported"), 409);
         if (!stream.live) return refusal(QStringLiteral("no_stream"), 409);
 
-        const QString token = deps.sessionToken ? deps.sessionToken(req) : QString();
+        // A TV on plain HTTP holds its seat by its own session, and the
+        // server keeps the seat's cookie for it: without either, no seat.
+        const bool lanHttp = req.lanHttp;
+        if (lanHttp && (!deps.lanHttpToken || !deps.keepLanSeat))
+            return refusal(QStringLiteral("not_found"), 404);
+        const QString token = lanHttp             ? deps.lanHttpToken(req)
+                              : deps.sessionToken ? deps.sessionToken(req)
+                                                  : QString();
         // A seat is held by a session: this machine without one, or a
         // caller with none, has nothing to hold it by. The gate's answer
         // offers a Join by the same test (MultiSessionGate::joinOffered).
@@ -237,13 +285,29 @@ void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin
         if (stream.owner.sameAs(caller)) return refusal(QStringLiteral("own_stream"), 409);
 
         const QString address = deps.addressKey ? deps.addressKey(req) : req.clientAddress;
+        // Sent away from this stream by its owner: not again while it lasts,
+        // by the same session or from the same address. Before the PIN and
+        // before a seat is handed back.
+        const QString holder = multiSessionHolderOf(token);
+        if (levels.isSentAway(hostUuid, stream.owner, holder, address)) {
+            Logger::info(QStringLiteral("[Join] A join refused: sent away"));
+            return refusal(QStringLiteral("sent_away"), 403);
+        }
         // Counted under the same key as a start's tries (StartPin::bucketKey):
         // one count for both.
         const QString bucket = StartPin::bucketKey(caller);
         if (const int held = pins.heldFor(bucket, address); held > 0) return rateLimited(held);
-        if (auto refused = proofRefusal(proofs, deps, req, token, hostUuid, body)) return *refused;
+        // Its key proves a browser; a TV's session, valid at its address on
+        // the list, stands for it, and the PIN is not asked of it.
+        if (!lanHttp) {
+            if (auto refused = proofRefusal(proofs, deps, req, token, hostUuid, body))
+                return *refused;
+        }
 
-        const QString pin = deps.pin ? deps.pin() : QString();
+        // This server's administrator types no PIN, after every check above.
+        const bool ephemeral = !deps.isEphemeral || deps.isEphemeral(token);
+        const bool waived = StartPin::waivedFor(req, caller, ephemeral);
+        const QString pin = deps.pin && !lanHttp && !waived ? deps.pin() : QString();
         if (!pin.isEmpty()) {
             const MultiSessionPin::Outcome outcome =
                 pins.check(pin, body.value(QStringLiteral("pin")).toString(), bucket, address);
@@ -262,7 +326,6 @@ void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin
         }
 
         // One seat per session on a stream: the same one again, never a second.
-        const QString holder = multiSessionHolderOf(token);
         QString link;
         QString cookie;
         int slot = share.boothSeatOf(hostUuid, holder);
@@ -287,9 +350,12 @@ void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin
                                      multiSessionPermissionsFor(level), label, agent, link, cookie))
                 return refusal(QStringLiteral("room_full"), 503);
             share.markHolder(slot, holder);
-            Logger::info(QStringLiteral("[Join] Slot %1 joined the stream on host %2 (%3)")
-                             .arg(slot)
-                             .arg(hostUuid, level));
+            share.markEntry(slot, level, address);
+            if (lanHttp) share.markPlainHttp(slot);
+            Logger::info(
+                QStringLiteral("[Join] Slot %1 joined the stream on host %2 (%3%4)")
+                    .arg(slot)
+                    .arg(hostUuid, level, lanHttp ? QStringLiteral(", plain HTTP") : QString()));
         }
         // Whose stream the seat is on, for the multi-session gate.
         share.setSeatOwner(slot, stream.owner);
@@ -298,6 +364,15 @@ void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin
         obj[QStringLiteral("status")] = QStringLiteral("ok");
         obj[QStringLiteral("slot")] = slot;
         obj[QStringLiteral("url")] = QStringLiteral("/p/") + link;
+        if (lanHttp) {
+            // The seat's cookie stays with the server, for this TV's own
+            // requests; kept nowhere, the seat goes at once.
+            if (!deps.keepLanSeat(token, slot, cookie)) {
+                share.deactivate(slot, ShareManager::EndReason::GuestLeft);
+                return refusal(QStringLiteral("room_full"), 503);
+            }
+            return answer(obj);
+        }
         HttpResponse resp = answer(obj);
         // As a guest's link sets it (ShareRoutes), for as long as this browser
         // runs: the seat itself ends with the stream.
@@ -321,7 +396,8 @@ void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin
     router.post(QStringLiteral("/api/hosts/:id/joined/level"),
                 [&share, &proofs, &levels, deps](const HttpRequest& req) {
                     StreamOwnerCall call;
-                    if (auto refused = streamOwnerRefusal(req, deps, true, call)) return *refused;
+                    if (auto refused = streamOwnerRefusal(req, deps, true, call, Where::BoothOnly))
+                        return *refused;
                     const QJsonObject body = QJsonDocument::fromJson(req.body).object();
                     if (auto refused = proofRefusal(proofs, deps, req, call.token, call.hostUuid,
                                                     body, kLevelAction))
@@ -350,15 +426,50 @@ void registerJoinRoutes(RestRouter& router, ShareManager& share, MultiSessionPin
             return *refused;
         QString level;
         if (auto refused = levelRefusal(body, deps, level)) return *refused;
-        const QString slotText = req.pathParams.value(QStringLiteral("slot"));
-        const int slot = RequestGuard::isSeatNumber(slotText) ? slotText.toInt() : -1;
-        if (!ShareManager::isPlayerSlot(slot) || !share.isBooth(slot) ||
-            share.hostForSlot(slot) != call.hostUuid || !share.seatOwner(slot).sameAs(call.caller))
-            return refusal(QStringLiteral("not_found"), 404);
+        const int slot = ownedSeat(share, req.pathParams.value(QStringLiteral("slot")), call);
+        if (slot < 0) return refusal(QStringLiteral("not_found"), 404);
+        // Outside a booth a seat's level only comes down: never above the one
+        // it joined at.
+        if (!call.booth && !JoinedLevels::within(level, share.entryLevel(slot)))
+            return refusal(QStringLiteral("above_join_level"), 400);
         if (!share.setPermissions(slot, multiSessionPermissionsFor(level)))
             return refusal(QStringLiteral("not_found"), 404);
         Logger::info(
             QStringLiteral("[Join] Slot %1 on host %2 now %3").arg(slot).arg(call.hostUuid, level));
         return levelsAnswer(share, levels, deps, call);
     });
+
+    // Outside a booth, the owner of a stream sends a device that joined it
+    // away: its seat ends at once, and neither its session nor its address
+    // joins that stream again while it lasts. Only a seat of this owner's
+    // stream on this host; any other answers the same 404.
+    router.post(
+        QStringLiteral("/api/hosts/:id/joined/:slot/send-away"),
+        [&share, &proofs, &levels, deps](const HttpRequest& req) {
+            StreamOwnerCall call;
+            if (auto refused = streamOwnerRefusal(req, deps, true, call, Where::OutsideOnly))
+                return *refused;
+            const QJsonObject body = QJsonDocument::fromJson(req.body).object();
+            const QString slotText = req.pathParams.value(QStringLiteral("slot"));
+            // The proof is signed for this seat: one made for another
+            // seat never holds here.
+            if (auto refused =
+                    proofRefusal(proofs, deps, req, call.token, call.hostUuid, body,
+                                 QString::fromLatin1(OwnerProof::kSendAwayAction), slotText))
+                return *refused;
+            const int slot = ownedSeat(share, slotText, call);
+            if (slot < 0) return refusal(QStringLiteral("not_found"), 404);
+            // Kept first: nothing can join again between the steps.
+            if (!levels.sendAway(call.hostUuid, call.caller, share.holderOf(slot),
+                                 share.entryAddress(slot)))
+                return refusal(QStringLiteral("not_found"), 404);
+            if (deps.endSeat) {
+                deps.endSeat(slot);
+            } else {
+                share.deactivate(slot, ShareManager::EndReason::OwnerToggle);
+            }
+            Logger::info(
+                QStringLiteral("[Join] Slot %1 on host %2 sent away").arg(slot).arg(call.hostUuid));
+            return levelsAnswer(share, levels, deps, call);
+        });
 }

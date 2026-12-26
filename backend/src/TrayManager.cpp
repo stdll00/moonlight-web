@@ -18,9 +18,9 @@
 #include "TrayManager.h"
 #include "Autostart.h"
 #include "common/Edition.h"
-#include "common/DetachedProcess.h"
 #include "common/OpenInBrowser.h"
 #include "server/HttpServer.h"
+#include "server/ServerRestart.h"
 
 #include <QApplication>
 #include <QStyle>
@@ -422,8 +422,8 @@ void TrayManager::pollActivity()
         m_LetInAt = l.at;
         m_LetInSeq = l.seq;
         const QString by = l.by.isEmpty() ? tr("a paired device") : l.by;
-        const QString until = QLocale().toString(QDateTime::fromSecsSinceEpoch(l.endsAt).time(),
-                                                 QLocale::ShortFormat);
+        const QString until = ViewerNotices::letInUntil(QDateTime::fromSecsSinceEpoch(l.endsAt),
+                                                        QDate::currentDate(), QLocale());
         m_Notices.queueLetIn(QString::number(l.at) + QLatin1Char('|') + QString::number(l.seq),
                              tr("Browser at %1 let in by %2 until %3, over unencrypted HTTP. You "
                                 "can revoke it in Active sessions.")
@@ -666,14 +666,21 @@ void TrayManager::refreshAutostart()
 void TrayManager::onAutostartToggled(bool on)
 {
     qInfo() << "[TrayManager]" << (on ? "Enabling" : "Disabling") << "start at login";
-    const bool ok = on ? Autostart::installLoginItem() : Autostart::removeLoginItem();
+    bool denied = false;
+    const bool ok = on ? Autostart::installLoginItem(&denied) : Autostart::removeLoginItem(&denied);
     if (!ok) {
-        qWarning() << "[TrayManager] Start at login could not be" << (on ? "enabled" : "disabled");
+        qWarning() << "[TrayManager] Start at login could not be" << (on ? "enabled" : "disabled")
+                   << (denied ? "(refused)" : "");
+        // Refused: the item was made with more rights than this user has, so
+        // the notice says what to do about it instead of only that it failed.
+        const QString text = denied ? tr("Start at login was set up by the installer, with "
+                                         "administrator rights. Run the installer again to "
+                                         "change it.")
+                             : on   ? tr("Could not enable start at login")
+                                    : tr("Could not disable start at login");
         if (m_TrayIcon)
-            m_TrayIcon->showMessage(mw::edition::displayName(),
-                                    on ? tr("Could not enable start at login")
-                                       : tr("Could not disable start at login"),
-                                    QSystemTrayIcon::Warning, 5000);
+            m_TrayIcon->showMessage(mw::edition::displayName(), text, QSystemTrayIcon::Warning,
+                                    8000);
     }
     refreshAutostart();
 }
@@ -696,20 +703,12 @@ void TrayManager::onRestart()
         return;
     }
 
+    // This tray belongs to the server itself: restart it the way the admin
+    // page does. The new copy waits for this one to be gone before it takes
+    // the lock and the ports; under a supervisor this one exits to be respawned.
     qInfo() << "[TrayManager] Restarting application...";
-
-    // Launch a new instance with the same arguments, then quit this one
-    QString appPath = QCoreApplication::applicationFilePath();
-    QStringList args = QCoreApplication::arguments();
-    if (!args.isEmpty()) args.removeFirst(); // argv[0] is the app path, startDetached handles it
-
-    if (!mw::startDetached(appPath, args)) {
+    if (!mw::restart::now(QStringLiteral("tray")))
         qWarning() << "[TrayManager] Restart failed — could not launch new process";
-        return;
-    }
-
-    qInfo() << "[TrayManager] New instance launched, quitting this one";
-    QApplication::quit();
 }
 
 void TrayManager::onQuit()

@@ -73,6 +73,61 @@ void run_scanout_window_tests()
     w = scanoutWindow(4480, 1440, 1920, 1080, 0, 0, 1280, 720);
     CHECK(!w.usable);
 
+    // Issue #81: sway 1.12 at a fractional scale puts a fullscreen game's
+    // 2304×1296 buffer straight on the plane of a 3840×2160 panel. Taken when
+    // the caller can scale it back and the plane covers the whole display.
+    const ScanoutTarget whole{true, 0, 0, 3840, 2160};
+    w = scanoutWindow(2304, 1296, 3840, 2160, 0, 0, 2304, 1296, whole);
+    CHECK(w.usable);
+    CHECK(w.windowed);
+    CHECK(w.scaled);
+    CHECK_EQ(w.x, 0);
+    CHECK_EQ(w.y, 0);
+    CHECK_EQ(w.width, 2304);
+    CHECK_EQ(w.height, 1296);
+    // A part of a bigger buffer, scaled: the same, from where it starts.
+    w = scanoutWindow(4000, 2000, 3840, 2160, 100, 50, 1920, 1080, whole);
+    CHECK(w.usable);
+    CHECK(w.scaled);
+    CHECK_EQ(w.x, 100);
+    CHECK_EQ(w.y, 50);
+    CHECK_EQ(w.width, 1920);
+    // Not where the caller cannot scale (the CPU pair): refused as before.
+    w = scanoutWindow(2304, 1296, 3840, 2160, 0, 0, 2304, 1296, ScanoutTarget{});
+    CHECK(!w.usable);
+    // Not onto part of the display — a letterboxed plane — nor onto a size
+    // other than the mode's, which is the mode changing under us.
+    w = scanoutWindow(2304, 1296, 3840, 2160, 0, 0, 2304, 1296, {true, 100, 0, 3640, 2160});
+    CHECK(!w.usable);
+    w = scanoutWindow(2560, 1440, 1920, 1080, 0, 0, 2560, 1440, {true, 0, 0, 2560, 1440});
+    CHECK(!w.usable);
+    // A fractional scale rounds the plane's target down: sway at 1.5 shows a
+    // 1706×960 buffer on 2559×1440 of a 2560×1440 mode. Still the whole
+    // display; 2 pixels short is the most taken, in either direction.
+    w = scanoutWindow(1706, 960, 2560, 1440, 0, 0, 1706, 960, {true, 0, 0, 2559, 1440});
+    CHECK(w.usable);
+    CHECK(w.scaled);
+    CHECK_EQ(w.width, 1706);
+    CHECK_EQ(w.height, 960);
+    w = scanoutWindow(1706, 960, 2560, 1440, 0, 0, 1706, 960, {true, 0, 0, 2558, 1438});
+    CHECK(w.usable);
+    w = scanoutWindow(1706, 960, 2560, 1440, 0, 0, 1706, 960, {true, 0, 0, 2557, 1440});
+    CHECK(!w.usable);
+    w = scanoutWindow(1706, 960, 2560, 1440, 0, 0, 1706, 960, {true, 0, 0, 2560, 1437});
+    CHECK(!w.usable);
+    // Nor past the display's edge.
+    w = scanoutWindow(1706, 960, 2560, 1440, 0, 0, 1706, 960, {true, 0, 0, 2561, 1440});
+    CHECK(!w.usable);
+    // Nor a window past the buffer, nor an empty one.
+    w = scanoutWindow(2304, 1296, 3840, 2160, 0, 0, 2400, 1296, whole);
+    CHECK(!w.usable);
+    w = scanoutWindow(2304, 1296, 3840, 2160, 0, 0, 0, 1296, whole);
+    CHECK(!w.usable);
+    // A window at the mode's size is never "scaled".
+    w = scanoutWindow(4480, 1440, 1920, 1080, 0, 0, 1920, 1080, {true, 0, 0, 1920, 1080});
+    CHECK(w.usable);
+    CHECK(!w.scaled);
+
     // A bigger buffer with no SRC_* to say where the display is: nothing to
     // go on, refused — what the capture always did with such a buffer.
     w = scanoutWindow(4480, 1440, 1920, 1080, 0, 0, 0, 0);
@@ -87,4 +142,18 @@ void run_scanout_window_tests()
     CHECK(!scanoutWindow(0, 0, 1920, 1080, 0, 0, 1920, 1080).usable);
     CHECK(!scanoutWindow(1920, 1080, 0, 0, 0, 0, 0, 0).usable);
     CHECK(!scanoutWindow(4480, 1440, 1920, 1080, -1, 0, 1920, 1080).usable);
+
+    // Buffers that leave the plane before they are read: tolerated for half
+    // a second from the first miss, then a lost display; a read ends it.
+    LeftPlaneStreak streak;
+    CHECK(streak.missed(0));
+    CHECK(streak.missed(16667));
+    CHECK(streak.missed(499999));
+    CHECK(!streak.missed(500000));
+    streak.read();
+    CHECK(streak.missed(2000000));
+    CHECK(streak.missed(2400000));
+    streak.read();
+    CHECK(streak.missed(2450000));
+    CHECK(!streak.missed(2950000));
 }

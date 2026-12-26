@@ -33,6 +33,12 @@ if(WIN32)
     set(OPENSSL_INCLUDE_DIR  "${_ssl}/include/x64" CACHE PATH "" FORCE)
     set(OPENSSL_SSL_LIBRARY    "${_ssl}/lib/x64/libssl.lib"    CACHE FILEPATH "" FORCE)
     set(OPENSSL_CRYPTO_LIBRARY "${_ssl}/lib/x64/libcrypto.lib" CACHE FILEPATH "" FORCE)
+    # FindOpenSSL sets the two variables above from its own search, kept in
+    # the cache: pinned to the same import libraries, as the server does.
+    foreach(_cfg RELEASE DEBUG)
+        set(LIB_EAY_${_cfg} "${OPENSSL_CRYPTO_LIBRARY}" CACHE FILEPATH "" FORCE)
+        set(SSL_EAY_${_cfg} "${OPENSSL_SSL_LIBRARY}" CACHE FILEPATH "" FORCE)
+    endforeach()
 elseif(APPLE)
     foreach(_brew /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3)
         if(EXISTS "${_brew}")
@@ -131,6 +137,7 @@ add_executable(run_tests
     test_controller_offset.cpp
     test_multiseat.cpp
     test_session_metrics.cpp
+    test_stream_path.cpp
     test_error_reports.cpp
     test_feedback.cpp
     test_us_scancode.cpp
@@ -162,9 +169,11 @@ add_executable(run_tests
     test_shared_ports_reach.cpp
     test_tcp443_guard.cpp
     test_tcp443_probe.cpp
+    test_stun_client.cpp
     test_tcp443_demand.cpp
     test_allowed_ports.cpp
     test_mux_refuse.cpp
+    test_bind_refusal.cpp
     test_ice_mux_handles.cpp
     test_owner_account.cpp
     test_logger_rotation.cpp
@@ -178,6 +187,7 @@ add_executable(run_tests
     test_phone_pairing.cpp
     test_pair_request_routes.cpp
     test_auth_status_route.cpp
+    test_encode_gpu_options.cpp
     test_host_key_route.cpp
     test_launch_gate.cpp
     test_pairing_chain.cpp
@@ -227,6 +237,8 @@ add_executable(run_tests
     ${_src}/src/network/AllowedPorts.cpp
     # ...and what it learns by dialling, on the loopback.
     ${_src}/src/network/Tcp443Probe.cpp
+    # What a public IP detection that failed says about itself.
+    ${_src}/src/network/StunClient.cpp
     # A worker above the server takes the shared sockets out of it.
     ${_src}/src/streaming/IceMuxHandles.cpp
     # The account an installation was made by, as its installer recorded it.
@@ -278,6 +290,10 @@ add_executable(run_tests
     # What a browser may do here, asked before and after a PIN: the route, driven
     # the same way.
     ${_src}/src/server/routes/AuthStatusRoute.cpp
+    # Whether the stream join PIN is asked of the caller (StartPin::waivedFor),
+    # and the tries it is held to.
+    ${_src}/src/server/StartPin.cpp
+    ${_src}/src/server/MultiSessionPin.cpp
     # The browser on the host machine spending the key of its owner's link: the
     # route, driven the same way.
     ${_src}/src/server/routes/HostKeyRoute.cpp

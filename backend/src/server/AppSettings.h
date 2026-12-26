@@ -318,7 +318,9 @@ public:
     // never above multi_session_level (JoinRoutes).
     //
     // Settings seeded so they can be found, read once at startup:
-    //   "multi_session_enabled"         bool, DEFAULT false — only a real true.
+    //   "multi_session_enabled"         bool, DEFAULT true — seeded true when
+    //                                   absent; a real false turns it off, any
+    //                                   value that is not a bool reads as off.
     //                                   File-only;
     //   "multi_session_pin"             bool, DEFAULT false — only a real true:
     //                                   the stream join PIN exists (its block
@@ -348,6 +350,8 @@ public:
     // booth_takeover_idle_minutes) leave the file at startup, with a log line.
 
     bool multiSessionEnabled() const;
+    /// multi_session_enabled as @p obj, a whole settings object, says it.
+    static bool multiSessionEnabledOf(const QJsonObject& obj);
     /// The PIN starting or joining a stream asks for: the stored code while
     /// multi_session_enabled, multi_session_pin and its switch are all on,
     /// otherwise empty (no PIN). A code out of shape is returned as it is: it
@@ -762,15 +766,6 @@ public:
 
     bool audioTimeStretch() const;
 
-    // ── Keyboard mapping (experimental) ─────────────────────────────────────
-    //
-    // File-only, JSON bool "keyboard_mapping", DEFAULT false and never seeded:
-    // true shows a "Keyboard Mapping" button in the browser's Settings, which
-    // maps any key to another for the stream. Read-only through
-    // GET /api/settings/streaming; nothing writes it but a hand in the file.
-
-    bool keyboardMapping() const;
-
     // ── The viewer's microphone ────────────────────────────────────────────────
     //
     // Which device it plays into (src/streaming/MicOutput.h). File-only, JSON
@@ -844,14 +839,6 @@ public:
     // ignored.
     bool virtualDisplayExclusiveInherited() const;
 
-    // Stored as JSON string "virtual_display_gpu", DEFAULT "" (the driver's
-    // own choice), set from the virtual display's card on a PC with several
-    // GPUs: the GPU, by the name the OS gives it, that draws our virtual
-    // display (VirtualDisplay::Request::gpu). Read as each activation starts.
-    // Anything but a VirtualDisplay::validGpuName reads as "".
-    QString virtualDisplayGpu() const;
-    void setVirtualDisplayGpu(const QString& gpu);
-
     // ── The native host's display cards ─────────────────────────────────────
     //
     // A card per display, whose id a grid fetched earlier sends back: it has
@@ -868,6 +855,10 @@ public:
     /// taken, a screen not among @p keys gives its own up. Written down at
     /// once. An empty key gets 0.
     QList<int> displayAppIds(const QStringList& keys, const QList<int>& firstIds);
+    /// The key (in lower case) of the display card @p appId was kept for,
+    /// whether or not that display is there now; empty for an id no display
+    /// keeps.
+    QString displayKeyOf(int appId) const;
     /// Display cards are numbered 1 to kDisplayAppIdEnd - 1; the virtual
     /// display's card is kDisplayAppIdEnd (NativeHostBackend).
     static constexpr int kDisplayAppIdEnd = 1000;

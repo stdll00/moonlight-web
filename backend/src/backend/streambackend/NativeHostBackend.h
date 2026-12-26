@@ -19,8 +19,12 @@
 
 #include "IStreamBackend.h"
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
+
+#include <functional>
+#include <optional>
 
 /**
  * @brief This machine, streamed by MoonlightWeb's own capture engine.
@@ -131,11 +135,31 @@ public:
     /// while there is none (yet).
     static int primaryDisplayAppId(QString* error);
 
-    /// Whether @p gpu may be chosen to draw the virtual display: empty (the
-    /// driver's own choice), or the name of a GPU this machine has now, on a
-    /// machine with several, while the driver's settings file is ours to write
-    /// — the same test that puts the choice on the display's card.
-    static bool virtualDisplayGpuChoosable(const QString& gpu);
+    /// The GPUs, by name, a viewer may choose on the virtual display's card to
+    /// draw it (device.gpuChoice): those of this machine now, on a machine with
+    /// several, while the driver's settings file is ours to write. Nothing
+    /// otherwise. What a start's pick is checked against (EncodeGpuAsk).
+    static std::optional<QJsonArray> virtualDisplayGpuOptions();
+
+    /// What a display card says of the stream running on its screen now
+    /// (device.encodeGpuNow): the GPU that encodes it, by the screen's key as
+    /// the multi-session gate names it ("virtual" for ours, a display's key
+    /// otherwise); "" when nothing streams it. Set by the server, which keeps
+    /// the streams; never says which client streams.
+    static void setEncodeGpuNow(std::function<QString(const QString& screenKey)> lookUp);
+
+    /// Whether a physical display's card offers the GPU that encodes it
+    /// (device.gpuChoice): on Windows and Linux, where the copy from one GPU
+    /// to another the choice costs is the engine's own (on Linux through
+    /// system memory, the cross-GPU pair). Not on macOS.
+    static bool encodeGpuChoiceOffered();
+
+    /// The GPUs the card of the physical display @p key (displayKeyForApp)
+    /// offers to encode it on, on this machine now
+    /// (NativeCapabilitiesJson::encodeGpuOptions; empty: no choice). Nothing
+    /// when no display has that key now, for our virtual display and the
+    /// entry gamescope's apps share, and where encodeGpuChoiceOffered is not.
+    static std::optional<QJsonArray> encodeGpuOptionsFor(const QString& key);
 
     /// The display an app id stands for, on this machine now, by its
     /// DisplayInfo::key — or empty with @p error saying why (the virtual
@@ -145,6 +169,11 @@ public:
     /// which shows the owner's display: the worker, SYSTEM's maybe, does not
     /// read the settings file the display cards are numbered in.
     static QString displayKeyForApp(int appId, QString* error);
+    /// What a worker is told to stream for @p appId: displayKeyForApp, or,
+    /// for a display's card whose display is not there now (a screen asleep
+    /// leaves the list), the key its card was kept for — the worker wakes
+    /// the screens and waits for it (launch). @p error as displayKeyForApp.
+    static QString displayKeyToStream(int appId, QString* error);
     /// The height of the display @p appId streams (the one displayKeyForApp
     /// names), on this machine now, in pixels — or 0 when there is none. What
     /// a guest's Auto is held to (mw::guestprofile::shownScreenHeight).

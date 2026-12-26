@@ -20,7 +20,8 @@
  */
 
 import { t } from '../i18n/i18n.js';
-import { lineReady, notCarriedSoFar } from '../net/tunnelBridge.js';
+import { lineReady, notCarriedSoFar, tunnelHostId } from '../net/tunnelBridge.js';
+import { pickToSend } from '../util/encodeGpuPick.js';
 
 /**
  * Ride out a gap instead of asking the host for a keyframe. **The A/B switch.**
@@ -86,6 +87,7 @@ import {
     hostKeyProven,
     isLoopbackPage,
     loadOrCreateIdentity,
+    loginIdentity,
     makePendingIdentity,
     pinRebindAsked,
     quitProofFields,
@@ -153,6 +155,20 @@ function pinProofError(code, words = 'login.connectionError') {
         statusCode: 0,
         responseBody: { error: code },
     });
+}
+
+/**
+ * The key a login sends and keeps (pairingCrypto.loginIdentity). Through the
+ * rendezvous it is the line's own, and a line whose key cannot be read ends
+ * the login here, before any request: no other key is sent in its place.
+ */
+async function loginKey() {
+    const identity = await loginIdentity();
+    if (!identity && tunnelHostId()) {
+        console.warn("[MW-BIND] The line's key cannot be read — nothing was sent");
+        throw pinProofError('pin_proof_failed');
+    }
+    return identity;
 }
 
 /** Bytes of a base64 field the server sent, or null for anything that is not one. */
@@ -428,11 +444,6 @@ export class BackendClient {
     static async restartHost(uuid) {
         return this.post(`/api/hosts/${uuid}/restart`, {}, { timeoutMs: 30000 });
     }
-    /** The GPU that draws the native host's virtual display from its next
-     *  start, by name; '' gives the choice back to the driver. Admin only. */
-    static async setVirtualDisplayGpu(uuid, gpu) {
-        return this.post(`/api/hosts/${encodeURIComponent(uuid)}/virtual-display-gpu`, { gpu });
-    }
     static async startPairing(hostId) {
         return this.post(`/api/hosts/${hostId}/pair/start`);
     }
@@ -662,6 +673,12 @@ export class BackendClient {
             mwsr_map: mwsrMapWanted(),
             ...streamingSettings,
         };
+        // Hiding the header is this browser's own choice: the host never gets it.
+        delete body.hide_header;
+        // The GPU this browser picked on the card, when the card offers it
+        // now (util/encodeGpuPick.js); absent is Auto.
+        const encodeGpu = pickToSend(hostId, appId);
+        if (encodeGpu) body.encodeGpu = encodeGpu;
         if (extra && typeof extra.pin === 'string' && extra.pin) body.pin = extra.pin;
         if (extra && extra.sameStream === true) body.same_stream = true;
         const proof = await this._launchProof(hostId, startProofFields(hostId, body));
@@ -953,16 +970,19 @@ export class BackendClient {
      * Join the stream another device is watching on @p hostUuid, with the
      * server's PIN when it asks for one (multiSessionPinRequired).
      * → {status, slot, url} — the guest page to open; the cookie is set.
+     * A TV on plain HTTP (@p plainHttpTv) joins by its session alone: it has
+     * no key to sign with, and the server keeps its seat's cookie.
      * @param {string} hostUuid
      * @param {number|undefined} appId
      * @param {string} [pin]
+     * @param {{plainHttpTv?: boolean}} [opts]
      */
-    static async joinStream(hostUuid, appId, pin) {
+    static async joinStream(hostUuid, appId, pin, opts = {}) {
         const body = {};
         if (appId > 0) body.app_id = appId;
         if (pin) body.pin = pin;
         // The proof's action keeps its historical name (OwnerProof).
-        const proof = await this._boothProof(hostUuid, 'booth_join');
+        const proof = opts.plainHttpTv ? null : await this._boothProof(hostUuid, 'booth_join');
         if (proof) body.owner_proof = proof;
         return this.post(`/api/hosts/${encodeURIComponent(hostUuid)}/join`, body);
     }
@@ -973,21 +993,26 @@ export class BackendClient {
      * what it needs).
      * @param {string} hostUuid
      * @param {string} action
+     * @param {string} [seat] the seat a 'joined_send_away' is signed for
      * @returns {Promise<{nonce: string, sig: string}|null>}
      */
-    static async _boothProof(hostUuid, action) {
+    static async _boothProof(hostUuid, action, seat = '') {
         const challenge = await this.post('/api/share/owner-proof', {});
         if (!challenge?.nonce) return null;
-        const sig = await signBoothProof(challenge.host_id, challenge.nonce, action, hostUuid);
+        // Only a send-away names a seat: every other proof is signed as before.
+        const sig = seat
+            ? await signBoothProof(challenge.host_id, challenge.nonce, action, hostUuid, seat)
+            : await signBoothProof(challenge.host_id, challenge.nonce, action, hostUuid);
         return sig ? { nonce: challenge.nonce, sig } : null;
     }
 
-    // In a booth, whoever started the stream on a host sets what the devices
-    // that join it may do: the next ones, and each one already there.
+    // Whoever started the stream on a host sets what the devices that join it
+    // may do: in a booth the next ones and each one already there; elsewhere
+    // each one already there, and sends one away.
 
     /**
      * The levels on this browser's stream of @p hostUuid.
-     * → {default_level, ceiling, seats: [{slot, label, level, streaming}]}
+     * → {booth, default_level, ceiling, seats: [{slot, label, level, entry_level, streaming, plain_http}]}
      * @param {string} hostUuid
      */
     static async joinedLevels(hostUuid) {
@@ -1010,6 +1035,22 @@ export class BackendClient {
         return this.post(Number.isInteger(slot) ? `${base}/${slot}/level` : `${base}/level`, body);
     }
 
+    /**
+     * Send the device on seat @p slot away from this browser's stream: its
+     * seat ends, and it may not join that stream again. Signed for that seat.
+     * → what joinedLevels says.
+     * @param {string} hostUuid
+     * @param {number} slot
+     */
+    static async sendJoinedAway(hostUuid, slot) {
+        /** @type {Record<string, unknown>} */
+        const body = {};
+        const proof = await this._boothProof(hostUuid, 'joined_send_away', String(slot));
+        if (proof) body.owner_proof = proof;
+        const base = `/api/hosts/${encodeURIComponent(hostUuid)}/joined`;
+        return this.post(`${base}/${slot}/send-away`, body);
+    }
+
     // Player side: no session cookie, no admin key — the mw_player cookie the
     // PIN buys is the only credential, and it only opens these four.
 
@@ -1029,10 +1070,11 @@ export class BackendClient {
      *  codec the backend picked; omitted, the backend picks.
      *  @param {boolean} [udpBlocked] this browser's STUN probe got no answer:
      *  the backend skips the UDP rungs for an internet guest.
-     *  @param {{screen?: string|null, tv?: boolean, degrade?: number}} [screen]
+     *  @param {{screen?: string|null, tv?: boolean, degrade?: number, rejoinOf?: string}} [screen]
      *  for Auto: this screen's "WxH" in device pixels and whether it is a TV's
-     *  (guestScreen); and, for a step of the guest's congestion ladder
-     *  (stream/GuestLadder.js), the step its leg relaunches at, 0 to 8.
+     *  (guestScreen); for a step of the guest's congestion ladder
+     *  (stream/GuestLadder.js), the step its leg relaunches at, 0 to 8; and
+     *  after a network cut, the stream this device takes back (rejoinOf).
      *  @param {boolean} [mic] a device that joined the owner's stream asks for
      *  its microphone, as the owner's launch does (`mic_enabled`); the host
      *  ignores it from an invitation's guest. */
@@ -1060,6 +1102,10 @@ export class BackendClient {
         if (udpBlocked) body.udp_blocked = true;
         // Back after the worker of that stream crashed (stream/CrashRelaunch.js).
         if (reconnectOf) body.reconnect_of = reconnectOf;
+        // Back after a network cut: the stream this device takes back
+        // (stream/LinkRejoin.js).
+        if (!reconnectOf && screen && typeof screen.rejoinOf === 'string' && screen.rejoinOf)
+            body.rejoin_of = screen.rejoinOf;
         // A step of the ladder, on any rung: the backend works the picture out.
         if (screen && Number.isInteger(screen.degrade)) body.degrade = screen.degrade;
         if (mic === true) body.mic = true;
@@ -1211,7 +1257,7 @@ export class BackendClient {
      *  default). False asks the server for a session-scoped cookie and a short
      *  server-side lifetime — for a machine the visitor does not own. */
     static async validatePin(pin, machineName, remember = true) {
-        const pending = await makePendingIdentity();
+        const pending = await loginKey();
         // A host that proved its key here, or a refused identity that opened
         // this screen: the PIN is proved, or sent nowhere. A host that proved
         // PINs to this browser and answers it can no more is not given one
@@ -1388,7 +1434,7 @@ export class BackendClient {
      * list is no longer sent.
      */
     static async redeemHomeScreenKey(key, machineName) {
-        const pending = await makePendingIdentity();
+        const pending = await loginKey();
         const resp = await this.post('/api/auth/home-screen', {
             key,
             machine_name: machineName,
@@ -1455,7 +1501,7 @@ export class BackendClient {
 
     /** Validate a certificate token (alternative to PIN). Sends the raw token content. */
     static async validateCertificate(certificateContent, machineName, remember = true) {
-        const pending = await makePendingIdentity();
+        const pending = await loginKey();
         const resp = await this.post('/api/auth/validate', {
             certificate: certificateContent,
             machine_name: machineName,

@@ -150,6 +150,17 @@ public:
     /// to every subscriber already in as well. Any thread.
     void setInfo(const QJsonObject& info);
 
+    /// The host pointer's shape (feedcursor::build), which each subscriber's
+    /// page draws at its own mouse. Kept like `info`: sent to every subscriber
+    /// in, then to each newcomer after its `info`. Any thread.
+    void setCursorShape(const QJsonObject& shape);
+
+    /// The host pointer's position (feedcursor::buildPosition), for the pages
+    /// that draw the pointer where the host has it. Kept for a newcomer like
+    /// the shape; while a subscriber's pipe is backed up only the latest one
+    /// waits for it (FreshestQueue::pushPosition). Any thread.
+    void setCursorPosition(const QJsonObject& position);
+
     /// The slot @p slot may come in with @p token (feedpipe::newToken()). A
     /// slot holds one token: a new one replaces the old, and whoever came in
     /// with the old is closed. Any thread, before start() too.

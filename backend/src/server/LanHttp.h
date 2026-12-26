@@ -18,8 +18,11 @@
 #pragma once
 
 #include <QByteArray>
+#include <QHostAddress>
 #include <QJsonArray>
+#include <QList>
 #include <QMap>
+#include <QPair>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -73,6 +76,20 @@ bool isPrivateIpv4(const QString& ipv4);
 QSet<QString> usableClients(const QStringList& entries, const QSet<QString>& ownAddresses,
                             QStringList* dropped = nullptr);
 
+/// The link a listed device opens to reach this server over plain HTTP.
+struct TvLink
+{
+    QString client; ///< the device's address, normalized
+    QString url;    ///< "http://a.b.c.d/" or "http://a.b.c.d:port/"
+};
+
+/// For each honoured entry of @p clients (usableClients), in their order and
+/// once each: this machine's IPv4 address on the same subnet, from
+/// @p ownSubnets (address and prefix length), with @p httpPort. A device on
+/// no subnet of this machine gets no link.
+QList<TvLink> tvLinks(const QStringList& clients, const QList<QPair<QHostAddress, int>>& ownSubnets,
+                      quint16 httpPort);
+
 /// Whether a peer arrives on plain HTTP as a listed device. @p peer is the
 /// socket's address as Qt gives it; it is normalized here, and this machine's
 /// own addresses never are admitted, whatever the list says.
@@ -95,13 +112,23 @@ bool originAllowed(const QString& origin, const QString& validatedHost);
 /// (any path outside /api/) are read with GET or HEAD.
 bool route(const QString& method, const QString& path);
 
-/// Whether this server lets a device on plain HTTP stream at all: on Windows,
-/// where this machine's own host holds such a stream to the user's unlocked
-/// desktop (native-host core/DesktopGate.h). Elsewhere it reaches no host.
-#ifdef Q_OS_WIN
+/// Whether this server lets a device on plain HTTP stream at all: wherever
+/// this machine's own host is built (Windows, Linux, macOS). Elsewhere it
+/// reaches no host.
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
 inline constexpr bool kStreamsThisPc = true;
 #else
 inline constexpr bool kStreamsThisPc = false;
+#endif
+
+/// Whether such a stream is held to the user's own unlocked desktop
+/// (SessionConfig::defaultDesktopOnly, native-host core/DesktopGate.h): on
+/// Windows, the one platform whose host offers that hold. Elsewhere the
+/// stream is asked without it, which the host would otherwise refuse.
+#ifdef Q_OS_WIN
+inline constexpr bool kHoldsDesktop = true;
+#else
+inline constexpr bool kHoldsDesktop = false;
 #endif
 
 /// Whether @p path names a host, "/api/hosts/<id>" and below; @p id gets its
@@ -198,6 +225,32 @@ struct Gate
     /// that no route reads a mw_session or a mw_player sent in clear.
     QString cookieHeader;
 };
+
+/// What a start from a TV on plain HTTP is refused for at one live stream of
+/// the server: "one_stream_per_device" for the TV's own (@p mine) on another
+/// host; "in_use_elsewhere" for another device's on an owner's slot of the
+/// same host (@p ownerSlot, @p sameHost) while several devices on one stream
+/// is off (@p multiSession). With it on, that one is the multi-session gate's
+/// to answer: it offers the Join, and never lets a start end or take over
+/// somebody else's stream. Empty: nothing in the way at that stream.
+QString startConflict(bool multiSession, bool mine, bool ownerSlot, bool sameHost);
+
+/// The name of a seat's player cookie (ShareManager::kPlayerCookie).
+constexpr const char* kSeatCookieName = "mw_player";
+
+/// Whether @p path is a player route a TV asks for the seat it holds on
+/// somebody else's stream ("/api/share/player/<route>"): the only requests
+/// the seat's cookie is added to (HttpServer::serveLanHttp).
+bool seatRoute(const QString& path);
+
+/// @p cookieHeader, the gate's (its mw_lan_http alone), with the seat's
+/// player cookie @p seatCookie added on a seatRoute(); unchanged on any other
+/// path, or without a seat.
+QString withSeatCookie(const QString& cookieHeader, const QString& path, const QString& seatCookie);
+
+/// Whether a Set-Cookie value sets the player cookie: never sent on plain
+/// HTTP, whatever route made it.
+bool setsSeatCookie(const QString& setCookie);
 
 /// The decision serveLanHttp applies, without a socket: @p guardRefused is
 /// RequestGuard::evaluate's refusal (another site, a body that is not JSON);

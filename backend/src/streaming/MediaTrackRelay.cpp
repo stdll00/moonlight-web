@@ -208,18 +208,21 @@ MediaTrackRelay::MediaTrackRelay(IMediaEngine* engine, QObject* parent)
 
     // Its position too, for a touch screen drawing its own pointer — same
     // message as DataChannelRelay's, same reasoning there.
-    connect(m_Shim, &IMediaEngine::cursorMoved, this, [this](double x, double y, bool visible) {
-        if (m_Stopping.load() || !m_InputDc) return;
-        QJsonObject m;
-        m["type"] = "cursorpos";
-        m["x"] = x;
-        m["y"] = y;
-        m["visible"] = visible;
-        QByteArray j = QJsonDocument(m).toJson(QJsonDocument::Compact);
-        try {
-            m_InputDc->send(std::string(j.constData(), j.size()));
-        } catch (const std::exception&) {}
-    });
+    connect(m_Shim, &IMediaEngine::cursorMoved, this,
+            [this](double x, double y, bool visible, bool follow) {
+                if (m_Stopping.load() || !m_InputDc) return;
+                QJsonObject m;
+                m["type"] = "cursorpos";
+                m["x"] = x;
+                m["y"] = y;
+                m["visible"] = visible;
+                // Only for a page that draws the pointer where the host has it.
+                if (follow) m["follow"] = true;
+                QByteArray j = QJsonDocument(m).toJson(QJsonDocument::Compact);
+                try {
+                    m_InputDc->send(std::string(j.constData(), j.size()));
+                } catch (const std::exception&) {}
+            });
 
     // ICE connection timeout: emit iceTimedOut() if PC doesn't reach
     // Connected within m_IceTimeoutMs after setRemoteDescription().
@@ -348,7 +351,7 @@ void MediaTrackRelay::setupPeerConnection(const rtc::Configuration& config)
                    state == rtc::PeerConnection::State::Failed ||
                    state == rtc::PeerConnection::State::Closed) {
             if (!m_Stopping.exchange(true)) {
-                m_Connected = false;
+                if (m_Connected.exchange(false)) m_LinkLost = true;
                 qInfo() << "[MediaTrackRelay] PC disconnected/failed/closed";
                 emit sessionEnded();
             }
@@ -848,7 +851,7 @@ void MediaTrackRelay::onShimConnectionTerminated(int errorCode)
     // the browser reads the close as a connection error. Any other code is
     // the host side failing (Sunshine crashed, its encoder hung the GPU, the
     // native engine died): the browser link is fine, so say which side went.
-    sendExitNotice(errorCode == ML_ERROR_GRACEFUL_TERMINATION ? "host-ended" : "host-lost");
+    sendExitNotice(exitNoticeForTermination(errorCode));
     if (!m_Stopping.exchange(true)) {
         m_Connected = false;
         emit sessionEnded();
@@ -889,6 +892,14 @@ void MediaTrackRelay::onInputMessage(const std::string& message)
     if (!InputMsg::allowed(type, m_InputPolicy)) return;
     // Somebody using the stream, for the idle timeout (InputActivity).
     InputActivity::noteIfActivity(type);
+
+    // A page coming back in another codec says which: one line in the log,
+    // and nothing else done with it.
+    if (type == QLatin1String("codec_fallback")) {
+        if (const auto line = m_CodecFallbackLog.take(msg))
+            qInfo().noquote() << "[MediaTrackRelay] Page codec fallback:" << *line;
+        return;
+    }
 
     if (type == "keydown" || type == "keyup") {
         bool down = (type == "keydown");
@@ -988,6 +999,11 @@ void MediaTrackRelay::onInputMessage(const std::string& message)
         // any browser without a hardware decoder lands here).
         if (auto* native = qobject_cast<NativeMediaEngine*>(m_Shim))
             native->setCompositeCursor(msg["composite"].toBool(true), msg["cursorPx"].toInt(0));
+    } else if (type == "cursorfollow") {
+        // The page draws the host's pointer where the host has it: native
+        // host only, full reasoning in DataChannelRelay's handler.
+        if (auto* native = qobject_cast<NativeMediaEngine*>(m_Shim))
+            native->setPointerFollow(msg["on"].toBool(false));
     } else if (type == "clientrefresh") {
         // The client's screen changed mid-session — native host only, see
         // DataChannelRelay's handler.

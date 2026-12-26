@@ -27,6 +27,7 @@
 #include <QElapsedTimer>
 #include <QTimer>
 
+#include <atomic>
 #include <memory>
 
 class IMediaEngine;
@@ -75,6 +76,10 @@ public:
     /// A WS client is attached (wss connects immediately, no ICE) — an active
     /// StreamRelay therefore means a live stream, used for take-over detection.
     bool isClientConnected() const { return m_WsClient != nullptr; }
+
+    /// The session ended because a streaming browser's socket went, not the
+    /// host or a stop (RelayBase::linkLost).
+    bool linkLost() const { return m_LinkLost.load(); }
 
     /// The engine producing this session's media, for an explicit
     /// stopConnection() before cleanup.
@@ -152,6 +157,7 @@ private:
     bool m_Running = false;
     bool m_Stopping = false;
     bool m_StreamStarted = false;
+    std::atomic<bool> m_LinkLost{false};
     // Bidirectional clipboard sync (only when the streamed host is this
     // machine). Written once on the main thread before the relay moves to
     // its dedicated thread.
@@ -159,6 +165,8 @@ private:
     // Same lifetime discipline as m_ClipboardEnabled: written before the move
     // to the relay thread, read-only afterwards.
     InputMsg::Policy m_InputPolicy;
+    /// A page's codec fallback, logged once in the relay's life.
+    InputMsg::CodecFallbackLog m_CodecFallbackLog;
     std::shared_ptr<MicUplink> m_Mic;
     bool m_UseVideoFragmentation =
         false;              // WSS fragmentation OFF — full frames sent as single WS messages

@@ -167,6 +167,10 @@ uint32_t pciVendorOf(const std::string& cardPath)
 
 constexpr int kMaxFloorFps = 480;
 
+/// An app in gamescope gone this soon after the stream took its session quit
+/// as it started: 10 s, past which a viewer may well have closed it.
+constexpr int64_t kQuitAsStartedUs = 10'000'000;
+
 /// Colour conversion and encoding as ONE object, so the loop is written once.
 ///
 /// Two pairs wear this shape. The GPU pair — GlConvert rendering into the
@@ -220,6 +224,13 @@ public:
     /// The Vulkan Video chain gave up — at init(), converting or encoding:
     /// the session rebuilds with VA-API. False on every other pair.
     virtual bool vulkanChainGivenUp() const { return false; }
+    /// The conversion samples a window of the buffer at its own size and
+    /// scales it to the picture (KmsFrame::scaledWidth): the GPU ones. Not the
+    /// CPU pair, nor the cross-GPU readback.
+    virtual bool scalesSource() const { return false; }
+    /// The cross-GPU pair gave up — at init(), converting or uploading — and
+    /// why: the session rebuilds with the CPU encoding. "" on every other pair.
+    virtual std::string crossGpuRefusal() const { return {}; }
 };
 
 /// The resample filter for a stream smaller than the screen: the bench's pick
@@ -252,6 +263,7 @@ convert::ScaleFilter scaleFilterFromEnvironment(bool& pinned)
 template <class Converter> class VaapiPipeline final : public VideoPipeline
 {
 public:
+    bool scalesSource() const override { return true; }
     bool init(const capture::IScreenCapture& capture, Codec codec, int outputWidth,
               int outputHeight, int fps, int bitrateKbps, bool intraRefresh,
               const EncoderTuning& tuning, std::string& error) override
@@ -393,6 +405,7 @@ using GpuPipeline = VaapiPipeline<convert::GlConvert>;
 template <typename Encoder> class VulkanPipeline final : public VideoPipeline
 {
 public:
+    bool scalesSource() const override { return true; }
     /// @p clientCrops: SessionConfig::clientCropsToFrame, which AV1 alone
     /// reads (VulkanAv1Encoder::setClientCrops).
     explicit VulkanPipeline(bool clientCrops = false)
@@ -548,7 +561,11 @@ public:
         // The one failure a user can act on, said in their terms: the CPU
         // converter was only ever meant for a machine with no GPU encoder AND
         // no tiled buffer — this one has both problems.
-        if (frame.modifier != 0 && frame.modifier != DRM_FORMAT_MOD_LINEAR)
+        if ((frame.modifier != 0 && frame.modifier != DRM_FORMAT_MOD_LINEAR) && m_CrossGpu)
+            error = "this screen is on a GPU that cannot encode, and its picture could not be "
+                    "read for another GPU or for the CPU: " +
+                    (m_ReadbackRefusal.empty() ? error : m_ReadbackRefusal);
+        else if (frame.modifier != 0 && frame.modifier != DRM_FORMAT_MOD_LINEAR)
             error = "no GPU encoder is available here (VA-API or Vulkan Video did not "
                     "come up — on Fedora, Mesa's H.264/HEVC encoding comes with RPM Fusion's "
                     "freeworld drivers), and the CPU encoder cannot read this GPU's tiled "
@@ -589,6 +606,9 @@ public:
     {
         if (m_UseReadback) m_Readback.detachThread();
     }
+    /// The display's GPU cannot encode and the cross-GPU pair could not run:
+    /// the error a tiled frame ends the session with says so.
+    void setCrossGpu(bool crossGpu) { m_CrossGpu = crossGpu; }
 
 private:
     convert::CpuConvert m_Converter;
@@ -596,9 +616,145 @@ private:
     encode::OpenH264Encoder m_Encoder;
     bool m_UseReadback = false;
     bool m_LastFromGpu = false;
+    bool m_CrossGpu = false;
     /// Why the GPU does not convert here, for the log and for the error a
     /// tiled frame ends the session with.
     std::string m_ReadbackRefusal;
+};
+
+/// The display's GPU → read back → VA-API on another GPU: for a display whose
+/// own GPU cannot encode (an NVIDIA on Linux, where this engine encodes
+/// through VA-API and Vulkan Video only) on a machine whose other GPU can.
+///
+/// Neither GPU can read the other's buffers — the scanout is tiled and lives
+/// in the display GPU's memory — so the picture crosses through system
+/// memory: GlReadback converts it ON THE DISPLAY'S GPU (scaling, colour,
+/// pointer, as in front of VA-API) and reads the planes back; CpuConvert does
+/// the portal's shared memory; VaapiEncoder::uploadI420 writes the result into
+/// the encoding GPU's own surface. Three copies a frame (the planes out, the
+/// planes in, the bitstream): about 190 MB/s at 1080p60, which is why the
+/// Selector names it and the log says it. The bench key convert=readback runs
+/// it on one GPU, so the whole pair can be watched without two.
+class CrossGpuPipeline final : public VideoPipeline
+{
+public:
+    explicit CrossGpuPipeline(std::string encodeNode)
+        : m_EncodeNode(std::move(encodeNode))
+    {}
+
+    bool init(const capture::IScreenCapture& capture, Codec codec, int outputWidth,
+              int outputHeight, int fps, int bitrateKbps, bool intraRefresh,
+              const EncoderTuning& tuning, std::string& error) override
+    {
+        m_Refusal.clear();
+        // The encoder first, as on the GPU pair: it has the last word on the
+        // size (VA-API HEVC rounds to whole 8-pixel blocks).
+        if (!m_Encoder.init(m_EncodeNode, codec,
+                            outputWidth > 0 ? outputWidth : capture.width(),
+                            outputHeight > 0 ? outputHeight : capture.height(), fps, bitrateKbps,
+                            intraRefresh, tuning, error)) {
+            m_Refusal = "VA-API on the encoding GPU: " + error;
+            return false;
+        }
+        const int width = m_Encoder.inputTarget().width;
+        const int height = m_Encoder.inputTarget().height;
+        if (!m_Converter.init(capture.fourcc(), capture.width(), capture.height(), width, height,
+                              error)) {
+            m_Refusal = "the CPU conversion: " + error;
+            return false;
+        }
+        if (m_Converter.outputWidth() != width || m_Converter.outputHeight() != height) {
+            error = "the CPU conversion and the encoder disagree on the size";
+            m_Refusal = error;
+            return false;
+        }
+        m_UseReadback = false;
+        m_ReadbackRefusal.clear();
+        const std::string node = capture.renderNodePath();
+        if (node.empty()) {
+            m_ReadbackRefusal = "the display's GPU has no render node";
+        } else if (m_Readback.init(node, capture.fourcc(), capture.width(), capture.height(),
+                                   width, height, m_ReadbackRefusal)) {
+            if (m_Readback.outputWidth() == width && m_Readback.outputHeight() == height)
+                m_UseReadback = true;
+            else {
+                m_ReadbackRefusal = "the display's GPU converts to another size than the encoder's";
+                m_Readback.stop();
+            }
+        }
+        if (!m_UseReadback)
+            log::warning("[native] the display's GPU cannot convert for the encoding GPU (" +
+                         m_ReadbackRefusal + ") — only the portal's shared memory can cross");
+        return true;
+    }
+    bool convert(const capture::KmsFrame& frame, const capture::CursorState& cursor,
+                 const convert::CursorDraw& draw, std::string& error) override
+    {
+        if (m_UseReadback && convert::GlReadback::takes(frame)) {
+            m_LastFromGpu = true;
+            if (m_Readback.convert(frame, cursor, draw, error)) return true;
+            m_Refusal = "the display's GPU could not convert its picture: " + error;
+            return false;
+        }
+        m_LastFromGpu = false;
+        if (m_Converter.convert(frame, cursor, draw, error)) return true;
+        m_Refusal = frame.modifier != 0 && frame.modifier != DRM_FORMAT_MOD_LINEAR
+                        ? "the display's GPU could not read its picture for the encoding GPU (" +
+                              (m_ReadbackRefusal.empty() ? error : m_ReadbackRefusal) + ")"
+                        : "the CPU conversion: " + error;
+        return false;
+    }
+    bool encode(bool forceKeyframe, uint32_t frameNumber, encode::EncoderOutput& out,
+                std::string& error) override
+    {
+        if (!m_Encoder.uploadI420(m_LastFromGpu ? m_Readback.picture() : m_Converter.picture(),
+                                  error)) {
+            m_Refusal = "the upload to the encoding GPU: " + error;
+            return false;
+        }
+        return m_Encoder.encode(forceKeyframe, frameNumber, out, error);
+    }
+    void releaseOutput() override { m_Encoder.releaseOutput(); }
+    bool setBitrate(int kbps, std::string& error) override
+    {
+        return m_Encoder.setBitrate(kbps, error);
+    }
+    bool intraRefreshEnabled() const override { return m_Encoder.intraRefreshEnabled(); }
+    int intraRefreshFrames() const override { return m_Encoder.intraRefreshFrames(); }
+    bool supportsReferenceInvalidation() const override
+    {
+        return m_Encoder.supportsReferenceInvalidation();
+    }
+    bool invalidateReference(uint32_t frameNumber, std::string& error) override
+    {
+        return m_Encoder.invalidateReference(frameNumber, error);
+    }
+    int outputWidth() const override { return m_Encoder.inputTarget().width; }
+    int outputHeight() const override { return m_Encoder.inputTarget().height; }
+    int copiesPerFrame() const override { return 3; }
+    std::string describe(const char* source) const override
+    {
+        return std::string("via VA-API on ") + m_EncodeNode + " — " + source +
+               (m_UseReadback ? " → EGL on the display's GPU → read back → upload → VA-API, "
+                              : " → CPU → upload → VA-API, ") +
+               "3 copies (the planes out, the planes in, the bitstream)";
+    }
+    void detachThread() override
+    {
+        if (m_UseReadback) m_Readback.detachThread();
+    }
+    std::string crossGpuRefusal() const override { return m_Refusal; }
+
+private:
+    std::string m_EncodeNode;
+    convert::CpuConvert m_Converter;
+    convert::GlReadback m_Readback;
+    encode::VaapiEncoder m_Encoder;
+    bool m_UseReadback = false;
+    bool m_LastFromGpu = false;
+    std::string m_ReadbackRefusal;
+    /// Why this pair gave up, "" while it runs.
+    std::string m_Refusal;
 };
 
 class LinuxSession final : public Session
@@ -835,7 +991,8 @@ public:
         // surface written in place, one copy remains (the bitstream leaving
         // VRAM). CPU pair: the pixels into the planes as well.
         m_Info.copiesPerFrame = m_Pipeline->copiesPerFrame();
-        m_Info.crossGpuCopy = false;
+        m_Info.crossGpuCopy =
+            m_Route.conversion == LinuxRoute::Conversion::Readback && crossGpu();
 #if defined(MW_NATIVE_LINUX_AUDIO)
         m_Info.audio = static_cast<bool>(m_Audio);
         m_Info.hostMuted = m_HostMute.strategy() != audio::HostMute::Strategy::None;
@@ -956,6 +1113,13 @@ public:
             row.deliveredUs = frame.capturedUs;
         }
         m_ClickTrace.add(row);
+    }
+
+    void setCursorPositionEveryFrame(bool everyFrame) override
+    {
+        // Read by the capture thread at its next report, which goes out at once.
+        m_PositionEveryFrame.store(everyFrame);
+        m_PositionResend.store(true);
     }
 
     void setCompositeCursor(bool composite, int cursorFramePx) override
@@ -1372,18 +1536,29 @@ private:
                          : app.command.empty()   ? std::string("the app")
                                                  : app.command[0];
         capture::GamescopeSession session;
-        if (!capture::openGamescopeSession(app, m_Config.width, m_Config.height,
-                                           m_Config.fps > 0 ? m_Config.fps : 60, session, error))
-            return false;
-        auto cast = std::make_unique<capture::PortalCapture>();
-        cast->setGamescope(session.record.node, session.record.endpoints.xDisplay, session.pid);
-        cast->setRenderNode(capture::KmsCapture::renderNodeFor(m_CardPath));
-        if (!m_PortalShmOnly && m_Config.tuning.portalDmabuf != EncoderTuning::Choice::Off)
-            cast->offerDmabuf(dmabufOffer());
-        if (!cast->start(error)) return false;
+        std::unique_ptr<capture::PortalCapture> cast;
+        for (;;) {
+            if (!capture::openGamescopeSession(app, m_Config.width, m_Config.height,
+                                               m_Config.fps > 0 ? m_Config.fps : 60, session,
+                                               error))
+                return false;
+            cast = std::make_unique<capture::PortalCapture>();
+            cast->setGamescope(session.record.node, session.record.endpoints.xDisplay,
+                               session.pid);
+            cast->setRenderNode(capture::KmsCapture::renderNodeFor(m_CardPath));
+            if (!m_PortalShmOnly && m_Config.tuning.portalDmabuf != EncoderTuning::Choice::Off)
+                cast->offerDmabuf(dmabufOffer());
+            if (cast->start(error)) break;
+            // A session found running whose node PipeWire no longer knows:
+            // its unit outlived its picture. Started anew, once.
+            if (session.started || app.fresh || !capture::gamescopeNodeGone(error)) return false;
+            cast.reset();
+            app.fresh = true;
+        }
         m_Gamescope = session.record;
         m_GamescopeStarted = session.started;
         m_OnGamescope = true;
+        m_GamescopeOpenedUs = steadyNowUs();
         m_PortalDmabuf = cast->dmabuf();
         m_PortalCapture = cast.get();
         m_Capture = std::move(cast);
@@ -2052,6 +2227,15 @@ private:
                 log::warning("[native] " + m_VulkanConvertRefusal + " — " + convertingNext(false));
                 continue;
             }
+            // The cross-GPU pair did not come up: VA-API on the other GPU, or GL
+            // on the display's, refused. The CPU encodes (OpenH264, H.264), and
+            // says why if even that cannot read the picture.
+            if (m_Pipeline && !m_Pipeline->crossGpuRefusal().empty()) {
+                m_CrossGpuRefusal = m_Pipeline->crossGpuRefusal();
+                log::warning("[native] the picture cannot cross to the encoding GPU (" +
+                             m_CrossGpuRefusal + ") — encoding on the CPU");
+                continue;
+            }
             // ⚠️ The one hardware failure worth surviving: a driver that encodes
             // but writes no VPS/SPS/PPS (a Radeon 610M does exactly that — see
             // VaapiEncoder.h). Nothing downstream can work around it, and the
@@ -2080,6 +2264,24 @@ private:
 
     /// Where the picture goes once the Vulkan conversion is out: GL — but GL
     /// cannot read the portal's shared memory, and the CPU pair takes it then.
+    /// The display's GPU cannot encode and another card does: the Selector's
+    /// cross-GPU copy, on two different cards (the encoder's card is the
+    /// adapter it named; the display's is the one the capture reads).
+    bool crossGpu() const
+    {
+        return m_Target.crossGpuCopy &&
+               m_Target.encodeAdapterHandle != m_Target.captureAdapterHandle;
+    }
+
+    /// The render node VA-API opens: the encoding card's on a cross-GPU
+    /// session, the capture's otherwise (the bench key convert=readback).
+    std::string encodeRenderNode() const
+    {
+        if (!crossGpu()) return m_Capture->renderNodePath();
+        return capture::KmsCapture::renderNodeFor("/dev/dri/card" +
+                                                  std::to_string(m_Target.encodeAdapterHandle));
+    }
+
     std::string convertingNext(bool fromHere) const
     {
         const std::string when = fromHere ? " from here" : "";
@@ -2113,6 +2315,8 @@ private:
 #endif
         f.vulkanConvertRefusal = m_VulkanConvertRefusal;
         f.vulkanEncoderRefusal = m_VulkanEncoderRefusal;
+        f.crossGpu = crossGpu();
+        f.crossGpuRefusal = m_CrossGpuRefusal;
         return f;
     }
 
@@ -2191,6 +2395,18 @@ private:
             m_VulkanConvertRefusal =
                 "the Vulkan conversion gave up while streaming (" + error + ")";
             log::warning("[native] " + m_VulkanConvertRefusal + " — " + convertingNext(true));
+        } else if (!m_Pipeline->crossGpuRefusal().empty()) {
+            // The cross-GPU pair failed while streaming. The CPU takes over —
+            // in H.264 only, and a stream cannot change its codec: one in
+            // another codec ends, saying why.
+            m_CrossGpuRefusal = m_Pipeline->crossGpuRefusal() + ", while streaming";
+            if (m_Codec != Codec::H264) {
+                error = "the picture stopped crossing to the encoding GPU (" + m_CrossGpuRefusal +
+                        "), and the CPU encodes H.264 only — the stream cannot change its codec";
+                return false;
+            }
+            log::warning("[native] the picture stopped crossing to the encoding GPU (" +
+                         m_CrossGpuRefusal + ") — encoding on the CPU from here");
         } else {
             return false;
         }
@@ -2250,7 +2466,12 @@ private:
             m_Codec = Codec::H264;
         }
 
-        if (m_UsingCpuPair) m_Pipeline = std::make_unique<CpuPipeline>();
+        if (m_UsingCpuPair) {
+            auto cpu = std::make_unique<CpuPipeline>();
+            cpu->setCrossGpu(crossGpu());
+            m_Pipeline = std::move(cpu);
+        } else if (m_Route.conversion == LinuxRoute::Conversion::Readback)
+            m_Pipeline = std::make_unique<CrossGpuPipeline>(encodeRenderNode());
 #if defined(MW_NATIVE_LINUX_VULKAN)
         else if (m_Route.encoder == LinuxRoute::Encoder::Vulkan && m_Codec == Codec::Av1)
             m_Pipeline = std::make_unique<VulkanPipeline<encode::VulkanAv1Encoder>>(
@@ -2262,9 +2483,13 @@ private:
 #endif
         else
             m_Pipeline = std::make_unique<GpuPipeline>();
-        return m_Pipeline->init(*m_Capture, m_Codec, outputWidth, outputHeight, m_EncodeFps,
-                                m_Config.bitrateKbps, m_Config.intraRefresh, m_Config.tuning,
-                                error);
+        const bool built =
+            m_Pipeline->init(*m_Capture, m_Codec, outputWidth, outputHeight, m_EncodeFps,
+                             m_Config.bitrateKbps, m_Config.intraRefresh, m_Config.tuning, error);
+        // A plane that scales a window of its buffer onto the display (issue
+        // #81) is captured only where the conversion can scale it back.
+        if (m_Scanout) m_Scanout->setAcceptScaledPlane(built && m_Pipeline->scalesSource());
+        return built;
     }
 
     convert::CursorDraw cursorDraw() const
@@ -2856,12 +3081,46 @@ private:
                 // for good. Nothing to reopen: starting it again would bring
                 // back what the viewer just closed.
                 if (m_OnGamescope && !capture::gamescopeSessionAlive(m_Gamescope)) {
+                    // Gone within seconds: it quit as it started, not because
+                    // the viewer left it. What gamescope and the app wrote
+                    // last says why (an X display that would not open, a
+                    // Steam that handed over to another) — kept in the log.
+                    if (steadyNowUs() - m_GamescopeOpenedUs < kQuitAsStartedUs) {
+                        const std::string tail = capture::gamescopeLogTail(m_Gamescope);
+                        log::warning("[native] " + m_GamescopeApp +
+                                     " closed straight away — gamescope's last lines: " +
+                                     (tail.empty() ? std::string("(none)") : tail));
+                        finish(m_GamescopeApp +
+                               " closed straight away, and its gamescope with it — the "
+                               "host's log says why");
+                        return;
+                    }
                     finish(m_GamescopeApp + " quit, and its gamescope with it");
                     return;
                 }
 #endif
+                // Why, said once for each new reason, and paced when the
+                // capture loses the display again right after each restart
+                // (CaptureLossPacer, issue #81).
+                const std::string why = m_Capture->lostReason();
+                const int64_t waitMs = m_LossPacer.onLost(steadyNowUs());
+                if (m_LossPacer.quick == 0 || why != m_LastLostReason)
+                    log::info("[native] display lost: " +
+                              (why.empty() ? std::string("no reason given") : why));
+                m_LastLostReason = why;
+                if (m_LossPacer.quick == 5)
+                    log::warning("[native] the capture keeps losing the display right after "
+                                 "each restart — waiting longer between restarts");
+                if (waitMs < 0) {
+                    finish("the capture kept losing the display right after each restart (" +
+                           std::to_string(CaptureLossPacer::kLimit) + " times in a row" +
+                           (why.empty() ? std::string() : ": " + why) + ")");
+                    return;
+                }
+                for (int64_t slept = 0; slept < waitMs && m_Running.load(); slept += 50)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 switch (restartCapture(error)) {
-                case Restart::Restarted: break;
+                case Restart::Restarted: m_LossPacer.restarted(steadyNowUs()); break;
                 case Restart::Stopped:
                     finish("the session was stopped while the display was away");
                     return;
@@ -3168,6 +3427,7 @@ private:
     void reportCursorPosition()
     {
         if (!m_Callbacks.onCursor) return;
+        if (m_PositionResend.exchange(false)) m_PositionGate.reset();
         if (m_CompositeCursor.load()) {
             m_PositionGate.reset();
             return;
@@ -3181,7 +3441,11 @@ private:
         const float fy = static_cast<float>(cursor.y + cursor.hotspotY) * scale;
         // Not one to draw when the pictures show it already (reportCursor).
         const bool visible = cursor.visible && !m_Capture->cursorInPicture();
-        if (!m_PositionGate.due(visible, static_cast<int>(fx), static_cast<int>(fy), steadyNowUs()))
+        const int64_t intervalUs = m_PositionEveryFrame.load()
+                                       ? CursorPositionGate::kFrameIntervalUs
+                                       : CursorPositionGate::kIntervalUs;
+        if (!m_PositionGate.due(visible, static_cast<int>(fx), static_cast<int>(fy), steadyNowUs(),
+                                intervalUs))
             return;
         CursorUpdate update;
         update.positionOnly = true;
@@ -3293,6 +3557,9 @@ private:
     /// Whichever route is giving us pictures — the scanout reader, or the
     /// portal on a machine that may not read it (IScreenCapture.h).
     std::unique_ptr<capture::IScreenCapture> m_Capture;
+    /// Losses of the display right after a restart (see the capture loop).
+    CaptureLossPacer m_LossPacer;
+    std::string m_LastLostReason;
     std::unique_ptr<VideoPipeline> m_Pipeline;
     /// An X server's damage on the captured display, for the scanout reader
     /// (X11Damage): shared with the capture, which asks it at each vblank.
@@ -3395,6 +3662,9 @@ private:
     /// The capture is an app's own gamescope (openGamescope): this session,
     /// whether this stream started it, and when its timer is next re-armed.
     bool m_OnGamescope = false;
+    /// When the stream took its gamescope session: an app gone within seconds
+    /// of it quit as it started, which the log and the viewer are told.
+    int64_t m_GamescopeOpenedUs = 0;
     bool m_GamescopeStarted = false;
     capture::GamescopeRecord m_Gamescope;
     /// What runs in it, for the line that ends the session: "Steam".
@@ -3446,6 +3716,8 @@ private:
     std::string m_VulkanConvertRefusal;
     /// The same for the Vulkan Video chain: VA-API encodes from then on.
     std::string m_VulkanEncoderRefusal;
+    /// The same for the cross-GPU pair: the CPU encodes from then on.
+    std::string m_CrossGpuRefusal;
     /// The pixel proof's verdict for this session, and the size and codec it
     /// was for.
     std::string m_ProofRefusal;
@@ -3491,6 +3763,10 @@ private:
     bool m_ReportedPainted = false;
     /// When the pointer's position last went out to a self-drawing client.
     CursorPositionGate m_PositionGate;
+    /// setCursorPositionEveryFrame: once per frame rather than now and then,
+    /// and the next report out whatever it says.
+    std::atomic<bool> m_PositionEveryFrame{false};
+    std::atomic<bool> m_PositionResend{false};
 };
 
 } // namespace

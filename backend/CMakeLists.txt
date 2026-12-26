@@ -111,10 +111,9 @@ if(WIN32)
         set(OPENSSL_INCLUDE_DIR  "${_mw_ssl}/include/${_mw_ssl_arch}" CACHE PATH "" FORCE)
         set(OPENSSL_SSL_LIBRARY    "${_mw_ssl}/lib/${_mw_ssl_arch}/libssl.lib"    CACHE FILEPATH "" FORCE)
         set(OPENSSL_CRYPTO_LIBRARY "${_mw_ssl}/lib/${_mw_ssl_arch}/libcrypto.lib" CACHE FILEPATH "" FORCE)
-        # Under MSVC, FindOpenSSL searches OPENSSL_ROOT_DIR/lib for its own
-        # names (libcrypto64MD...) and then overwrites the two variables above
-        # with what it found — the x64 import library, whatever the target.
-        # Its search results are cache entries: pinning them pins the answer.
+        # Under MSVC, FindOpenSSL runs its own search and sets the two variables
+        # above from what it found. Its search results are cache entries:
+        # pinning them to the import libraries above pins the answer.
         foreach(_cfg RELEASE DEBUG)
             set(LIB_EAY_${_cfg} "${OPENSSL_CRYPTO_LIBRARY}" CACHE FILEPATH "" FORCE)
             set(SSL_EAY_${_cfg} "${OPENSSL_SSL_LIBRARY}" CACHE FILEPATH "" FORCE)
@@ -180,19 +179,21 @@ function(mw_apply_patch dir patch)
     # patch's paths from our root, ignores them all as outside the folder, and
     # "--reverse --check" passes on nothing, so the patch is taken as applied and
     # the build fails much later, at a call the patch was there to add.
+    # Outside any repository, the patches apply to the files as they are.
     execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${dir}" rev-parse --show-toplevel
                     RESULT_VARIABLE no_repo OUTPUT_VARIABLE top ERROR_QUIET
                     OUTPUT_STRIP_TRAILING_WHITESPACE)
-    file(REAL_PATH "${dir}" want)
     if(no_repo EQUAL 0)
+        file(REAL_PATH "${dir}" want)
         file(REAL_PATH "${top}" top)
-    endif()
-    if(NOT no_repo EQUAL 0 OR NOT top STREQUAL want)
-        file(RELATIVE_PATH sub "${CMAKE_CURRENT_SOURCE_DIR}" "${dir}")
-        message(FATAL_ERROR "${dir} is not a checked-out submodule, so ${patch} cannot be "
-                            "applied to it. Check the submodules out, then configure again:\n"
-                            "  git -C \"${CMAKE_CURRENT_SOURCE_DIR}\" submodule update --init "
-                            "--recursive \"${sub}\"")
+        if(NOT top STREQUAL want)
+            file(RELATIVE_PATH sub "${CMAKE_CURRENT_SOURCE_DIR}" "${dir}")
+            message(FATAL_ERROR "${dir} is not a checked-out submodule, so ${patch} cannot "
+                                "be applied to it. Check the submodules out, then configure "
+                                "again:\n"
+                                "  git -C \"${CMAKE_CURRENT_SOURCE_DIR}\" submodule update "
+                                "--init --recursive \"${sub}\"")
+        endif()
     endif()
     foreach(in_tree IN ITEMS ${ARG_REQUIRED_BY} ${patch})
         execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${dir}" apply --reverse --check
@@ -384,6 +385,7 @@ add_executable(mw-server
     src/server/ServerRestart.cpp
     src/server/SharedPortsRestart.cpp
     src/server/StreamOwner.cpp
+    src/server/EncodeGpuAsk.cpp
     src/server/SeatClaims.cpp
     src/server/routes/AuthRoutes.cpp
     src/server/routes/AuthStatusRoute.cpp
@@ -424,6 +426,8 @@ add_executable(mw-server
     src/common/LinuxCapabilities.cpp
     src/common/RendezvousId.cpp
     src/common/InheritedEnvironment.cpp
+    # OpenSSL never reads a configuration file (first thing in main()).
+    src/common/OpensslNoConfig.cpp
     # A child of the server gets its standard channels and nothing else.
     src/common/ChildStdio.cpp
     # A stop by signal quits as the quit route does (Unix), and no worker starts after it.
@@ -844,6 +848,9 @@ endif()
 if(MSVC)
     target_compile_options(mw-server PRIVATE $<$<CONFIG:Release>:/Zi>)
     target_link_options(mw-server PRIVATE $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
+    # main.cpp wires every route into one object file: on arm64 it passes the
+    # default section limit of the COFF format, which /bigobj raises.
+    target_compile_options(mw-server PRIVATE /bigobj)
 endif()
 
 # ── AddressSanitizer (opt-in: -DMW_ASAN=ON) ────────────────────────────────
@@ -891,6 +898,7 @@ if(MW_BUILD_TESTS)
         tests/test_join_routes.cpp
         tests/test_join_pin_routes.cpp
         tests/test_multi_session_gate.cpp
+        tests/test_encode_gpu_ask.cpp
         tests/test_multi_session_end.cpp
         tests/test_shared_stream.cpp
         tests/test_owner_feed.cpp
@@ -926,6 +934,9 @@ if(MW_BUILD_TESTS)
         # UpdateChecker asks for the address race on its request (AddressRace).
         src/network/AddressRace.cpp
         src/common/InheritedEnvironment.cpp
+        # OpenSSL never reads a configuration file: checked in a process of
+        # its own (mw-ossl-noconfig-probe, below).
+        tests/test_openssl_noconfig.cpp
         src/common/Edition.cpp
         src/server/ConnectionGuard.cpp
         src/server/HttpParser.cpp
@@ -954,6 +965,10 @@ if(MW_BUILD_TESTS)
         src/common/QuitSignals.cpp
         # Who may start, stop or join where someone else streams.
         src/server/MultiSessionGate.cpp
+        # The GPU a viewer asks for at a start, taken only as one the server
+        # offers, and only where no other stream encodes that screen.
+        src/server/EncodeGpuAsk.cpp
+        src/server/SessionPool.cpp
         src/server/RestRouter.cpp
         src/server/StreamOwner.cpp
         # Which device a seat of its own belongs to: who lists, starts on,
@@ -991,6 +1006,23 @@ if(MW_BUILD_TESTS)
         target_sources(mw-security-tests PRIVATE src/network/Authenticode.cpp)
         target_link_libraries(mw-security-tests PRIVATE Crypt32 wintrust)
     endif()
+    # The process test_openssl_noconfig.cpp starts: OpenSSL started as main()
+    # starts it. Built in the same folder as mw-security-tests, with the
+    # libcrypto the server ships copied next to it.
+    add_executable(mw-ossl-noconfig-probe
+        tests/ossl_noconfig_probe.cpp
+        src/common/OpensslNoConfig.cpp
+    )
+    target_include_directories(mw-ossl-noconfig-probe PRIVATE src)
+    target_link_libraries(mw-ossl-noconfig-probe PRIVATE OpenSSL::Crypto)
+    if(WIN32)
+        foreach(_dll ${_mw_ssl_dlls})
+            add_custom_command(TARGET mw-ossl-noconfig-probe POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_dll}" "$<TARGET_FILE_DIR:mw-ossl-noconfig-probe>")
+        endforeach()
+    endif()
+    add_dependencies(mw-security-tests mw-ossl-noconfig-probe)
     add_test(NAME security-tnr COMMAND mw-security-tests)
 endif()
 

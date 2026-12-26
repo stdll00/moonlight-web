@@ -208,7 +208,8 @@ public:
     void setViewerAdmin(bool admin) { m_ViewerAdmin = admin; }
     /// A TV on plain HTTP (issue #42): a webrtc-media stream only, its input
     /// on that stream's data channel only (no WebSocket fallback), and on the
-    /// user's own desktop only (SessionConfig::defaultDesktopOnly). Its policy
+    /// user's own desktop only where the host offers it (LanHttp::kHoldsDesktop,
+    /// SessionConfig::defaultDesktopOnly). Its policy
     /// carries the rest (InputMsg::Policy::plainHttp). Before start().
     void setPlainHttp(bool on) { m_PlainHttp = on; }
 
@@ -252,6 +253,15 @@ public:
     /// This stream starts again after a crash of the one it replaces: a Linux
     /// native session encodes it on the CPU (SessionConfig::cpuAfterCrash).
     void setCpuAfterCrash(bool cpuAfterCrash) { m_CpuAfterCrash = cpuAfterCrash; }
+
+    /// The GPU the owner chose on this display's card to encode it, as the
+    /// server read it from its settings file (SessionConfig::encodeGpuName).
+    /// Empty name = Auto.
+    void setEncodeGpu(const QString& name, int number)
+    {
+        m_EncodeGpuName = name;
+        m_EncodeGpuNumber = number;
+    }
 
     /// The bench's engine knobs from the settings file (AppSettings::
     /// nativeTuning), read by the server, which owns that file: a SYSTEM
@@ -449,6 +459,9 @@ signals:
     // process owns settings — but unlike the TTL this one IS persisted: it is
     // what makes the AppImage ask once per installation instead of per session.
     void portalGrantReceived(const QString& token);
+    // The GPU the native engine encodes this session on
+    // (NativeMediaEngine::encodeGpuKnown): for the server's display cards.
+    void encodeGpuKnown(const QString& name);
 
 private slots:
     void onShimConnectionStarted();
@@ -678,6 +691,9 @@ private:
     QString m_NativeVideoPipeline;
     /// See setCpuAfterCrash.
     bool m_CpuAfterCrash = false;
+    /// See setEncodeGpu.
+    QString m_EncodeGpuName;
+    int m_EncodeGpuNumber = 1;
 
     /// See setNativeTuning. Empty — a parent that predates it, or no knob.
     QString m_NativeTuning;

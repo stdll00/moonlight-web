@@ -33,15 +33,24 @@ extern "C" {
 #include "mw/native/NativeHost.h"
 
 #include <QCollator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QHash>
 #include <QJsonArray>
 #include <QHostInfo>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QThread>
 
 #include <algorithm>
 #include <vector>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -148,11 +157,23 @@ const mw::native::DisplayInfo* primaryDisplay(const mw::native::Capabilities& ca
     return first;
 }
 
+/// BackendError::code's words for a list gone stale, and the display's text.
+constexpr const char* kDisplayGoneCode = "display_gone";
+constexpr const char* kAppGoneCode = "app_gone";
+constexpr const char* kDisplayGoneText =
+    "That display is not connected, or its screen is asleep. Wake it, then start the "
+    "stream again";
+#ifdef Q_OS_WIN
+/// How long a launch waits for a screen it woke to be listed again.
+constexpr int kWakeWaitMs = 3000;
+#endif
+
 /// The display @p appId stands for among @p caps, or -1 with @p why. For one
 /// of the owner's apps, @p hostAppKnown says whether it is still in the
 /// settings when the server already found out (LaunchRequest::hostAppKnown).
+/// @p code, when given, gets BackendError::code's word for a stale list.
 int displayOf(const mw::native::Capabilities& caps, int appId, QString* why,
-              std::optional<bool> hostAppKnown = std::nullopt)
+              std::optional<bool> hostAppKnown = std::nullopt, QString* code = nullptr)
 {
     const auto virtualDisplay = [&caps, why]() {
         // Our virtual display, turned on by the server before this launch
@@ -166,6 +187,7 @@ int displayOf(const mw::native::Capabilities& caps, int appId, QString* why,
     if (appId >= kHostAppIdFloor) {
         if (!hostAppKnown.value_or(!AppSettings().hostApp(appId).isEmpty())) {
             if (why) *why = QStringLiteral("That app is no longer in the host's settings");
+            if (code) *code = QLatin1String(kAppGoneCode);
             return -1;
         }
         switch (screenOf(caps)) {
@@ -174,6 +196,7 @@ int displayOf(const mw::native::Capabilities& caps, int appId, QString* why,
         case NativeHostBackend::HostAppScreen::Primary:
             if (const mw::native::DisplayInfo* primary = primaryDisplay(caps)) return primary->id;
             if (why) *why = QStringLiteral("This PC has no screen to open the app on");
+            if (code) *code = QLatin1String(kDisplayGoneCode);
             return -1;
         }
     }
@@ -182,20 +205,25 @@ int displayOf(const mw::native::Capabilities& caps, int appId, QString* why,
         for (int i = 0; i < ids.size(); ++i)
             if (ids.at(i) == appId) return caps.displays[static_cast<size_t>(i)].id;
     }
-    // Almost always a display unplugged since the app list was fetched.
-    if (why) *why = QStringLiteral("That display is no longer connected");
+    // A display unplugged since the app list was fetched, or a screen asleep:
+    // the probe lists only the outputs that show something.
+    if (why) *why = QLatin1String(kDisplayGoneText);
+    if (code) *code = QLatin1String(kDisplayGoneCode);
     return -1;
 }
 
-/// The display @p key names (displayKeys) among @p caps, or -1 with @p why.
-int displayWithKey(const mw::native::Capabilities& caps, const QString& key, QString* why)
+/// The display @p key names (displayKeys) among @p caps, or -1 with @p why
+/// (and @p code, as displayOf's, for a key that names a display).
+int displayWithKey(const mw::native::Capabilities& caps, const QString& key, QString* why,
+                   QString* code = nullptr)
 {
     const QStringList keys = displayKeys(caps);
     if (!key.isEmpty())
         for (size_t i = 0; i < caps.displays.size(); ++i)
             if (keys.at(static_cast<int>(i)).compare(key, Qt::CaseInsensitive) == 0)
                 return caps.displays[i].id;
-    if (why) *why = QStringLiteral("That display is no longer connected");
+    if (why) *why = QLatin1String(kDisplayGoneText);
+    if (code && !key.isEmpty()) *code = QLatin1String(kDisplayGoneCode);
     return -1;
 }
 
@@ -265,11 +293,66 @@ DriverSettings driverSettings()
 #endif
 }
 
+/// The server's look-up of the GPU encoding a screen now
+/// (NativeHostBackend::setEncodeGpuNow); none until it sets one.
+std::function<QString(const QString&)>& encodeGpuNowLookUp()
+{
+    static std::function<QString(const QString&)> lookUp;
+    return lookUp;
+}
+
+/// What a card says of the stream on @p screenKey now (device.encodeGpuNow):
+/// the GPU that encodes it, by name alone.
+void addEncodeGpuNow(QJsonObject& device, const QString& screenKey)
+{
+    const std::function<QString(const QString&)>& lookUp = encodeGpuNowLookUp();
+    if (!lookUp || screenKey.isEmpty()) return;
+    const QString name = lookUp(screenKey);
+    if (!name.isEmpty())
+        device[QStringLiteral("encodeGpuNow")] = QJsonObject{{QStringLiteral("name"), name}};
+}
+
+/// What a physical display's card offers each viewer to choose the GPU that
+/// encodes it with (device.gpuChoice): the GPUs that can encode, and the one
+/// Auto takes — the display's own GPU when it is one of them, null otherwise
+/// (the engine then picks). Nothing is stored: each browser keeps its own
+/// pick and sends it with its start (EncodeGpuAsk). Empty, and no list on the
+/// card, where none is offered.
+QJsonObject encodeGpuChoice(const mw::native::Capabilities& caps,
+                            const mw::native::DisplayInfo& display)
+{
+    if (!NativeHostBackend::encodeGpuChoiceOffered()) return {};
+    const QJsonArray options = NativeCapabilitiesJson::encodeGpuOptions(caps, display.gpuId);
+    if (options.isEmpty()) return {};
+    const QJsonObject own = NativeCapabilitiesJson::displayGpu(caps, display.gpuId);
+    const QJsonObject ownEntry{
+        {QStringLiteral("name"), own.value(QStringLiteral("gpu"))},
+        {QStringLiteral("number"), own.value(QStringLiteral("gpuNumber")).toInt(1)}};
+    const bool ownEncodes = !own.isEmpty() && options.contains(ownEntry);
+    return QJsonObject{
+        {QStringLiteral("options"), options},
+        {QStringLiteral("auto"), ownEncodes ? QJsonValue(ownEntry) : QJsonValue()},
+    };
+}
+
+/// The GPUs, by name, that may draw our virtual display on @p caps' machine:
+/// the driver tells two GPUs apart by nothing else.
+QJsonArray virtualGpuNames(const mw::native::Capabilities& caps)
+{
+    QJsonArray names;
+    for (const mw::native::GpuInfo& gpu : caps.gpus) {
+        const QString name = QString::fromStdString(gpu.name);
+        if (VirtualDisplay::validGpuName(name) && !names.contains(name)) names.append(name);
+    }
+    return names;
+}
+
 /// The virtual display's card. @p on is the display while it is on, which
-/// says the GPU that draws it; off, the card names the GPU it will be drawn by
-/// when one is set — and, where the settings file is ours, offers the choice
-/// (device.gpuChoice: the owner's pick, "" for the driver's own, and the GPUs
-/// by name — the driver tells two GPUs apart by nothing else).
+/// says the GPU that draws it — and, where the settings file is ours, that a
+/// start now leaves it there (device.encodeGpuNow); off, an owner's own
+/// settings file names the GPU it will be drawn by. Where the file is ours,
+/// the card offers each viewer the choice (device.gpuChoice: the GPUs by
+/// name, Auto the driver's own), sent with the start that turns it on.
 NvApp virtualDisplayApp(const mw::native::Capabilities& caps,
                         const mw::native::DisplayInfo* on = nullptr)
 {
@@ -287,24 +370,22 @@ NvApp virtualDisplayApp(const mw::native::Capabilities& caps,
     };
     if (caps.gpus.size() > 1) {
         const DriverSettings settings = driverSettings();
-        const QString chosen = settings.ours ? AppSettings().virtualDisplayGpu() : QString();
         if (on) {
-            addGpu(device, NativeCapabilitiesJson::displayGpu(caps, on->gpuId));
-        } else {
-            const QString named = settings.ours ? chosen : settings.gpu;
-            if (!named.isEmpty()) device[QStringLiteral("gpu")] = named;
+            const QJsonObject drawnBy = NativeCapabilitiesJson::displayGpu(caps, on->gpuId);
+            addGpu(device, drawnBy);
+            const QString name = drawnBy.value(QStringLiteral("gpu")).toString();
+            if (settings.ours && !name.isEmpty())
+                device[QStringLiteral("encodeGpuNow")] =
+                    QJsonObject{{QStringLiteral("name"), name}};
+        } else if (!settings.ours && !settings.gpu.isEmpty()) {
+            device[QStringLiteral("gpu")] = settings.gpu;
         }
-        if (settings.ours) {
-            QJsonArray names;
-            for (const mw::native::GpuInfo& gpu : caps.gpus) {
-                const QString name = QString::fromStdString(gpu.name);
-                if (VirtualDisplay::validGpuName(name) && !names.contains(name)) names.append(name);
-            }
+        const QJsonArray names = virtualGpuNames(caps);
+        if (settings.ours && names.size() > 1)
             device[QStringLiteral("gpuChoice")] = QJsonObject{
-                {QStringLiteral("selected"), chosen},
                 {QStringLiteral("options"), names},
+                {QStringLiteral("auto"), QJsonValue()},
             };
-        }
     }
     app.setDevice(device);
     return app;
@@ -427,15 +508,44 @@ int NativeHostBackend::primaryDisplayAppId(QString* error)
     return appId;
 }
 
-bool NativeHostBackend::virtualDisplayGpuChoosable(const QString& gpu)
+std::optional<QJsonArray> NativeHostBackend::virtualDisplayGpuOptions()
 {
-    if (!VirtualDisplay::probe().installed || !driverSettings().ours) return false;
-    if (gpu.isEmpty()) return true;
+    if (!VirtualDisplay::probe().installed || !driverSettings().ours) return std::nullopt;
     const mw::native::Capabilities caps = probeEngine();
-    if (caps.gpus.size() < 2 || !VirtualDisplay::validGpuName(gpu)) return false;
-    for (const mw::native::GpuInfo& known : caps.gpus)
-        if (QString::fromStdString(known.name) == gpu) return true;
+    if (caps.gpus.size() < 2) return std::nullopt;
+    const QJsonArray names = virtualGpuNames(caps);
+    if (names.size() < 2) return std::nullopt;
+    return names;
+}
+
+void NativeHostBackend::setEncodeGpuNow(std::function<QString(const QString& screenKey)> lookUp)
+{
+    encodeGpuNowLookUp() = std::move(lookUp);
+}
+
+bool NativeHostBackend::encodeGpuChoiceOffered()
+{
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+    return true;
+#else
     return false;
+#endif
+}
+
+std::optional<QJsonArray> NativeHostBackend::encodeGpuOptionsFor(const QString& key)
+{
+    if (!encodeGpuChoiceOffered() || key.isEmpty()) return std::nullopt;
+    const mw::native::Capabilities caps = probeEngine();
+    if (!caps.available) return std::nullopt;
+    const QStringList keys = displayKeys(caps);
+    for (size_t i = 0; i < caps.displays.size(); ++i) {
+        const mw::native::DisplayInfo& display = caps.displays[i];
+        if (keys.at(static_cast<int>(i)).compare(key, Qt::CaseInsensitive) != 0) continue;
+        if (display.key == mw::native::kGamescopeAppDisplayKey || VirtualDisplay::isOurs(display))
+            return std::nullopt;
+        return NativeCapabilitiesJson::encodeGpuOptions(caps, display.gpuId);
+    }
+    return std::nullopt;
 }
 
 bool NativeHostBackend::gamescopeAppFor(int appId, QString* name, QString* command)
@@ -498,6 +608,13 @@ QString NativeHostBackend::displayKeyForApp(int appId, QString* error)
     for (size_t i = 0; i < caps.displays.size(); ++i)
         if (caps.displays[i].id == displayId) return keys.at(static_cast<int>(i));
     return QString();
+}
+
+QString NativeHostBackend::displayKeyToStream(int appId, QString* error)
+{
+    const QString key = displayKeyForApp(appId, error);
+    if (!key.isEmpty() || !isDisplayCard(appId)) return key;
+    return AppSettings().displayKeyOf(appId);
 }
 
 int NativeHostBackend::displayHeightForApp(int appId)
@@ -834,6 +951,7 @@ void NativeHostBackend::getAppList(const QString& seatId, BackendAppListCallback
                      });
 
     const QList<int> ids = displayAppIds(caps);
+    const QStringList keys = displayKeys(caps);
     QVector<NvApp> apps;
     apps.reserve(caps.displays.size() + 1);
     QVector<NvApp> physical; // the displays' own cards, not ours nor an app's
@@ -854,7 +972,8 @@ void NativeHostBackend::getAppList(const QString& seatId, BackendAppListCallback
             const mw::native::GpuInfo* gpu = caps.gpuFor(display);
             return gpu && gpu->supports10Bit;
         }();
-        const int appId = ids.value(static_cast<int>(entry - caps.displays.data()));
+        const int rank = static_cast<int>(entry - caps.displays.data());
+        const int appId = ids.value(rank);
         // A key the settings could not number (or not keep): no card rather
         // than one that opens another screen.
         if (appId <= 0) continue;
@@ -874,6 +993,13 @@ void NativeHostBackend::getAppList(const QString& seatId, BackendAppListCallback
         };
         // And, on a PC with several GPUs, the one that draws this display.
         addGpu(device, NativeCapabilitiesJson::displayGpu(caps, display.gpuId));
+        // And the one that encodes it, each viewer's to choose (Windows), and
+        // the one that encodes the stream running on it now.
+        const QJsonObject gpuChoice = encodeGpuChoice(caps, display);
+        if (!gpuChoice.isEmpty()) {
+            device[QStringLiteral("gpuChoice")] = gpuChoice;
+            addEncodeGpuNow(device, keys.value(rank));
+        }
         app.setDevice(device);
         apps.append(app);
         physical.append(app);
@@ -891,7 +1017,7 @@ void NativeHostBackend::launch(const QString& seatId, const LaunchRequest& req,
     Q_UNUSED(seatId);
     if (!cb) return;
 
-    const mw::native::Capabilities caps = probeEngine();
+    mw::native::Capabilities caps = probeEngine();
     if (!caps.available) {
         const QString why = caps.diagnostic.empty()
                                 ? QString::fromUtf8(mw::native::toString(caps.reason))
@@ -905,6 +1031,7 @@ void NativeHostBackend::launch(const QString& seatId, const LaunchRequest& req,
     }
 
     QString why;
+    QString code;
     // A worker's display card comes resolved by the server, and an app card
     // known or not by it: this process may not read the settings the cards
     // are numbered in (LaunchRequest).
@@ -912,17 +1039,48 @@ void NativeHostBackend::launch(const QString& seatId, const LaunchRequest& req,
     // The sign-in screen's worker streams the primary display of the session
     // it runs in, whatever the request names: the server, in the session
     // Remote Desktop left, sees no display at all to name.
-    int displayId = -1;
-    if (mw::native::NativeHost::signInScreenOnly()) {
-        const mw::native::DisplayInfo* primary = primaryDisplay(caps);
-        displayId = primary ? primary->id : -1;
-        if (!primary) why = QStringLiteral("The sign-in screen has no display to stream");
-    } else {
-        displayId = req.displayKey ? displayWithKey(caps, *req.displayKey, &why)
-                                   : displayOf(caps, req.appId, &why, req.hostAppKnown);
+    const auto resolve = [&req, &why, &code](const mw::native::Capabilities& now) {
+        why.clear();
+        code.clear();
+        if (mw::native::NativeHost::signInScreenOnly()) {
+            const mw::native::DisplayInfo* primary = primaryDisplay(now);
+            if (!primary) why = QStringLiteral("The sign-in screen has no display to stream");
+            return primary ? primary->id : -1;
+        }
+        return req.displayKey ? displayWithKey(now, *req.displayKey, &why, &code)
+                              : displayOf(now, req.appId, &why, req.hostAppKnown, &code);
+    };
+    int displayId = resolve(caps);
+#ifdef Q_OS_WIN
+    // A screen asleep, or turned off by its owner, leaves the probe's list
+    // (it lists the outputs that show something): the screens are asked to
+    // wake, the way any input would, and the display is looked for again
+    // for a little while. One line in the log says how it went.
+    if (displayId < 0 && code == QLatin1String(kDisplayGoneCode)) {
+        SetThreadExecutionState(ES_DISPLAY_REQUIRED);
+        QElapsedTimer waited;
+        waited.start();
+        while (displayId < 0 && waited.elapsed() < kWakeWaitMs) {
+            QThread::msleep(250);
+            mw::native::Capabilities now = probeEngine();
+            if (!now.available) continue;
+            const int found = resolve(now);
+            if (found >= 0) caps = std::move(now);
+            displayId = found;
+        }
+        Logger::warning(displayId >= 0
+                            ? QStringLiteral("NativeHostBackend: no display for the stream, the "
+                                             "screens were woken: back after %1 ms")
+                                  .arg(waited.elapsed())
+                            : QStringLiteral("NativeHostBackend: no display for the stream, the "
+                                             "screens were woken: still none after %1 ms")
+                                  .arg(waited.elapsed()));
     }
+#endif
     if (displayId < 0) {
-        cb(false, BackendError::make(BackendError::NotFound, why), MediaDescriptor{});
+        BackendError error = BackendError::make(BackendError::NotFound, why);
+        error.code = code;
+        cb(false, error, MediaDescriptor{});
         return;
     }
 

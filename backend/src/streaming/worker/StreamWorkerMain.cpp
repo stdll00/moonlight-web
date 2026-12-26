@@ -47,6 +47,7 @@
 #include "../../backend/streambackend/NativeHostBackend.h"
 #include "../MediaTrackRelay.h"
 #include "../MicUplink.h"
+#include "../StreamPath.h"
 #include "../StreamRelay.h"
 #include "../SignalingServer.h"
 #include "../IMediaEngine.h"
@@ -305,6 +306,14 @@ void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded
     QJsonObject hold;
     RelayGraphWatch graph;
 
+    // Ended on its own because the browser's link went: the server keeps the
+    // stream for its page a while (StreamEnds::State::Dropped). Never when the
+    // server asked for this end.
+    const bool linkLost =
+        notify == 0 && ((g_State->relay && g_State->relay->linkLost()) ||
+                        (g_State->mediaRelay && g_State->mediaRelay->linkLost()) ||
+                        (g_State->streamRelay && g_State->streamRelay->linkLost()));
+
     if (g_State->relay) {
         DataChannelRelay* r = g_State->relay;
         g_State->relay = nullptr;
@@ -379,7 +388,9 @@ void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded
 
     if (!g_State->endedEmitted) {
         g_State->endedEmitted = true;
-        emitEvent({{QStringLiteral("event"), QStringLiteral("ended")}});
+        QJsonObject endedEvent{{QStringLiteral("event"), QStringLiteral("ended")}};
+        if (linkLost) endedEvent.insert(QStringLiteral("linkLost"), true);
+        emitEvent(endedEvent);
     }
 
     // The relay graph tears down asynchronously on its own thread
@@ -1416,6 +1427,8 @@ int runStreamWorker(QCoreApplication& app)
     session->setNativeVideoPipeline(cfg["nativeVideoPipeline"].toString());
     // Absent (an older parent) → false: the stream's usual encoder.
     session->setCpuAfterCrash(cfg["cpuAfterCrash"].toBool(false));
+    // Absent (an older parent, or Auto) → empty: the engine's own GPU rule.
+    session->setEncodeGpu(cfg["encodeGpuName"].toString(), cfg["encodeGpuNumber"].toInt(1));
     // Absent (an older parent, or no knob) → empty: the engine's own settings.
     session->setNativeTuning(cfg["nativeTuning"].toString());
     session->setRtpVideo(cfg["rtpVideo"].toString());
@@ -1527,6 +1540,12 @@ int runStreamWorker(QCoreApplication& app)
                          emitEvent({{QStringLiteral("event"), QStringLiteral("portalGrant")},
                                     {QStringLiteral("token"), token}});
                      });
+    // The GPU this stream encodes on, for the display card while it lasts:
+    // its name alone.
+    QObject::connect(session, &StreamSession::encodeGpuKnown, session, [](const QString& name) {
+        emitEvent({{QStringLiteral("event"), QStringLiteral("encodeGpu")},
+                   {QStringLiteral("name"), name}});
+    });
 
     session->setGamepadOffset(cfg["gamepadOffset"].toInt(0));
     if (!cfg["explicitWsUrl"].toString().isEmpty())
@@ -1582,22 +1601,33 @@ int runStreamWorker(QCoreApplication& app)
         viewerUpSent = true;
         emitEvent({{QStringLiteral("event"), QStringLiteral("viewerUp")}});
     };
+    // The pair ICE settled on, told once and with nothing but its transport
+    // (streaming/StreamPath.h): the first one is the stream's path.
+    static bool pairSent = false;
+    const auto pairUp = [](bool tcp) {
+        if (pairSent) return;
+        pairSent = true;
+        emitEvent(streampath::pairLine(tcp));
+    };
     QObject::connect(session, &StreamSession::relayCreated, qApp,
-                     [&state, viewerUp](DataChannelRelay* r) {
+                     [&state, viewerUp, pairUp](DataChannelRelay* r) {
                          state.relay = r;
                          QObject::connect(r, &DataChannelRelay::sessionEnded, qApp,
                                           []() { teardownAndExit(0); });
                          QObject::connect(r, &RelayBase::dataChannelsOpen, qApp, viewerUp);
+                         QObject::connect(r, &RelayBase::pairSelected, qApp, pairUp,
+                                          Qt::QueuedConnection);
                          relayMouseKeys(r->mediaEngine());
                      });
-    QObject::connect(session, &StreamSession::mediaTrackRelayCreated, qApp,
-                     [&state, viewerUp](MediaTrackRelay* r) {
-                         state.mediaRelay = r;
-                         QObject::connect(r, &MediaTrackRelay::sessionEnded, qApp,
-                                          []() { teardownAndExit(0); });
-                         QObject::connect(r, &RelayBase::dataChannelsOpen, qApp, viewerUp);
-                         relayMouseKeys(r->mediaEngine());
-                     });
+    QObject::connect(
+        session, &StreamSession::mediaTrackRelayCreated, qApp,
+        [&state, viewerUp, pairUp](MediaTrackRelay* r) {
+            state.mediaRelay = r;
+            QObject::connect(r, &MediaTrackRelay::sessionEnded, qApp, []() { teardownAndExit(0); });
+            QObject::connect(r, &RelayBase::dataChannelsOpen, qApp, viewerUp);
+            QObject::connect(r, &RelayBase::pairSelected, qApp, pairUp, Qt::QueuedConnection);
+            relayMouseKeys(r->mediaEngine());
+        });
     QObject::connect(
         session, &StreamSession::streamRelayCreated, qApp, [&state, viewerUp](StreamRelay* r) {
             state.streamRelay = r;

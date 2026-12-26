@@ -38,6 +38,11 @@
 
 /// Periodic check interval: 5 minutes.
 static constexpr int kPeriodicCheckMs = 5 * 60 * 1000;
+// A detection that found no network at all (no STUN name resolves: a server
+// started before the network at boot) is tried again after 15 s, 30 s, 1 min
+// and 2 min, then left to the periodic check.
+static constexpr int kNoNetworkRetryFirstMs = 15 * 1000;
+static constexpr int kNoNetworkRetryMaxMs = 2 * 60 * 1000;
 
 /// Parent domain of the retired DNS mechanism, kept only to recognise a name
 /// this instance would have carried under it (see buildDomain()).
@@ -345,6 +350,10 @@ QJsonObject InternetAccessManager::statusJson() const
     obj[QStringLiteral("cert_key")] = m_Settings->certKey();
     obj[QStringLiteral("upnp_available")] =
         m_RouterPorts && m_RouterPorts->gatewayState() == RouterPortAllocator::GatewayState::Ready;
+    // No router answered UPnP at all (not "still looking", not "one answered
+    // with its WAN down"): the page says what that means and what to forward.
+    obj[QStringLiteral("upnp_no_router")] =
+        m_Settings->upnpEnabled() && m_RouterPorts && m_RouterPorts->noRouterAnswered();
     // What a router without UPnP should forward by hand: the stream block,
     // UDP, each port to itself. The tunnel has no fixed port to give there —
     // without a hole of its own it takes an ephemeral one.
@@ -613,19 +622,28 @@ bool InternetAccessManager::detectPublicIp()
 
     QString detectedIp;
     if (m_Stun.detectPublicIp(servers, 3000, detectedIp)) {
+        m_NoNetworkRetryMs = 0;
         m_PublicIp = detectedIp;
         m_Settings->setPublicIp(m_PublicIp);
         qInfo() << "[InternetAccess] Public IP detected:" << m_PublicIp;
         return true;
     }
 
-    // Fallback 1: HTTP IP detection when STUN fails
-    qInfo() << "[InternetAccess] STUN failed, trying HTTP IP detection...";
-    QString httpIp = detectPublicIpViaHttp();
-    if (!httpIp.isEmpty()) {
-        m_PublicIp = httpIp;
-        m_Settings->setPublicIp(m_PublicIp);
-        return true;
+    // No name resolved at all: no network yet. HTTP would fail the same way;
+    // the detection is tried again soon instead of at the next periodic check.
+    const bool noNetwork = m_Stun.noNameResolved();
+    if (noNetwork) {
+        scheduleNoNetworkRetry();
+    } else {
+        m_NoNetworkRetryMs = 0;
+        // Fallback 1: HTTP IP detection when STUN fails
+        qInfo() << "[InternetAccess] STUN failed, trying HTTP IP detection...";
+        QString httpIp = detectPublicIpViaHttp();
+        if (!httpIp.isEmpty()) {
+            m_PublicIp = httpIp;
+            m_Settings->setPublicIp(m_PublicIp);
+            return true;
+        }
     }
 
     // Fallback 2: stored public IP if all network detection fails
@@ -640,6 +658,29 @@ bool InternetAccessManager::detectPublicIp()
     qWarning() << "[InternetAccess]" << m_LastError;
     emit error(m_LastError);
     return false;
+}
+
+void InternetAccessManager::scheduleNoNetworkRetry()
+{
+    // One early detection waits at a time: a periodic check or a restart that
+    // also finds no network while one is armed leaves it as it is.
+    if (m_NoNetworkRetryArmed) return;
+    if (m_NoNetworkRetryMs == 0) {
+        m_NoNetworkRetryMs = kNoNetworkRetryFirstMs;
+    } else if (m_NoNetworkRetryMs >= kNoNetworkRetryMaxMs) {
+        qInfo() << "[InternetAccess] Still no network: the periodic check tries again";
+        m_NoNetworkRetryMs = 0;
+        return;
+    } else {
+        m_NoNetworkRetryMs = qMin(m_NoNetworkRetryMs * 2, kNoNetworkRetryMaxMs);
+    }
+    qInfo() << "[InternetAccess] No network yet: public IP read again in"
+            << m_NoNetworkRetryMs / 1000 << "s";
+    m_NoNetworkRetryArmed = true;
+    QTimer::singleShot(m_NoNetworkRetryMs, this, [this]() {
+        m_NoNetworkRetryArmed = false;
+        if (m_Active && m_Settings->autoIpDetection()) onPeriodicCheck();
+    });
 }
 
 // ---------------------------------------------------------------------------

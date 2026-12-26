@@ -19,6 +19,7 @@
 #include "CaptureKey.h"
 #include "ConsoleSession.h"
 #include "FeedSubscriberCount.h"
+#include "StreamPath.h"
 #include "HidParkingTransfer.h"
 #include "IceMuxHandles.h"
 #include "MuxRefuse.h"
@@ -36,6 +37,7 @@
 #include "mw/native/MouseKeys.h"
 #include "network/IceMux.h"
 #include "server/AppSettings.h"
+#include "server/EncodeGpuAsk.h"
 
 #include <QCoreApplication>
 #include <QHash>
@@ -763,6 +765,7 @@ void StreamWorkerHost::onStdoutData(const QByteArray& data)
         } else if (type == QLatin1String("ended")) {
             if (!m_EndedEmitted) {
                 m_EndedEmitted = true;
+                m_LinkLost = event["linkLost"].toBool();
                 emit ended();
             }
         } else if (type == QLatin1String("coopSession")) {
@@ -774,6 +777,9 @@ void StreamWorkerHost::onStdoutData(const QByteArray& data)
         } else if (type == QLatin1String("portalGrant")) {
             const QString token = event["token"].toString();
             if (!token.isEmpty()) emit portalGrantReceived(token);
+        } else if (type == QLatin1String("encodeGpu")) {
+            const QString name = EncodeGpuAsk::reported(event);
+            if (!name.isEmpty()) emit encodeGpuReported(name);
         } else if (type == QLatin1String("captureHold")) {
             if (event["display_mhz"].toInt() > 0) emit captureHoldReceived(event);
         } else if (type == QLatin1String("viewerUp")) {
@@ -809,6 +815,15 @@ void StreamWorkerHost::onStdoutData(const QByteArray& data)
             // line is not heard (FeedSubscriberCount.h).
             if (const std::optional<int> count = feedcount::readReport(event))
                 emit feedSubscribers(*count);
+        } else if (type == QLatin1String("pair")) {
+            // Exactly {event, via} with via "udp" or "tcp", heard once; any
+            // other line is not heard (StreamPath.h).
+            if (const std::optional<QString> via = streampath::readPair(event)) {
+                if (!m_PairEmitted) {
+                    m_PairEmitted = true;
+                    emit pairReported(*via);
+                }
+            }
         } else if (!line.trimmed().isEmpty()) {
             qWarning() << "[StreamWorkerHost] Unknown worker event:" << line.constData();
         }

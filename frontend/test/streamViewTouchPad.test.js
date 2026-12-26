@@ -10,6 +10,7 @@ import {
     PAD,
     TOUCH_PAD_DEFAULT_SCALE,
     TOUCH_PAD_DEFAULT_OPACITY,
+    touchPadKeyMap,
 } from '../js/stream/TouchPadState.js';
 
 const HTML = `
@@ -281,6 +282,101 @@ describe('the on-screen controller in the stream', () => {
             expect(button(view).classList.contains('is-on')).toBe(false);
             expect(sent(send, 'gamepaddisconnect').map((m) => m.index)).toEqual([0]);
             expect(sent(send, 'gamepadconnect').map((m) => m.index)).toEqual([0, 0]);
+        });
+
+        it('Keyboard and mouse: plugged in and shown, with no pad declared to the host', async () => {
+            const view = makeView({ _touchPadPrefs: { mode: 'always', profile: 'kbm' } });
+            view._mountTouchPad();
+            await flush();
+            expect(shown(view)).toBe(true);
+            expect(view._touchPadPlugged()).toBe(true);
+            expect(view._gamepadManager.hasVirtual()).toBe(false);
+            expect(sent(send, 'gamepadconnect').length).toBe(0);
+            // The buttons wear their keys: Space on A, Esc on Menu.
+            padEl(view).getBoundingClientRect = () => ({
+                left: 0,
+                top: 0,
+                width: 844,
+                height: 390,
+            });
+            view._touchPadView.relayout();
+            expect(padEl(view).querySelector('[data-control="a"]').textContent).toBe('␣');
+            expect(padEl(view).querySelector('[data-control="menu"]').textContent).toBe('Esc');
+            button(view).click();
+            expect(shown(view)).toBe(false);
+            expect(view._touchPadSnapshot()).toEqual({
+                plugged: true,
+                shown: false,
+                yields: false,
+            });
+            view._unplugTouchPad();
+            expect(view._touchPadPlugged()).toBe(false);
+        });
+
+        it('a guest keeps the pad whatever the profile says', async () => {
+            const view = makeView({
+                _playerMode: true,
+                _gamepadAllowed: true,
+                _touchPadPrefs: { mode: 'always', profile: 'kbm' },
+            });
+            expect(view._touchPadKbm()).toBe(false);
+        });
+
+        it('a guest given the keyboard and mouse still has a pad, declared to the host', async () => {
+            const view = makeView({
+                _playerMode: true,
+                _gamepadAllowed: true,
+                _mouseAllowed: true,
+                _touchPadPrefs: { mode: 'always', profile: 'kbm' },
+            });
+            view._mountTouchPad();
+            await flush();
+            expect(view._touchPadKbm()).toBe(false);
+            expect(view._gamepadManager.hasVirtual()).toBe(true);
+            expect(sent(send, 'gamepadconnect').length).toBe(1);
+        });
+
+        it("a device that joined its owner's stream follows its profile, as the owner does", async () => {
+            const view = makeView({
+                _playerMode: true,
+                _joined: true,
+                _gamepadAllowed: true,
+                _mouseAllowed: true,
+                _touchPadPrefs: { mode: 'always', profile: 'kbm' },
+            });
+            view._mountTouchPad();
+            await flush();
+            expect(view._touchPadKbm()).toBe(true);
+            expect(shown(view)).toBe(true);
+            expect(view._touchPadPlugged()).toBe(true);
+            expect(view._gamepadManager.hasVirtual()).toBe(false);
+            expect(sent(send, 'gamepadconnect').length).toBe(0);
+        });
+
+        it('a device that joined without the keyboard and mouse keeps the pad', async () => {
+            const view = makeView({
+                _playerMode: true,
+                _joined: true,
+                _gamepadAllowed: true,
+                _mouseAllowed: false,
+                _touchPadPrefs: { mode: 'always', profile: 'kbm' },
+            });
+            expect(view._touchPadKbm()).toBe(false);
+        });
+
+        it('stays what it was built as when the mouse is given or taken later', async () => {
+            const view = makeView({
+                _playerMode: true,
+                _joined: true,
+                _gamepadAllowed: true,
+                _mouseAllowed: true,
+                _touchPadPrefs: { mode: 'always', profile: 'kbm' },
+            });
+            view._mountTouchPad();
+            await flush();
+            view._mouseAllowed = false;
+            expect(view._touchPadKbm()).toBe(true);
+            expect(view._touchPadPlugged()).toBe(true);
         });
 
         it('Always: shown even with a mouse, and stays beside a real pad', async () => {
@@ -816,5 +912,237 @@ describe('the on-screen controller in the stream', () => {
         view._mountTouchPad();
         await flush();
         expect(view._touchesBesidePad(e)).toBe(e);
+    });
+});
+
+describe('the on-screen controller in WASD mode, towards the host', () => {
+    /** The mixin's two senders on a view whose key and mouse paths are recorded. */
+    function makeView() {
+        const view = Object.create(StreamViewTouchPad.prototype);
+        const held = new Map();
+        Object.assign(view, {
+            webrtc: { send: vi.fn() },
+            _heldPhysKeys: held,
+            _heldMouseButtons: new Set(),
+            _sendKeyEvent: vi.fn((msg) => {
+                if (msg.type === 'keydown') held.set(msg.code, msg);
+                else held.delete(msg.code);
+            }),
+            _sendMouseButton: vi.fn((button, down) => {
+                if (down) view._heldMouseButtons.add(button);
+                else view._heldMouseButtons.delete(button);
+            }),
+            _sendRelativeMouse: vi.fn(),
+        });
+        return view;
+    }
+    const keys = (view) => view._sendKeyEvent.mock.calls.map(([m]) => `${m.type} ${m.code}`);
+
+    it('presses the keys by their place, as gaming mode does, and lets go of each once', () => {
+        const view = makeView();
+        view._touchPadKeys(new Set(['KeyW']));
+        view._touchPadKeys(new Set(['KeyW', 'KeyD']));
+        view._touchPadKeys(new Set(['KeyD']));
+        view._touchPadKeys(new Set());
+        expect(keys(view)).toEqual(['keydown KeyW', 'keydown KeyD', 'keyup KeyW', 'keyup KeyD']);
+        const press = view._sendKeyEvent.mock.calls[0][0];
+        expect(press).toMatchObject({ keyCode: 0x57, gaming: true, hold: true, char: null });
+    });
+
+    it('sends no release for a key a blur already let go of', () => {
+        const view = makeView();
+        view._touchPadKeys(new Set(['KeyA']));
+        view._heldPhysKeys.clear();
+        view._touchPadKeys(new Set());
+        view._touchPadKeys(new Set(['KeyA']));
+        expect(keys(view)).toEqual(['keydown KeyA', 'keydown KeyA']);
+    });
+
+    describe('the camera stick as a TrackPoint', () => {
+        /** @type {((t: number) => void)[]} */
+        let frames;
+        let now;
+        beforeEach(() => {
+            frames = [];
+            now = 1000;
+            vi.spyOn(performance, 'now').mockImplementation(() => now);
+            vi.stubGlobal('requestAnimationFrame', (cb) => frames.push(cb));
+            vi.stubGlobal('cancelAnimationFrame', () => frames.splice(0));
+        });
+        afterEach(() => {
+            vi.restoreAllMocks();
+            vi.unstubAllGlobals();
+        });
+        /** Runs the frame waiting, `ms` after the last one. */
+        const frame = (ms) => {
+            now += ms;
+            const cb = frames.shift();
+            if (cb) cb(now);
+        };
+        const sent = (view) =>
+            view._sendRelativeMouse.mock.calls.reduce(
+                ([x, y], [dx, dy]) => [x + dx, y + dy],
+                [0, 0],
+            );
+
+        it('holds no mouse button, as a TrackPoint', () => {
+            const view = makeView();
+            view._touchPadCamera('down');
+            view._touchPadCamera('tilt', 1, 0);
+            frame(20);
+            view._touchPadCamera('up');
+            expect(view._sendMouseButton).not.toHaveBeenCalled();
+        });
+
+        it('moves the mouse on its own while the stick is held, at the speed of its tilt', () => {
+            const view = makeView();
+            view._touchPadCamera('down');
+            view._touchPadCamera('tilt', 1, 0);
+            for (let i = 0; i < 10; i++) frame(20);
+            // 1000 counts a second pushed all the way: 200 in 200 ms.
+            expect(sent(view)).toEqual([200, 0]);
+            expect(view._sendRelativeMouse.mock.calls.every(([dx]) => Number.isInteger(dx))).toBe(
+                true,
+            );
+        });
+
+        it('goes slower than its share for a small push: the square of the tilt', () => {
+            const view = makeView();
+            view._touchPadCamera('down');
+            view._touchPadCamera('tilt', 0, -0.5);
+            for (let i = 0; i < 50; i++) frame(20);
+            // A quarter of full speed for a second, the fractions kept.
+            expect(sent(view)[1]).toBe(-250);
+        });
+
+        it('stops when the stick is back at rest or let go', () => {
+            const view = makeView();
+            view._touchPadCamera('down');
+            view._touchPadCamera('tilt', 1, 0);
+            frame(20);
+            view._touchPadCamera('tilt', 0, 0);
+            expect(frames).toHaveLength(0);
+            view._touchPadCamera('tilt', 1, 0);
+            frame(20);
+            view._touchPadCamera('up');
+            expect(frames).toHaveLength(0);
+            expect(view._touchPadTrackTilt).toBeNull();
+        });
+
+        it('does not jump after the page paused its frames', () => {
+            const view = makeView();
+            view._touchPadCamera('down');
+            view._touchPadCamera('tilt', 1, 0);
+            frame(5000);
+            expect(sent(view)).toEqual([50, 0]);
+        });
+
+        it('turns at the speed the viewer set', () => {
+            const view = makeView();
+            view._touchPadPrefs = { camera: 0.5 };
+            view._touchPadCamera('down');
+            view._touchPadCamera('tilt', -1, 0);
+            for (let i = 0; i < 10; i++) frame(20);
+            expect(sent(view)).toEqual([-100, 0]);
+        });
+
+        it('sends no move without a connection, and keeps going for when it is back', () => {
+            const view = makeView();
+            view._touchPadCamera('down');
+            view.webrtc = null;
+            view._touchPadCamera('tilt', 1, 0);
+            frame(20);
+            expect(view._sendRelativeMouse).not.toHaveBeenCalled();
+            expect(frames).toHaveLength(1);
+        });
+    });
+
+    it('sends nothing without a connection', () => {
+        const view = makeView();
+        view.webrtc = null;
+        view._touchPadKeys(new Set(['KeyS']));
+        view._touchPadCamera('down');
+        expect(view._sendKeyEvent).not.toHaveBeenCalled();
+        expect(view._sendMouseButton).not.toHaveBeenCalled();
+    });
+
+    describe('a key per button', () => {
+        const withMap = (own = {}) => {
+            const view = makeView();
+            view._touchPadKeyMap = touchPadKeyMap(own);
+            return view;
+        };
+
+        it("sends each button's key by its place, and its release", () => {
+            const view = withMap();
+            view._touchPadButton(PAD.LT, true);
+            view._touchPadButton(PAD.A, true);
+            view._touchPadButton(PAD.MENU, true);
+            view._touchPadButton(PAD.LT, false);
+            expect(keys(view)).toEqual([
+                'keydown Digit1',
+                'keydown Space',
+                'keydown Escape',
+                'keyup Digit1',
+            ]);
+            expect(view._sendKeyEvent.mock.calls[1][0]).toMatchObject({
+                keyCode: 0x20,
+                gaming: true,
+                hold: true,
+            });
+        });
+
+        it('clicks with the stick clicks: R3 the left button, L3 the right one', () => {
+            const view = withMap();
+            view._touchPadButton(PAD.R3, true);
+            view._touchPadButton(PAD.R3, false);
+            view._touchPadButton(PAD.L3, true);
+            view._touchPadButton(PAD.L3, false);
+            expect(view._sendMouseButton.mock.calls).toEqual([
+                [1, true],
+                [1, false],
+                [3, true],
+                [3, false],
+            ]);
+        });
+
+        it('keeps a mouse button down while another control still holds it', () => {
+            const view = withMap({ rt: 'MouseRight' });
+            view._touchPadButton(PAD.L3, true);
+            view._touchPadButton(PAD.RT, true);
+            view._touchPadButton(PAD.L3, false);
+            expect(view._heldMouseButtons.has(3)).toBe(true);
+            view._touchPadButton(PAD.RT, false);
+            expect(view._sendMouseButton.mock.calls).toEqual([
+                [3, true],
+                [3, false],
+            ]);
+        });
+
+        it('lets the camera stick leave L3 alone', () => {
+            const view = withMap();
+            view._touchPadButton(PAD.L3, true);
+            view._touchPadCamera('down');
+            view._touchPadCamera('up');
+            expect(view._heldMouseButtons.has(3)).toBe(true);
+        });
+
+        it('holds a key two controls share until both let go', () => {
+            const view = withMap({ a: 'KeyW' });
+            view._touchPadKeys(new Set(['KeyW']));
+            view._touchPadButton(PAD.A, true);
+            view._touchPadKeys(new Set());
+            view._touchPadButton(PAD.A, false);
+            expect(keys(view)).toEqual(['keydown KeyW', 'keyup KeyW']);
+        });
+
+        it('sends nothing for a button given nothing, and the viewer’s own key otherwise', () => {
+            const view = withMap({ b: 'None', y: 'KeyF', x: 'MouseMiddle' });
+            view._touchPadButton(PAD.B, true);
+            view._touchPadButton(PAD.Y, true);
+            view._touchPadButton(PAD.X, true);
+            expect(keys(view)).toEqual(['keydown KeyF']);
+            expect(view._sendMouseButton.mock.calls).toEqual([[2, true]]);
+        });
     });
 });

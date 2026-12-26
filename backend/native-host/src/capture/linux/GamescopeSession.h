@@ -121,6 +121,13 @@ inline bool parseGamescopeVersion(const std::string& banner, GamescopeVersion& o
     return true;
 }
 
+/// Whether a capture's failure says PipeWire has no node by the number it
+/// was given (WirePlumber: "no target node available").
+inline bool gamescopeNodeGone(const std::string& failure)
+{
+    return failure.find("no target node") != std::string::npos;
+}
+
 /// The node id in a line of gamescope's log: "pipewire: stream available on
 /// node ID: 76". False on any other line.
 inline bool parseGamescopeNodeLine(const std::string& line, uint32_t& node)
@@ -498,6 +505,9 @@ struct GamescopeApp
     std::string card; ///< "steam": names the unit and the record
     bool steam = false;
     std::vector<std::string> command; ///< for a command of the user's
+    /// The session found running is stopped and started anew: its unit runs,
+    /// but PipeWire knows no node by the number it recorded.
+    bool fresh = false;
 };
 
 /// The card's session, found if one runs, else started at @p width x
@@ -508,6 +518,11 @@ bool openGamescopeSession(const GamescopeApp& app, int width, int height, int re
 
 /// Whether the session's unit still runs: false once its app has quit.
 bool gamescopeSessionAlive(const GamescopeRecord& record);
+
+/// The last lines gamescope and the app in it wrote to the session's log, the
+/// home directory written ~: what says why an app quit as it started. "" when
+/// there is no log.
+std::string gamescopeLogTail(const GamescopeRecord& record);
 
 /// The ten-minute timer, armed anew: called by each stream on the session,
 /// at the start and then every minute — the last one to stop leaves it to

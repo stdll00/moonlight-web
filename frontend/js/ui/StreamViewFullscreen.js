@@ -664,8 +664,6 @@ export class StreamViewFullscreen {
             handle.type = 'button';
             handle.className = 'stream-fs-handle';
             if (IS_MOBILE) handle.classList.add('is-phone');
-            handle.title = t('stream.fsHandle');
-            handle.setAttribute('aria-label', t('stream.fsHandle'));
             handle.addEventListener('click', (e) => {
                 e.stopPropagation();
                 // The click that ends a slide is not a tap.
@@ -679,7 +677,40 @@ export class StreamViewFullscreen {
             area.appendChild(handle);
             this._fsHandleEl = handle;
         }
+        this._syncFsHandlePill();
+    }
+
+    /**
+     * The handle in mouse gaming mode: a pill that says the header's combo,
+     * since the captured mouse cannot click it. Out of gaming mode, the small
+     * arrow again. Its tooltip says the combo either way.
+     * @this {StreamViewInstance}
+     */
+    _syncFsHandlePill() {
+        const handle = this._fsHandleEl;
+        if (!handle) return;
+        // In words on a Mac too: the pill is read, not pressed.
+        const combo = /Mac/.test(navigator.platform) ? 'Ctrl+Option+Cmd+H' : 'Shift+Ctrl+Alt+H';
+        const pill = !!this._gamingMode;
+        handle.classList.toggle('is-pill', pill);
+        handle.textContent = pill ? `${t('stream.headerPill')} · ${combo}` : '';
+        const label = `${t('stream.fsHandle')} (${combo})`;
+        handle.title = label;
+        handle.setAttribute('aria-label', label);
         this._placeFsHandle();
+    }
+
+    /**
+     * The header-down combo: the mouse is let go, and the header comes down
+     * over the picture where the handle would bring it (nothing more: it holds
+     * the buttons it always holds).
+     * @this {StreamViewInstance}
+     */
+    _bringHeaderDown() {
+        if (this.inputEl && document.pointerLockElement === this.inputEl) {
+            document.exitPointerLock();
+        }
+        this._showFsBar();
     }
 
     /**
@@ -786,15 +817,16 @@ export class StreamViewFullscreen {
     }
 
     /**
-     * Out of fullscreen, the header gives its height back to the picture and a
-     * handle brings it down, as in fullscreen (#83), on every device. Not when
-     * the settings hide the handle: the header then stays above the picture.
+     * Out of fullscreen, when the settings hide the header, it gives its
+     * height back to the picture and comes down as in fullscreen (#83): by the
+     * handle, unless the settings hide that too, by the combo or by a
+     * three-finger tap. Left unchecked, the header stays above the picture.
      * Nor when a window held upright shows a picture lying down: the black
      * bands above and below leave the header room of its own.
      * @this {StreamViewInstance}
      */
     _winBarWanted() {
-        if (!this._rootEl || this._hideFsHandle) return false;
+        if (!this._rootEl || !this._hideHeader) return false;
         if (this._cssFullscreen || this._touchFullscreen) return false;
         const doc = /** @type {any} */ (document);
         if (doc.fullscreenElement || doc.webkitFullscreenElement) return false;
@@ -937,12 +969,37 @@ export class StreamViewFullscreen {
 
     /**
      * Whether the header is gone and the handle is its way back: CSS
-     * fullscreen, native fullscreen on a phone or a tablet (#62), or out of
-     * fullscreen by default (#83, _winBarWanted).
+     * fullscreen, native fullscreen on a phone or a tablet (#62) or on a
+     * computer, or out of fullscreen by default (#83, _winBarWanted).
      * @this {StreamViewInstance}
      */
     _fsBarAllowed() {
-        return !!(this._cssFullscreen || this._touchFullscreen || this._winBar);
+        return !!(
+            this._cssFullscreen ||
+            this._touchFullscreen ||
+            this._deskFullscreen ||
+            this._winBar
+        );
+    }
+
+    /**
+     * Native fullscreen on a computer: the header is gone (stream.css
+     * `:fullscreen`), so the handle is its way back, a pill that says the
+     * combo in mouse gaming mode, and the combo brings it down. Phones and
+     * tablets have their own (_enterTouchFullscreen). Synced on every
+     * fullscreenchange and at the stream's start.
+     * @this {StreamViewInstance}
+     */
+    _syncDeskFullscreen() {
+        if (IS_MOBILE_OR_TABLET || !this._rootEl) return;
+        const doc = /** @type {any} */ (document);
+        const on = !!(doc.fullscreenElement || doc.webkitFullscreenElement);
+        if (on === !!this._deskFullscreen) return;
+        this._deskFullscreen = on;
+        this._rootEl.classList.toggle('stream-desk-fs', on);
+        if (on) this._mountFsHandle();
+        else this._hideFsBar();
+        this._placeFsHandle();
     }
 
     /**

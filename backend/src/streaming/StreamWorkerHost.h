@@ -228,6 +228,11 @@ public:
     /// something outside killed it. Settled before ended() is emitted.
     bool crashed() const { return m_Crashed; }
 
+    /// The worker said its session ended because its browser's link went
+    /// ({"event":"ended","linkLost":true}), and nobody asked it to stop.
+    /// Settled before ended() is emitted.
+    bool linkLost() const { return m_LinkLost && !m_StopAsked; }
+
     /// The worker told, on its own output, that its stream's first picture
     /// came in ({"event":"firstFrame"}). Read once by the supervisor when a
     /// standby's wait runs out (server/DualSupport.h).
@@ -276,6 +281,10 @@ signals:
     /// to read the scanout — an AppImage). Persisted by the supervisor: the
     /// worker has no settings file of its own.
     void portalGrantReceived(const QString& token);
+    /// The GPU this worker's stream encodes on, by name (EncodeGpuAsk::reported:
+    /// anything else in the event is dropped). For the display card while the
+    /// stream lasts; never stored, never logged.
+    void encodeGpuReported(const QString& name);
     /// The browser's end of the stream is up: its channels (or its WebSocket,
     /// on wss) are open. At most once. What a guest on the shared feed in Auto
     /// waits for before its screen counts (issue #67, G1).
@@ -293,6 +302,9 @@ signals:
     /// [0, feedcount::kMaxCount] (FeedSubscriberCount.h). Heard by its
     /// SharedFeed alone, and only from the worker it runs.
     void feedSubscribers(int count);
+    /// The pair this worker's stream settled on: "udp" or "tcp", once
+    /// (StreamPath.h).
+    void pairReported(const QString& via);
     /// A stream the server counted on its shared ports ("iceMuxShared" in its
     /// config) is on a socket of its own after all: the server could not make
     /// the share, or the worker refused it ({"event":"iceMux","op":"refused"}).
@@ -347,12 +359,14 @@ private:
     bool m_ResponseEmitted = false;
     bool m_EndedEmitted = false;
     bool m_ViewerConnectedEmitted = false;
+    bool m_PairEmitted = false;
     bool m_FirstFrameSeen = false;
     /// A quit or one of the notices was sent: whatever follows is no crash.
     bool m_StopAsked = false;
     /// This process killed it, after a stop it did not finish in time.
     bool m_KilledAfterStop = false;
     bool m_Crashed = false;
+    bool m_LinkLost = false;
     QString m_StreamId;
     const qint64 m_CreatedMs = InputActivity::monotonicMs();
     qint64 m_LastInputMs = 0;

@@ -94,6 +94,7 @@ const SETTINGS_ADVANCED_ROWS = [
     { sel: '#settings-sensitivity', up: '.settings-field' },
     { sel: '#settings-section-native-host' },
     { sel: '#settings-fullscreen-all-keys', up: '.settings-field' },
+    { sel: '#btn-keyboard-mapping', up: '.settings-field' },
     { sel: '#settings-touch-pad-edit', up: '.settings-field' },
     { sel: '#settings-touch-pad-vibrate', up: '.settings-field' },
     { sel: '#settings-touch-pad-outside', up: '.settings-field' },
@@ -324,6 +325,9 @@ export class SettingsView {
         // Enter fullscreen at launch (off by default): asked on the launch
         // click, the only moment a browser lets a page go fullscreen.
         this._fullscreenOnStart = false;
+        // Out of fullscreen the header slides up and the picture fills the
+        // page (off by default). This browser's own: never sent to the host.
+        this._hideHeader = false;
         this._hideFsHandle = false;
         this._touchSensitivity = 2.2;
         this._mouseSensitivity = 1;
@@ -334,9 +338,6 @@ export class SettingsView {
         // host in fullscreen. Both off by default, per browser.
         this._cmdCtrlSwap = false;
         this._fullscreenAllKeys = false;
-        // The host's server.json, not this browser's: "keyboard_mapping"
-        // shows the experimental Keyboard Mapping button (util/KeyMapping.js).
-        this._keyboardMapping = false;
         this._touchPad = touchPadSettings();
         // What a finger does on the host (Touch input, issue #70): the relative
         // trackpad model (the default), Touch Screen Mode's absolute mouse, or
@@ -791,8 +792,6 @@ export class SettingsView {
             this._debugBuild = isDebugBuild(data);
             // What the host can do, not a preference: always the server's.
             this._audioSourceSupported = data.audio_source_focused_supported === true;
-            // Keyboard mapping, experimental: the host's file alone turns it on.
-            this._keyboardMapping = data.keyboard_mapping === true;
             // The administrator's ceilings: what the controls below may offer.
             setStreamLimits(data);
             // Where the host sees this browser, as a launch reads it: the
@@ -868,6 +867,7 @@ export class SettingsView {
         this._quitAppOnStop = data.quit_app_on_stop === true;
         this._othersOff = typeof data.others_off === 'boolean' ? data.others_off : null;
         this._fullscreenOnStart = data.fullscreen_on_start === true;
+        this._hideHeader = data.hide_header === true;
         this._hideFsHandle = data.hide_fs_handle === true;
         this._touchSensitivity =
             typeof data.touch_sensitivity === 'number' && data.touch_sensitivity > 0
@@ -1277,6 +1277,7 @@ export class SettingsView {
             invert_wheel: this._invertWheel,
             cmd_ctrl_swap: this._cmdCtrlSwap,
             fullscreen_all_keys: this._fullscreenAllKeys,
+            hide_header: this._hideHeader,
             hide_fs_handle: this._hideFsHandle,
             touch_pad_mode: this._touchPad.mode,
             touch_pad_scale: this._touchPad.scale,
@@ -1287,6 +1288,11 @@ export class SettingsView {
             touch_pad_layout: this._touchPad.layout,
             // The pad the buttons are named after (labels only).
             touch_pad_style: this._touchPad.style,
+            // A pad, or a keyboard and a mouse: WASD, the camera, a key per
+            // button (only those the viewer changed), and the camera's speed.
+            touch_pad_profile: this._touchPad.profile,
+            touch_pad_keys: this._touchPad.keys,
+            touch_pad_camera: this._touchPad.camera,
             mic_enabled: this._micEnabled,
             mic_chosen: this._micChosen,
             mic_quality: this._micQuality,
@@ -1315,6 +1321,8 @@ export class SettingsView {
             if (shared.video_codec === CODEC_PYROWAVE) delete shared.video_codec;
             // Nor is turning the host's screens off: each browser chooses it.
             delete shared.others_off;
+            // Nor is hiding the header: it stays on this browser.
+            delete shared.hide_header;
             try {
                 await BackendClient.saveStreamingSettings(shared);
             } catch (err) {
@@ -1952,6 +1960,7 @@ export class SettingsView {
         // display: true/false once chosen here, null before (util/OthersOff.js).
         this._othersOff = null;
         this._fullscreenOnStart = false;
+        this._hideHeader = false;
         this._hideFsHandle = false;
         this._touchSensitivity = 2.2;
         this._mouseSensitivity = 1;
@@ -2854,9 +2863,21 @@ export class SettingsView {
                         </label>
                         <span class="setting-desc">${t('settings.fullscreenOnStartDesc')}</span>
                     </div>
-                    <!-- Every device: out of fullscreen the stream starts with the
-                         handle there too (#83); hidden, the header stays above
-                         the picture. -->
+                    <!-- Every device: out of fullscreen the header slides up and
+                         the picture fills the page (#83); left unchecked, the
+                         header stays above the picture. -->
+                    <div class="settings-field">
+                        <label class="settings-checkbox-label">
+                            <input type="checkbox" id="settings-hide-header"
+                                ${this._hideHeader ? 'checked' : ''} />
+                            <span class="settings-checkbox-text">
+                                <strong>${t('settings.hideHeader')}</strong>
+                            </span>
+                        </label>
+                        <span class="setting-desc">${t('settings.hideHeaderDesc')}</span>
+                    </div>
+                    <!-- Every device: the handle that brings the header down,
+                         in fullscreen and with the header hidden. -->
                     <div class="settings-field">
                         <label class="settings-checkbox-label">
                             <input type="checkbox" id="settings-hide-fs-handle"
@@ -3245,16 +3266,14 @@ export class SettingsView {
                         <span class="setting-desc">${t('settings.fullscreenAllKeysDesc')}</span>
                     </div>`
             : '';
-        // Experimental, and only where the host's server.json asks for it.
-        const mapping = this._keyboardMapping
-            ? `
+        // Each key sent as another, or not at all (util/KeyMapping.js): Advanced.
+        const mapping = `
                     <div class="settings-field">
                         <button type="button" class="btn btn-secondary" id="btn-keyboard-mapping">
                             ${t('settings.keyboardMapping')}
                         </button>
                         <span class="setting-desc">${t('settings.keyboardMappingDesc')}</span>
-                    </div>`
-            : '';
+                    </div>`;
         return `
                 <div class="settings-section settings-section-keyboard">
                     <h3 class="settings-section-title">${t('settings.keyboard')}</h3>
@@ -3326,7 +3345,8 @@ export class SettingsView {
     _readTouchPadSection() {
         const field = (name) => this.container.querySelector('#settings-touch-pad-' + name);
         if (!field('mode')) return this._touchPad;
-        // Size, opacity, layout and style are the editor's: what it last handed back.
+        // Size, opacity, layout, type, keys and camera are the editor's: what it
+        // last handed back.
         return touchPadSettings({
             touch_pad_mode: field('mode').value,
             touch_pad_scale: this._touchPad.scale,
@@ -3335,12 +3355,16 @@ export class SettingsView {
             touch_pad_outside: field('outside').value,
             touch_pad_layout: this._touchPad.layout,
             touch_pad_style: this._touchPad.style,
+            touch_pad_profile: this._touchPad.profile,
+            touch_pad_keys: this._touchPad.keys,
+            touch_pad_camera: this._touchPad.camera,
         });
     }
 
     /**
-     * One line for what the editor holds: the pad style when it is not the
-     * Xbox one, preset, size, opacity, moved controls.
+     * One line for what the editor holds: the keyboard and mouse profile, or
+     * the pad style when it is not the Xbox one, preset, size, opacity, moved
+     * controls.
      */
     _touchPadSummary() {
         const pad = this._touchPad;
@@ -3352,10 +3376,13 @@ export class SettingsView {
         const moved = ['landscape', 'portrait'].some(
             (o) => Object.keys((pad.layout && pad.layout[o]) || {}).length > 0,
         );
-        const style = {
-            ps: 'settings.touchPadStylePs',
-            switch: 'settings.touchPadStyleSwitch',
-        }[pad.style];
+        const style =
+            pad.profile === 'kbm'
+                ? 'settings.touchPadProfileKbm'
+                : {
+                      ps: 'settings.touchPadStylePs',
+                      switch: 'settings.touchPadStyleSwitch',
+                  }[pad.style];
         return [
             ...(style ? [t(style)] : []),
             t(preset),
@@ -3381,8 +3408,9 @@ export class SettingsView {
     }
 
     /**
-     * Preset, size, opacity and places, in one editor that draws the controller
-     * as a stream does.
+     * Type (a pad, or a keyboard and a mouse), preset, size, opacity, places,
+     * keys and the camera's speed, in one editor that draws the controller as
+     * a stream does.
      */
     _openTouchPadLayoutEditor() {
         this._touchPadEditor = new TouchPadLayoutEditor(document.body, {
@@ -3390,6 +3418,9 @@ export class SettingsView {
             scale: this._touchPad.scale,
             opacity: this._touchPad.opacity,
             style: this._touchPad.style,
+            profile: this._touchPad.profile,
+            keys: this._touchPad.keys,
+            camera: this._touchPad.camera,
             onChange: (layout, look) => {
                 this._touchPad = { ...this._touchPad, ...look, layout };
                 const summary = this.container.querySelector('#settings-touch-pad-summary');
@@ -3577,6 +3608,13 @@ export class SettingsView {
         if (fullscreenCheck)
             fullscreenCheck.addEventListener('change', () => {
                 this._fullscreenOnStart = fullscreenCheck.checked;
+                this._autoSave();
+            });
+
+        const hideHeaderCheck = this.container.querySelector('#settings-hide-header');
+        if (hideHeaderCheck)
+            hideHeaderCheck.addEventListener('change', () => {
+                this._hideHeader = hideHeaderCheck.checked;
                 this._autoSave();
             });
 
