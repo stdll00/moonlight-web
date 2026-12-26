@@ -135,6 +135,10 @@ export class JoinedPeople {
         this._onKey = null;
     }
 
+    hasViewers() {
+        return !!this._levels?.seats.length;
+    }
+
     /**
      * Insert the button. False, with nothing inserted, when the server has no
      * such window for this browser: devices cannot join, or this stream is

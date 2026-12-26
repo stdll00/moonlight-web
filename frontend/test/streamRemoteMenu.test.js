@@ -162,7 +162,7 @@ describe('a TV remote in a stream', () => {
             _hideShortcutsSlide: vi.fn(),
             _touchPadAvailable: () => false,
             _controlsHelpOptions: P._controlsHelpOptions,
-            _openControlsHelp: P._openControlsHelp,
+            _openStreamPanel: P._openStreamPanel,
             _closeStreamPanel: P._closeStreamPanel,
         });
         v._openRemoteMenu();
@@ -207,10 +207,10 @@ describe('a TV remote in a stream', () => {
             buttons()
                 .find((b) => b.textContent === label)
                 .click();
-        P._openControlsHelp.call(v, true);
+        P._openStreamPanel.call(v, 'keys');
         expect(buttons()).toHaveLength(0);
         v._mouseAllowed = true;
-        P._openControlsHelp.call(v, true);
+        P._openStreamPanel.call(v, 'keys');
         expect(buttons()).toHaveLength(16);
         press('Alt');
         press('Alt');
@@ -234,7 +234,7 @@ describe('a TV remote in a stream', () => {
         });
         expect(v._heldPhysKeys.size).toBe(0);
         expect(buttons()).toHaveLength(0);
-        P._openControlsHelp.call(v, true);
+        P._openStreamPanel.call(v, 'keys');
         press('Esc');
         expect(v.sent.slice(6).map((m) => [m.type, m.keyCode])).toEqual([
             ['keydown', 27],
@@ -260,7 +260,7 @@ describe('a TV remote in a stream', () => {
 
         opener.focus();
         expect(StreamView.isLocalKeyboardTarget(opener)).toBe(true);
-        P._openControlsHelp.call(v);
+        P._openStreamPanel.call(v);
         document.querySelector('.stream-panel [data-close-panel]').click();
 
         expect(document.activeElement).toBe(inputEl);

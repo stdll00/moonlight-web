@@ -154,6 +154,7 @@ import { computeAutoBitrate } from './util/AutoBitrate.js';
 import { applyPyrowaveChoice } from './util/PyrowaveCodec.js';
 import { DEFAULT_ASPECT, loadHostAspect, saveHostAspect } from './util/AspectRatio.js';
 import {
+    FIXED_HEIGHTS,
     readResolutionChoice,
     resolveStreamSize,
     fitPixelBudget,
@@ -175,6 +176,7 @@ import {
     capSizeToLimits,
     limitBitrateKbps,
     limitFps,
+    rungAllowed,
     setStreamLimits,
     streamLimits,
 } from './util/StreamLimits.js';
@@ -2946,6 +2948,7 @@ export const MoonlightApp = {
             // the user's own settings.
             this._degradeLevel = 0;
             this._degradeOverrides = {};
+            this._sessionResolution = null;
             this._lastDegradeTime = 0;
             this._enhancementAutoForced = false;
             // Automatic quality-upgrade state (see _maybeUpgradeQuality).
@@ -3030,7 +3033,9 @@ export const MoonlightApp = {
         // They survive codec/HDR fallback relaunches within the same session and
         // are reset on a fresh user-initiated launch above. localStorage (the UI
         // settings) is never touched.
-        Object.assign(streamingSettings, this._degradeOverrides || {});
+        // A codec fallback reads the saved settings again. Keep the owner's
+        // header choice for this session only, below any congestion step.
+        Object.assign(streamingSettings, this._sessionResolution, this._degradeOverrides);
 
         // The microphone asked of the host: the list's choice, by default the
         // system's, and never from a browser that could not capture it.
@@ -4864,6 +4869,68 @@ export const MoonlightApp = {
             );
             return;
         }
+        this._resizeStream(device);
+    },
+
+    /** Owner's header choice. A joined screen always keeps the owner's size. */
+    _changeStreamResolution(sv, value) {
+        if (
+            !sv ||
+            sv !== this.streamView ||
+            sv._playerMode ||
+            sv._joined ||
+            !sv._firstFrameRendered ||
+            sv._quitting ||
+            sv._manualQuitting ||
+            this._nav.overlay !== 'streaming' ||
+            !this._lastStreamApp ||
+            !this._lastStreamHost ||
+            !this._lastStreamingSettings
+        )
+            return;
+        if (this._sharePinsQuality() || sv._fedLeg || sv.hasJoinedViewers?.()) {
+            Toast.info(t('stream.resolutionShared'));
+            return;
+        }
+        if (this._standbyView || this._standbyLaunching || this._relaunching) {
+            Toast.info(t('stream.reconnecting'));
+            return;
+        }
+        const fixed = FIXED_HEIGHTS.includes(value) && rungAllowed(value);
+        const device = devicePixelSize();
+        if (!fixed && value !== 'auto' && !(value === 'device' && device)) return;
+        const next = fixed
+            ? { stream_resolution: 'fixed', stream_height: value }
+            : { stream_resolution: value };
+        const current = this._lastStreamingSettings;
+        if (
+            !this._degradeOverrides?.stream_height &&
+            current.stream_resolution === next.stream_resolution &&
+            (!fixed || current.stream_height === value)
+        )
+            return;
+
+        this._noteLiveQuality();
+        this._sessionResolution = next;
+        Object.assign(current, next);
+        // A previous network step must not override an explicit height. Keep
+        // its bitrate, FPS and transport limits until the link recovers.
+        const overrides = this._degradeOverrides;
+        if (overrides) {
+            delete overrides.stream_height;
+            if (this._enhancementAutoForced) {
+                delete overrides.video_enhancement;
+                delete overrides.video_enhancement_algo;
+                this._enhancementAutoForced = false;
+            }
+        }
+        this._originalStreamHeight = undefined;
+        this._climbBack = null;
+        this._resizeStream(device, true);
+    },
+
+    /** Screen moves and explicit choices use the same budget and host limits. */
+    _resizeStream(device, manual = false) {
         const settings = this._lastStreamingSettings;
         const host = this._lastStreamHost;
         if (!settings || !host) return;
@@ -4888,6 +4955,16 @@ export const MoonlightApp = {
                 },
             );
         const size = sizeAt(autoMaxHeightFor(this._autoCeilingBudget()));
+        if (manual) {
+            this._sizeFollowsScreen = size.followsScreen && !this._lastStreamApp.isGamescope;
+            // Leaving a box (e.g. Match my screen) must not leave its aspect
+            // on a fixed rung. A native host reports its actual frame shape.
+            const native = host.backendType === 'native';
+            this._aspectAuto = native || (!size.aspect && !settings.stream_aspect_forced);
+            if (!size.aspect && this._aspectAuto)
+                settings.stream_aspect = loadHostAspect(host.uuid) || DEFAULT_ASPECT;
+            if (!this._aspectAuto) this._stopAspectProbe();
+        }
         // The new screen carries its own budget: a window moved from a 1080p
         // monitor to a 4K one asks for more pixels, and the pair is weighed
         // again before anything is relaunched. An Auto rate is read from the
@@ -4904,6 +4981,7 @@ export const MoonlightApp = {
             decodeLimit,
         );
         if (
+            !manual &&
             nearlySameStreamSize(bounded, {
                 height: settings.stream_height,
                 aspect: settings.stream_aspect,
@@ -4926,6 +5004,7 @@ export const MoonlightApp = {
                 isAutoMode(choice.mode) || fpsAuto,
             );
         this._applyResolvedSize(settings, bounded);
+        if (manual && IS_TV) this._warnTvOverAsk(settings, isAutoMode(choice.mode) && fpsAuto);
         this._qualityRelaunch(this._transportIndex || 0);
     },
 
@@ -5118,6 +5197,12 @@ export const MoonlightApp = {
         };
         sv.onHostDisplayFormat = (msg) => this._onHostDisplayFormat(msg);
         sv.onClientScreenChanged = (device) => this._onClientScreenChanged(device);
+        const settings = this._lastStreamingSettings;
+        sv.resolutionChoice =
+            settings?.stream_resolution === 'fixed'
+                ? settings.stream_height
+                : settings?.stream_resolution;
+        sv.onResolutionChange = (value) => this._changeStreamResolution(sv, value);
         // onLive: the first picture on screen — the rung it came by works.
         sv.onLive = () => this._noteRungCarried();
         sv.autoCeilingIdle = () => !!(this._standbyView || this._relaunching);
@@ -6409,6 +6494,7 @@ export const MoonlightApp = {
             // relaunch would end it only to be refused the same way.
             if (isStartPinAnswer(err)) {
                 console.warn('[MW] Standby refused for the stream join PIN — the stream stays');
+                if (!feedSwitch) this._restoreLiveQuality();
                 return;
             }
             if (feedSwitch) {
@@ -6518,6 +6604,10 @@ export const MoonlightApp = {
                 : this._degradeOverrides,
             level: this._degradeLevel,
             originalHeight: this._originalStreamHeight,
+            resolution: this._sessionResolution,
+            followsScreen: this._sizeFollowsScreen,
+            aspectAuto: this._aspectAuto,
+            enhancementAutoForced: this._enhancementAutoForced,
         };
     },
 
@@ -6533,6 +6623,14 @@ export const MoonlightApp = {
         this._degradeOverrides = q.overrides ? { ...q.overrides } : q.overrides;
         this._degradeLevel = q.level;
         this._originalStreamHeight = q.originalHeight;
+        if (this._sessionResolution !== q.resolution) {
+            this._sessionResolution = q.resolution;
+            this._sizeFollowsScreen = q.followsScreen;
+            this._aspectAuto = q.aspectAuto;
+            this._enhancementAutoForced = q.enhancementAutoForced;
+            this._startAspectProbe();
+            Toast.warning(t('stream.resolutionFailed'));
+        }
     },
 
     /** First decoded frame on the standby: swap the display, hand over input
@@ -6575,6 +6673,7 @@ export const MoonlightApp = {
         sv.restoreViewState(viewState);
         this._armUpgradeTimer();
         this._adoptNativeFormat(result);
+        if (this._sessionResolution) this._startAspectProbe();
 
         // Retire the old view quietly: its slot-scoped /quit only touches its
         // own leg, and `retire` preserves the display state (fullscreen) for
@@ -6640,8 +6739,8 @@ export const MoonlightApp = {
      */
     _onStreamCongested() {
         if (this._nav.overlay !== 'streaming') return;
-        // A seamless transition is already in flight — let it finish first.
-        if (this._standbyView) return;
+        // A quality transition is already in flight — let it finish first.
+        if (this._standbyView || this._standbyLaunching || this._relaunching) return;
         // The native host runs its own rate governor, fed twice a second by
         // this receiver's link report (StreamView._startLinkReporting): it
         // lowers the encoder's bitrate between two frames the moment the queue
@@ -6801,8 +6900,8 @@ export const MoonlightApp = {
      */
     _maybeUpgradeQuality() {
         if (this._nav.overlay !== 'streaming') return;
-        // A seamless transition is already in flight — let it finish first.
-        if (this._standbyView) return;
+        // A quality transition is already in flight — let it finish first.
+        if (this._standbyView || this._standbyLaunching || this._relaunching) return;
         // Sharing pins the stream: see _qualityRelaunch.
         if (this._sharePinsQuality()) return;
         const sv = this.streamView;

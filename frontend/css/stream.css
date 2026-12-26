@@ -2941,9 +2941,54 @@ body.streaming-active::after {
     background: rgb(0 0 0 / 65%);
     font: 12px var(--font-mono);
 }
+.stream-header .stream-resolution-btn,
 .stream-header .stream-keys-btn {
     padding-inline: 8px;
     margin-inline-end: 6px;
+}
+.stream-header.is-compact {
+    flex-wrap: wrap;
+    row-gap: 6px;
+}
+@media (max-width: 480px) {
+    .stream-header.is-compact {
+        padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
+    }
+}
+.stream-resolution-btn span {
+    margin-inline-start: 6px;
+    font: 12px var(--font-mono);
+    white-space: nowrap;
+}
+.stream-resolution-btn span:empty,
+.stream-header.is-compact .stream-resolution-btn span {
+    display: none;
+}
+@media (max-width: 900px) {
+    .stream-resolution-btn span {
+        display: none;
+    }
+}
+.stream-resolution-panel .stream-panel-box {
+    width: min(440px, 100%);
+}
+.stream-resolution-panel p {
+    margin: var(--space-2) 0 var(--space-4);
+    line-height: 1.5;
+}
+.stream-resolution-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+}
+.stream-resolution-grid .btn {
+    min-height: 42px;
+    white-space: normal;
+    padding-inline: 6px;
+}
+.stream-resolution-grid [aria-pressed='true'] {
+    color: var(--on-accent);
+    background: var(--neon-cyan);
 }
 .stream-keys-btn[hidden] {
     display: none;

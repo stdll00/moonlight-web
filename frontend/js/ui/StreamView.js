@@ -42,7 +42,8 @@ import {
     measureRefreshRate,
     onRefreshRateChange,
 } from '../util/RefreshRate.js';
-import { devicePixelSize } from '../util/StreamResolution.js';
+import { devicePixelSize, FIXED_HEIGHTS } from '../util/StreamResolution.js';
+import { rungAllowed } from '../util/StreamLimits.js';
 import { hostScreenCaps } from '../util/HostLimit.js';
 import { PeriodicStallDetector } from '../stream/PeriodicStallDetector.js';
 import { GamepadManager } from '../stream/GamepadManager.js';
@@ -805,6 +806,7 @@ export class StreamView {
         this._presence = null;
         /** @type {JoinedPeople|null} a stream owner's People button (issue #68) */
         this._joinedPeople = null;
+        this._fedLeg = false;
         this._shareExitOverlay = null;
         this._stallPopinOverlay = null;
         // A TV remote's menu (long press of OK), the press being held for it,
@@ -1501,6 +1503,10 @@ export class StreamView {
         this._offScreenChange = null;
         this._screenSizeSeen = null;
         this.onClientScreenChanged = null;
+        /** @type {((value: string | number) => void) | null} */
+        this.onResolutionChange = null;
+        /** @type {string | number | undefined} */
+        this.resolutionChoice = undefined;
         // The host heals a lost frame with a delta (NVENC reference
         // invalidation, /start says so): after a gap this view names the
         // frames it missed and keeps decoding, instead of discarding deltas
@@ -2897,9 +2903,9 @@ export class StreamView {
             el.appendChild(this._screenSizeBadge);
         }
         this._sendKeysBtn = /** @type {HTMLButtonElement} */ (el.querySelector('.stream-keys-btn'));
-        this._sendKeysBtn.addEventListener('click', () => this._openControlsHelp(true));
+        this._sendKeysBtn.addEventListener('click', () => this._openStreamPanel('keys'));
         for (const btn of el.querySelectorAll('.stream-help-btn')) {
-            btn.addEventListener('click', () => this._openControlsHelp());
+            btn.addEventListener('click', () => this._openStreamPanel());
         }
 
         // ── Share menu (owner only) ────────────────────────────────────────
@@ -4962,6 +4968,7 @@ export class StreamView {
         if (consoleBtn) consoleBtn.classList.remove('stream-ctl-prestart');
         if (this._kbdBtn) this._kbdBtn.classList.remove('stream-ctl-prestart');
         this._sendKeysBtn?.classList.remove('stream-ctl-prestart');
+        this._mountResolutionButton();
         this._mountGamepadButton();
         this._mountTouchPad();
         this._mountMicButton();
@@ -5288,6 +5295,10 @@ export class StreamView {
      */
     hasActiveShare() {
         return !!(this._shareMenu && this._shareMenu.hasActiveShare());
+    }
+
+    hasJoinedViewers() {
+        return !!this._joinedPeople?.hasViewers();
     }
 
     // ── Display state carried across a stream replacement ──────────────────
@@ -7524,6 +7535,11 @@ export class StreamView {
             this._rootEl?.querySelector('.stream-header') ?? null
         );
         const compact = !!header && header.clientWidth > 0 && header.clientWidth < COMPACT_BAR_PX;
+        if (header && this._resolutionLabel && !IS_MOBILE_OR_TABLET) {
+            const quit = header.querySelector('#btn-stream-quit');
+            const label = t(compact ? 'stream.stop' : 'stream.stopStreaming');
+            if (quit && quit.textContent !== label) quit.textContent = label;
+        }
         if (header) header.classList.toggle('is-compact', compact);
         // Require a REAL on-screen rect: in native fullscreen the header (and its
         // button) is hidden via CSS, so style.display stays '' while the rect
@@ -7556,12 +7572,16 @@ export class StreamView {
         );
         if (!fsVisible) fitStreamBrand(brand, null, this._supportBtn);
 
-        if (fsVisible && compact) {
-            // In the row: nothing placed by hand, no combo, no reminder docked.
+        const compactRow = () => {
+            header.classList.add('is-compact');
+            fsBtn.style.transform = '';
             fsBtn.classList.add('fs-no-combo');
             if (vol) vol.style.left = '';
             if (mic) mic.style.left = '';
             fitStreamBrand(brand, rowLimit(header, brand, 12), this._supportBtn);
+        };
+        if (fsVisible && compact) {
+            compactRow();
         } else if (fsVisible) {
             const gap = 12;
             // The microphone sits right of the speaker, closer to it than the
@@ -7589,6 +7609,13 @@ export class StreamView {
             const shift = (right - left) / 2;
             if (shift) fsBtn.style.transform = `translate(calc(-50% - ${shift}px), -50%)`;
             const rb = fsBtn.getBoundingClientRect();
+            // After the sound group shifts Fullscreen, long translations or
+            // extra share controls can still leave too little room on its right.
+            const sizeBtn = this._resolutionLabel?.parentElement?.getBoundingClientRect();
+            if (header && sizeBtn?.width && sizeBtn.left < rb.right + gap) {
+                compactRow();
+                return false;
+            }
             // Both anchored by their right edge (translateX(-100%) in the CSS).
             if (mic && mic.parentElement) {
                 const hr = mic.parentElement.getBoundingClientRect();
@@ -12675,7 +12702,7 @@ export class StreamView {
 
             if (chk('h', 'KeyH')) {
                 e.preventDefault();
-                if (!e.repeat) this._openControlsHelp();
+                if (!e.repeat) this._openStreamPanel();
                 return;
             }
 
@@ -14500,13 +14527,47 @@ export class StreamView {
     }
 
     set _resolution(size) {
+        if (size === this._frameResolution) return;
         this._frameResolution = size;
+        if (this._resolutionLabel) this._resolutionLabel.textContent = size;
         if (size && this._screenSizeBadge && this._screenSizeBadge.textContent !== size)
             this._screenSizeBadge.textContent = size;
     }
 
-    _openControlsHelp(sendKeys = false) {
+    _mountResolutionButton() {
+        if (
+            this._playerMode ||
+            !this.onResolutionChange ||
+            this._resolutionLabel ||
+            !this._sendKeysBtn
+        )
+            return;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-secondary stream-resolution-btn';
+        btn.title = t('settings.resolution');
+        btn.setAttribute('aria-label', btn.title);
+        btn.setAttribute('aria-haspopup', 'dialog');
+        btn.innerHTML = `<svg width="18" height="16" viewBox="0 0 18 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <rect x="1" y="1" width="16" height="11" rx="1.5"/>
+            <path d="M9 12v3M5 15h8"/>
+        </svg>`;
+        this._resolutionLabel = document.createElement('span');
+        this._resolutionLabel.textContent = this._resolution || '';
+        btn.appendChild(this._resolutionLabel);
+        btn.addEventListener('click', () => this._openStreamPanel('resolution'));
+        this._sendKeysBtn.before(btn);
+    }
+
+    _openStreamPanel(kind = 'help') {
+        const sendKeys = kind === 'keys';
+        const resolution = kind === 'resolution';
         if (sendKeys && !this._mouseAllowed) return;
+        if (
+            resolution &&
+            (this._playerMode || !this.onResolutionChange || !this._firstFrameRendered)
+        )
+            return;
         if (this._streamPanel || !this._rootEl || this._quitting || this._manualQuitting) return;
         this._closeRemoteMenu();
         this._hideShortcutsSlide();
@@ -14519,7 +14580,15 @@ export class StreamView {
         this._holdPads('stream-panel');
 
         const opts = this._controlsHelpOptions();
-        const title = escapeHtml(t(sendKeys ? 'stream.sendKeys' : 'stream.controlsHelp'));
+        const title = escapeHtml(
+            t(
+                resolution
+                    ? 'settings.resolution'
+                    : sendKeys
+                      ? 'stream.sendKeys'
+                      : 'stream.controlsHelp',
+            ),
+        );
         const keyboard = { touch: false, touchScreen: false, isMac: opts.isMac };
         const panel = document.createElement('div');
         panel.className = 'share-popin-overlay stream-panel';
@@ -14527,17 +14596,18 @@ export class StreamView {
             <div class="share-popin stream-panel-box" role="dialog" aria-modal="true" aria-label="${title}">
                 <h2>${title}</h2>
                 ${
-                    sendKeys
+                    kind !== 'help'
                         ? ''
                         : `<h3>${escapeHtml(shortcutsTitle(opts))}</h3>
                 ${shortcutsGridHtml(opts)}
                 ${opts.touch || opts.remote ? `<h3>${escapeHtml(shortcutsTitle(keyboard))}</h3>${shortcutsGridHtml(keyboard)}` : ''}`
                 }
                 <div class="stream-panel-actions">
-                    ${sendKeys || this._playerMode ? '' : `<button type="button" class="btn btn-secondary" data-open-settings>${escapeHtml(t('settings.title'))}</button>`}
+                    ${kind !== 'help' || this._playerMode ? '' : `<button type="button" class="btn btn-secondary" data-open-settings>${escapeHtml(t('settings.title'))}</button>`}
                     <button type="button" class="btn" data-close-panel data-nav-initial>${escapeHtml(t('common.close'))}</button>
                 </div>
             </div>`;
+        if (resolution) this._fillResolutionPanel(panel);
         if (sendKeys) {
             panel.classList.add('stream-key-panel');
             const grid = sendKeysGrid(
@@ -14555,6 +14625,8 @@ export class StreamView {
                 () => this._closeStreamPanel(),
             );
             panel.querySelector('.stream-panel-actions').before(grid);
+        }
+        if (sendKeys || resolution) {
             panel.addEventListener('click', (e) => {
                 if (e.target === panel) this._closeStreamPanel();
             });
@@ -14575,7 +14647,52 @@ export class StreamView {
         this._rootEl.inert = true;
         // Outside the capture surface, so touch scroll and form controls work.
         document.body.appendChild(panel);
-        /** @type {HTMLElement} */ (panel.querySelector('[data-close-panel]')).focus();
+        /** @type {HTMLElement} */ (panel.querySelector('[data-nav-initial]')).focus();
+    }
+
+    _fillResolutionPanel(panel) {
+        const actions = panel.querySelector('.stream-panel-actions');
+        panel.classList.add('stream-resolution-panel');
+        const note = document.createElement('p');
+        actions.before(note);
+        if (this._fedLeg || this.hasActiveShare() || this.hasJoinedViewers()) {
+            note.textContent = t('stream.resolutionShared');
+            return;
+        }
+        note.textContent = t('stream.resolutionSession');
+        const current = document.createElement('strong');
+        current.textContent = t('stream.statResolution') + ' ' + this._resolutionStat();
+        note.before(current);
+
+        const grid = document.createElement('div');
+        grid.className = 'stream-resolution-grid';
+        const add = (value, label) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn btn-secondary';
+            btn.textContent = label;
+            const selected = this.resolutionChoice === value;
+            btn.setAttribute('aria-pressed', String(selected));
+            if (selected) {
+                actions.querySelector('[data-close-panel]').removeAttribute('data-nav-initial');
+                btn.setAttribute('data-nav-initial', '');
+            }
+            btn.addEventListener('click', () => {
+                if (this._streamPanel !== panel) return;
+                this._closeStreamPanel();
+                this.onResolutionChange?.(value);
+            });
+            grid.appendChild(btn);
+        };
+        add('auto', t('settings.resolutionAuto'));
+        const device = devicePixelSize();
+        if (device)
+            add(
+                'device',
+                t('settings.resolutionDevice') + ' (' + device.width + '×' + device.height + ')',
+            );
+        for (const h of FIXED_HEIGHTS) if (rungAllowed(h)) add(h, h + 'p');
+        actions.before(grid);
     }
 
     async _openStreamSettings() {
@@ -15329,7 +15446,7 @@ export class StreamView {
                 statsOn: () => !!(this._showPerfStats && !this._statsClosed),
                 onResume: () => this._closeRemoteMenu(),
                 onStats: () => this._toggleStatsFromMenu(),
-                onHelp: () => this._openControlsHelp(),
+                onHelp: () => this._openStreamPanel(),
                 pointerOn: () => this._remotePointerOn,
                 onPointer: () => this._toggleRemotePointer(),
                 onStop: () => {
