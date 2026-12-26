@@ -187,7 +187,12 @@ import {
     settledStreamState,
     shouldRelaunchAfterCrash,
 } from './stream/CrashRelaunch.js';
-import { recordRejoin, shouldTryRejoin, waitToRejoin } from './stream/LinkRejoin.js';
+import {
+    DECODE_STALL_TICKS,
+    recordRejoin,
+    shouldTryRejoin,
+    waitToRejoin,
+} from './stream/LinkRejoin.js';
 import { noteFailedRung } from './stream/FailedRungs.js';
 import { GuestLadder } from './stream/GuestLadder.js';
 import * as iosAudioUnlock from './audio/iosAudioUnlock.js';
@@ -844,6 +849,7 @@ export const MoonlightApp = {
         // Same question as the owner's launch, same one-minute memory:
         // a guest on a network that blocks UDP skips the UDP rungs.
         const udpBlocked = (await this._probeUdpCached()) === false;
+        if (rejoin.aborted) return;
         // A device that joined asks for its microphone as its own launches
         // would (its own settings); an invitation's guest has none to ask.
         const mic = !!leg.joined && micSupported() && micRequested(leg.joined.settings);
@@ -1017,7 +1023,7 @@ export const MoonlightApp = {
                     clearInterval(climb);
                     return;
                 }
-                if (!streamView._firstFrameRendered) return;
+                if (!streamView._firstFrameRendered || streamView._linkLossHandedOff) return;
                 const move = leg.ladder.up(performance.now());
                 if (move) {
                     clearInterval(climb);
@@ -1077,12 +1083,7 @@ export const MoonlightApp = {
             }
         };
         // The link went quiet: the same question, early (_onLiveLinkStall).
-        streamView.onLinkStall = async () => {
-            if (!streamView.streamId) return;
-            const state = await BackendClient.playerStreamState(streamView.streamId);
-            if (state === 'crashed' && this.streamView === streamView)
-                streamView._handOffLinkLoss();
-        };
+        streamView.onLinkStall = (decoder) => this._onLiveLinkStall(streamView, decoder);
         // The link went once connected. As the owner's (_onLiveLinkLost):
         // a worker that crashed under it is rejoined behind the veil, on
         // the same rung and with the same cookie; a network cut is waited
@@ -1096,7 +1097,10 @@ export const MoonlightApp = {
             streamView._takenOver;
         /** The veil over the last picture; its button is Leave (or Stop). */
         const showVeil = async (again) => {
-            const frame = await streamView.captureLastFrameAsync().catch(() => null);
+            const frame = streamView._lightRecovery
+                ? null
+                : await streamView.captureLastFrameAsync().catch(() => null);
+            if (gone()) return;
             this._showRelaunchLoader(frame, {
                 reconnecting: true,
                 stopLabel: leg.joined ? undefined : t('player.leave'),
@@ -1116,12 +1120,14 @@ export const MoonlightApp = {
                 },
             });
         };
-        streamView.onLinkLost = async () => {
-            let state = streamView.streamId
-                ? await settledStreamState(() =>
-                      BackendClient.playerStreamState(streamView.streamId),
-                  )
-                : 'unknown';
+        streamView.onLinkLost = async (knownState) => {
+            let state =
+                knownState ??
+                (streamView.streamId
+                    ? await settledStreamState(() =>
+                          BackendClient.playerStreamState(streamView.streamId),
+                      )
+                    : 'unknown');
             if (gone()) return;
             /** @type {{reconnectOf?: string, rejoinOf?: string, aborted: boolean}} */
             let again = { rejoinOf: streamView.streamId, aborted: false };
@@ -1129,9 +1135,11 @@ export const MoonlightApp = {
                 this._rejoins = recordRejoin(this._rejoins, Date.now());
                 console.warn('[MW] Guest: the link went: waiting for the network');
                 await showVeil(again);
+                if (gone()) return;
                 state = await waitToRejoin({
+                    initialState: state,
                     ask: () => BackendClient.playerStreamState(streamView.streamId),
-                    cancelled: () => again.aborted || this.streamView !== streamView,
+                    cancelled: () => again.aborted || gone(),
                 });
                 if (state === 'cancelled' || again.aborted) return;
                 if (gone()) {
@@ -1156,6 +1164,7 @@ export const MoonlightApp = {
                 console.warn('[MW] Guest: the stream worker on the host crashed — rejoining');
                 again = { reconnectOf: streamView.streamId, aborted: false };
                 await showVeil(again);
+                if (again.aborted || gone()) return;
             } else {
                 console.info('[MW] Guest: the network is back, taking the stream back');
             }
@@ -1165,6 +1174,7 @@ export const MoonlightApp = {
             // Closed here only: its worker is gone, and a Leave now
             // would free the slot the rejoin comes back to.
             await streamView.quit({ silent: true, retire: true, takenOver: true });
+            if (again.aborted) return;
             try {
                 await leg.onJoin(args, at, codec, again);
             } catch (err) {
@@ -5090,10 +5100,10 @@ export const MoonlightApp = {
         sv.onConnectionFailed = (reason) => this._onTransportFailed(reason);
         // onLinkLost: the link went once connected → ask the host why, and
         // start the stream again if its worker crashed (_onLiveLinkLost).
-        sv.onLinkLost = () => this._onLiveLinkLost(sv);
+        sv.onLinkLost = (knownState) => this._onLiveLinkLost(sv, knownState);
         // onLinkStall: nothing came over the link for a moment → ask the host
         // at once whether the worker crashed (_onLiveLinkStall).
-        sv.onLinkStall = () => this._onLiveLinkStall(sv);
+        sv.onLinkStall = (decoder) => this._onLiveLinkStall(sv, decoder);
         // onFeedMode: the host's word, while this app is shared, on which
         // stream to watch (_onFeedMode).
         sv.onFeedMode = (feed, cut) => this._onFeedMode(feed, cut);
@@ -5432,12 +5442,13 @@ export const MoonlightApp = {
      * (stream/LinkRejoin.js). Anything else (the app closed, Stop or a
      * take-over elsewhere) ends as it always has.
      */
-    async _onLiveLinkLost(sv) {
+    async _onLiveLinkLost(sv, knownState = undefined) {
         const host = this._lastStreamHost;
         let state =
-            sv.streamId && host
+            knownState ??
+            (sv.streamId && host
                 ? await settledStreamState(() => BackendClient.streamState(host.uuid, sv.streamId))
-                : 'unknown';
+                : 'unknown');
         // Stop pressed, a notice from the host, or a relaunch that replaced
         // this view while the answer came: the ending is theirs.
         if (sv !== this.streamView || sv._quitting || sv._manualQuitting || sv._takenOver) return;
@@ -5447,7 +5458,7 @@ export const MoonlightApp = {
             !this._relaunching &&
             shouldTryRejoin(state, this._rejoins, Date.now())
         ) {
-            state = await this._waitOutCut(sv, host);
+            state = await this._waitOutCut(sv, host, state);
             if (state === 'rejoin' || state === 'cancelled') return;
             if (sv !== this.streamView || sv._quitting || sv._manualQuitting || sv._takenOver) {
                 this._hideRelaunchLoader();
@@ -5493,16 +5504,19 @@ export const MoonlightApp = {
      * @param {{uuid: string}} host
      * @returns {Promise<string>}
      */
-    async _waitOutCut(sv, host) {
+    async _waitOutCut(sv, host, initialState) {
         this._rejoins = recordRejoin(this._rejoins, Date.now());
         console.warn('[MW] The link went: waiting for the network to take the stream back');
-        const frame = await sv.captureLastFrameAsync().catch(() => null);
-        if (sv !== this.streamView || sv._quitting || sv._manualQuitting) return 'cancelled';
+        const frame = sv._lightRecovery ? null : await sv.captureLastFrameAsync().catch(() => null);
+        const gone = () =>
+            sv !== this.streamView || sv._quitting || sv._manualQuitting || sv._takenOver;
+        if (gone()) return 'cancelled';
         this._startupAborted = false;
         this._showRelaunchLoader(frame, { reconnecting: true });
         const verdict = await waitToRejoin({
+            initialState,
             ask: () => BackendClient.streamState(host.uuid, sv.streamId),
-            cancelled: () => this._startupAborted || sv !== this.streamView || sv._quitting,
+            cancelled: () => this._startupAborted || gone(),
         });
         if (verdict === 'cancelled') return verdict;
         if (verdict !== 'rejoin') {
@@ -5516,24 +5530,47 @@ export const MoonlightApp = {
         return verdict;
     },
 
-    /**
-     * Nothing has come over the live view's link for a moment while it still
-     * counts as up (StreamView._checkLinkStall). The host knows of a crashed
-     * worker within a tenth of a second, ICE takes some 8 s to call the link
-     * dead: a crash heard now is handed to _onLiveLinkLost at once. Anything
-     * else changes nothing — a stalling link carries on, or ends as it does.
-     */
-    async _onLiveLinkStall(sv) {
+    // A quiet link can still be healthy. Only act on a confirmed drop or
+    // crash, or on a decoder still stuck after repeated keyframe requests.
+    // A joined viewer must always ask about its own seat.
+    async _onLiveLinkStall(sv, decoder = false) {
         const host = this._lastStreamHost;
-        if (!sv.streamId || !host) return;
-        const state = await BackendClient.streamState(host.uuid, sv.streamId);
-        if ((state !== 'crashed' && state !== 'signed_in') || sv !== this.streamView) return;
-        console.warn(
-            state === 'signed_in'
-                ? "[MW] The link went quiet: the PC's sign-in screen was signed in through"
-                : '[MW] The link went quiet: the host says its stream worker crashed',
-        );
-        sv._handOffLinkLoss();
+        if (sv !== this.streamView || !sv.streamId || (!sv._playerMode && !host)) return;
+        if (sv._stallProbePending || sv._linkLossHandedOff || this._relaunching) return;
+        if (decoder && !shouldTryRejoin('live', this._rejoins, Date.now())) return;
+        sv._stallProbePending = true;
+        let state;
+        try {
+            state = sv._playerMode
+                ? await BackendClient.playerStreamState(sv.streamId)
+                : await BackendClient.streamState(host.uuid, sv.streamId);
+        } finally {
+            sv._stallProbePending = false;
+        }
+        if (
+            sv !== this.streamView ||
+            sv._quitting ||
+            sv._manualQuitting ||
+            sv._takenOver ||
+            sv._linkLossHandedOff ||
+            this._relaunching
+        )
+            return;
+        const stuck =
+            decoder &&
+            state === 'live' &&
+            sv._decodeStallTicks >= DECODE_STALL_TICKS &&
+            document.visibilityState !== 'hidden' &&
+            !sv.videoEl?.paused;
+        if (
+            !stuck &&
+            state !== 'dropped' &&
+            state !== 'crashed' &&
+            (sv._playerMode || state !== 'signed_in')
+        )
+            return;
+        console.warn('[MW] Stream recovery:', stuck ? 'video decoder stalled' : state);
+        sv._handOffLinkLoss(undefined, state);
     },
 
     /**
@@ -6086,7 +6123,12 @@ export const MoonlightApp = {
         // video-worker mode (OffscreenCanvas snapshot round-trip, bounded at
         // 400ms) — the sync path returns null there, which used to force the
         // black steps-loader on every quality fallback for desktop users.
-        const freezeFrame = sv ? await sv.captureLastFrameAsync() : null;
+        // _waitOutCut already put up the last frame. On a small client
+        // avoid a full-size GPU readback and a second RGBA surface entirely.
+        const skipCapture =
+            comingBack && (sv?._lightRecovery || document.getElementById('stream-relaunch-loader'));
+        const freezeFrame =
+            sv && !skipCapture ? await sv.captureLastFrameAsync().catch(() => null) : null;
         // Loader up BEFORE teardown so the apps view underneath is never
         // revealed (stay on the stream initialization screen).
         this._showRelaunchLoader(freezeFrame, { reconnecting: comingBack });
@@ -6114,6 +6156,7 @@ export const MoonlightApp = {
             }
         }
 
+        if (this._startupAborted) return null;
         this._transportIndex = nextIndex;
 
         // Relaunch targeting the next chain index. Same settings otherwise (plus
@@ -6221,14 +6264,20 @@ export const MoonlightApp = {
      * move is possible. StreamView drops it on its first frame.
      */
     _holdRelaunchLoader(sv) {
+        // A replacement view can fail before its first picture. Its old
+        // timer must not dismiss the next recovery's Stop button.
+        const loader = document.getElementById('stream-relaunch-loader');
+        const current = () =>
+            this.streamView === sv && document.getElementById('stream-relaunch-loader') === loader;
         const failsafe = setTimeout(() => {
+            if (!current()) return;
             const img = document.querySelector('#stream-relaunch-loader .relaunch-freeze-frame');
             if (img && this.streamView) this.streamView.showStalePoster(img);
             this._hideRelaunchLoader();
         }, 15000);
         sv.onFirstFrame = () => {
             clearTimeout(failsafe);
-            this._hideRelaunchLoader();
+            if (current()) this._hideRelaunchLoader();
         };
     },
 

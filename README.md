@@ -134,6 +134,14 @@ Standard pads just work. Others are recognized from [SDL_GameControllerDB](https
 
 Details and test notes in the [wiki](docs/wiki/04-Frontend.md#48-controller-compatibility).
 
+### Automatic recovery on limited devices (fork)
+
+A browser reporting up to 2 GB of memory or up to two logical CPUs, or a TV reporting four or fewer logical CPUs or no CPU count, skips the full-frame copy during recovery and checks for link stalls less often. Quality settings stay unchanged.
+
+For WebRTC video tracks, if video bytes keep arriving without any decoded frames, the client requests keyframes first. After about eight consecutive seconds without progress, these devices rejoin the same stream if the server confirms it is live. Idle desktops and hidden tabs do not trigger this decoder recovery.
+
+On all devices, a network cut starts a wait of up to 45 seconds. An online event or returning to the tab prompts an early status check. Network and decoder recoveries share a limit of two rejoins per five minutes. Stop or Leave cancels recovery.
+
 ### On a TV
 
 An Android TV box is a client too, from a TV browser — tested with **TV Bro** on a Mi TV and on a Freebox Player POP. The stream is sized for what the TV's decoder and browser can show — Auto streams 720p at most there, for the lowest latency — and shown by the TV browser's own video player: every frame, where drawing them in the page held a TV to about 30 a second. A decoder that freezes on the PC's loss-healing stream (the Freebox's does) is noticed, and the stream comes back on keyframes: once, and that TV remembers it.\

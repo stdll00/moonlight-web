@@ -169,6 +169,7 @@ import { CadenceStepper, autostepEnabled, stepMemory } from '../stream/CadenceSt
 import { frameMatchesAsked } from '../stream/AutoCeilingMeter.js';
 import { LatencyProbe } from '../stream/LatencyProbe.js';
 import { InputUplink } from '../stream/InputUplink.js';
+import { DECODE_STALL_TICKS, useLightRecovery } from '../stream/LinkRejoin.js';
 import { LINK_STALL_MS, LINK_STALL_PROBE_MS } from '../stream/CrashRelaunch.js';
 import { t } from '../i18n/i18n.js';
 import { VdGpuApartWatch, takeVdGpuApartNotice } from '../util/vdGpuApartNotice.js';
@@ -763,6 +764,7 @@ export class StreamView {
         // retiring one leg of a dual stream never cancels the other.
         this._sessionSlot = typeof opts.sessionSlot === 'number' ? opts.sessionSlot : 0;
         this._slotUniqueId = opts.slotUniqueId || null;
+        this._lightRecovery = useLightRecovery(navigator, IS_TV);
         // What the host knows this stream by (/start's stream_id): the page
         // asks it how the stream ended once the link goes (_handOffLinkLoss).
         this.streamId = typeof opts.streamId === 'string' ? opts.streamId : '';
@@ -2267,6 +2269,7 @@ export class StreamView {
             // Going to background can swallow keyups — release everything so no
             // modifier stays stuck on the host.
             if (document.visibilityState === 'hidden') {
+                this._decodeStallTicks = 0;
                 this._stopEdgeTurn();
                 this._releaseAllPhysKeys();
                 this._penLift();
@@ -6088,7 +6091,7 @@ export class StreamView {
         // way) — swallow the failure instead of handing it to the transport
         // chain, which would relaunch the session the user just stopped.
         if (this._manualQuitting || this._quitting) return true;
-        if (this._connectionFailureReported) return true; // already handed off
+        if (this._connectionFailureReported || this._linkLossHandedOff) return true;
         if (typeof this.onConnectionFailed !== 'function') return false;
         this._connectionFailureReported = true;
         console.warn('[StreamView] Connection failed before established:', reason);
@@ -6180,16 +6183,21 @@ export class StreamView {
      * shows. Once: a transport error comes with its close. Returns false when
      * there is nobody to hand it to, and the stream ends at once as it did.
      */
-    _handOffLinkLoss(err) {
+    _handOffLinkLoss(err, knownState = undefined) {
+        if (this._connectionFailureReported) return true;
         if (!this._linkLossHandedOff) {
             if (!this._everConnected || this._takenOver) return false;
             if (typeof this.onLinkLost !== 'function') return false;
             this._linkLossHandedOff = true;
+            // A late watchdog or congestion callback must not start a second
+            // transport change while the page is taking this one back.
+            this.onCongestion = null;
+            this.onCongestionSignal = null;
             this.connected = false;
             const cb = this.onLinkLost;
             // Deferred, as _reportConnectionFailed: the transport is still in
             // its _onError, whose onClose and close() come next.
-            setTimeout(() => cb(), 0);
+            setTimeout(() => cb(knownState), 0);
         }
         // Its banner waits with the rest of the ending (_linkLostDefault).
         if (err) this._linkLostError = true;
@@ -6203,14 +6211,14 @@ export class StreamView {
      * A worker that crashed takes the link down with it, and ICE needs some
      * 8 s to say so; the host knows within a tenth of a second.
      */
-    _checkLinkStall(now = performance.now()) {
+    _checkLinkStall(now = performance.now(), decoder = false) {
         if (!this._firstFrameRendered || this._standby || this._quitting) return;
         if (this._manualQuitting || this._takenOver || this._linkLossHandedOff) return;
-        if (typeof this.onLinkStall !== 'function' || !(this._lastRxAt > 0)) return;
-        if (now - this._lastRxAt < LINK_STALL_MS) return;
+        if (typeof this.onLinkStall !== 'function' || this._connectionFailureReported) return;
+        if (!decoder && (!(this._lastRxAt > 0) || now - this._lastRxAt < LINK_STALL_MS)) return;
         if (now - this._lastStallProbeAt < LINK_STALL_PROBE_MS) return;
         this._lastStallProbeAt = now;
-        this.onLinkStall();
+        this.onLinkStall(decoder);
     }
 
     /** How a lost link has always ended: the banners, then quit() in 3 s. */
@@ -6255,7 +6263,10 @@ export class StreamView {
                 this.webrtc.send({ type: 'ping', seq, ts: performance.now() });
             }, 2000);
             if (this._stallWatch) clearInterval(this._stallWatch);
-            this._stallWatch = setInterval(() => this._checkLinkStall(), 250);
+            this._stallWatch = setInterval(
+                () => this._checkLinkStall(),
+                this._lightRecovery ? 750 : 250,
+            );
 
             // Held-input heartbeat (see _sendInputState). The first beat is
             // forced — even with nothing held — because it doubles as the
@@ -6597,12 +6608,21 @@ export class StreamView {
         // Reset adaptive jitter-buffer controller state for this session.
         this._jitterController.reset();
 
+        let polling = false;
         this._mediaStatsTimer = setInterval(async () => {
-            if (this._quitting) return;
+            if (polling || this._quitting || this._linkLossHandedOff) return;
             const peer = this.webrtc && this.webrtc.pc;
             if (!peer || typeof peer.getStats !== 'function') return;
+            polling = true;
             try {
                 const report = await peer.getStats();
+                if (
+                    this._quitting ||
+                    this._linkLossHandedOff ||
+                    this.webrtc?.pc !== peer ||
+                    !this._mediaStatsTimer
+                )
+                    return;
                 /** @type {RTCInboundRtpStreamStats|null} */
                 let inbound = null;
                 report.forEach((s) => {
@@ -6663,30 +6683,30 @@ export class StreamView {
                         this._mediaBitrateMbps = (dBytes * 8) / dt / 1e6;
                     }
                 }
-                // Decode-stall watchdog: video bytes keep arriving but nothing
-                // gets decoded — the decoder is waiting for a keyframe it will
-                // never be sent (reference break with no RTP loss, so neither
-                // NACK nor PLI ever fires). Re-request an IDR after 2 stalled
-                // ticks, then every tick until decode progresses (the backend
-                // throttles). A static screen stalls bytes AND frames together,
-                // so it never trips this.
-                if (typeof inbound.framesDecoded === 'number') {
-                    const bytesAdvanced = (inbound.bytesReceived || 0) > this._lastInboundBytes;
-                    const framesAdvanced = inbound.framesDecoded > this._lastInboundFrames;
-                    if (this._lastInboundStatsTime > 0 && bytesAdvanced && !framesAdvanced) {
-                        this._decodeStallTicks = (this._decodeStallTicks || 0) + 1;
-                        if (this._decodeStallTicks >= 2) {
-                            if (this._decodeStallTicks === 2) {
-                                console.warn(
-                                    '[StreamView] Video decode stalled (bytes flowing, ' +
-                                        'framesDecoded stuck) — requesting IDR',
-                                );
-                            }
-                            this.webrtc.send({ type: 'request_idr' });
-                        }
-                    } else if (framesAdvanced) {
-                        this._decodeStallTicks = 0;
+                // Only continuous incoming video without decode progress is
+                // evidence. An idle desktop, a reset counter and a suspended
+                // tab all break the run. Keep requesting keyframes first.
+                if (
+                    this._lastInboundStatsTime > 0 &&
+                    now - this._lastInboundStatsTime < 2500 &&
+                    document.visibilityState !== 'hidden' &&
+                    typeof inbound.framesDecoded === 'number' &&
+                    inbound.framesDecoded === this._lastInboundFrames &&
+                    inbound.bytesReceived > this._lastInboundBytes
+                ) {
+                    this._decodeStallTicks = (this._decodeStallTicks || 0) + 1;
+                    if (this._decodeStallTicks >= 2) {
+                        this.webrtc.send({ type: 'request_idr' });
                     }
+                    if (
+                        this._lightRecovery &&
+                        this._decodeStallTicks >= DECODE_STALL_TICKS &&
+                        !this.videoEl?.paused
+                    ) {
+                        this._checkLinkStall(now, true);
+                    }
+                } else {
+                    this._decodeStallTicks = 0;
                 }
 
                 this._lastInboundBytes = inbound.bytesReceived || 0;
@@ -6796,6 +6816,9 @@ export class StreamView {
                 this._lastDecodedForLatency = decFrames;
             } catch (e) {
                 // getStats can throw transiently during teardown — ignore
+                this._decodeStallTicks = 0;
+            } finally {
+                polling = false;
             }
         }, 1000);
     }

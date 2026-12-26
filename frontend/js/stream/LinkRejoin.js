@@ -51,6 +51,41 @@ export const REJOIN_BACKOFF_MS = [1000, 2000, 4000];
  */
 export const ICE_DISCONNECT_GRACE_MS = 4000;
 
+/** A conservative recovery policy only. Do not change the quality preset.
+ * @param {{deviceMemory?: number, hardwareConcurrency?: number}} nav
+ * @param {boolean} tv
+ */
+export function useLightRecovery(nav, tv) {
+    const { deviceMemory: gb, hardwareConcurrency: cores } = nav;
+    return (gb > 0 && gb <= 2) || (cores > 0 && cores <= 2) || (tv && (!cores || cores <= 4));
+}
+
+// One observation per second. A single late getStats or a suspended tab
+// must not turn into eight seconds of evidence against a decoder.
+export const DECODE_STALL_TICKS = 8;
+
+/** Let the browser wake a pending wait. A LAN can still work while the
+ * browser says it is offline, so always keep the regular timeout too.
+ * @param {number} ms
+ * @returns {Promise<void>}
+ */
+function waitForNetwork(ms) {
+    return new Promise((resolve) => {
+        const timer = setTimeout(wake, ms);
+        function visible() {
+            if (document.visibilityState === 'visible') wake();
+        }
+        function wake() {
+            clearTimeout(timer);
+            globalThis.removeEventListener?.('online', wake);
+            globalThis.document?.removeEventListener('visibilitychange', visible);
+            resolve();
+        }
+        globalThis.addEventListener?.('online', wake);
+        globalThis.document?.addEventListener('visibilitychange', visible);
+    });
+}
+
 /** What the host says of a stream that is worth waiting for. */
 const WAIT_STATES = new Set(['live', 'dropped', 'unknown']);
 /** What the host says of a stream this page takes back. */
@@ -88,6 +123,7 @@ export function recordRejoin(history, now) {
  * 'signed_in'...), for the caller to end it or hand it to the crash's way.
  *
  * @param {{
+ *   initialState?: string,
  *   ask: () => Promise<string>,
  *   cancelled: () => boolean,
  *   now?: () => number,
@@ -97,18 +133,26 @@ export function recordRejoin(history, now) {
  * @returns {Promise<string>}
  */
 export async function waitToRejoin({
+    initialState = 'unknown',
     ask,
     cancelled,
     now = () => Date.now(),
-    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    sleep = waitForNetwork,
     windowMs = REJOIN_WINDOW_MS,
 }) {
+    // A settled answer (or a decoder probe) is already sufficient. The
+    // server validates the stream id again when taking it back.
+    if (cancelled()) return 'cancelled';
+    if (REJOIN_STATES.has(initialState)) return 'rejoin';
+    if (initialState !== 'unknown') return initialState;
     const deadline = now() + windowMs;
     for (let attempt = 0; ; attempt++) {
+        if (cancelled()) return 'cancelled';
         const wait = REJOIN_BACKOFF_MS[Math.min(attempt, REJOIN_BACKOFF_MS.length - 1)];
         if (now() + wait > deadline) return 'timeout';
         await sleep(wait);
         if (cancelled()) return 'cancelled';
+        if (now() > deadline) return 'timeout';
         let state;
         try {
             state = await ask();
@@ -116,6 +160,7 @@ export async function waitToRejoin({
             state = 'unknown';
         }
         if (cancelled()) return 'cancelled';
+        if (now() > deadline) return 'timeout';
         if (REJOIN_STATES.has(state)) return 'rejoin';
         if (state !== 'unknown') return state;
     }
@@ -131,8 +176,10 @@ export class IceDisconnectGrace {
     /**
      * @param {(state: string) => void} onLost
      * @param {number} [graceMs]
+     * @param {() => string} [readState] current state if a busy event loop delayed a notification
      */
-    constructor(onLost, graceMs = ICE_DISCONNECT_GRACE_MS) {
+    constructor(onLost, graceMs = ICE_DISCONNECT_GRACE_MS, readState = undefined) {
+        this._readState = readState;
         this._onLost = onLost;
         this._graceMs = graceMs;
         /** @type {ReturnType<typeof setTimeout>|null} */
@@ -152,7 +199,10 @@ export class IceDisconnectGrace {
             // Checking again is not back yet: the grace runs on.
             this._timer = setTimeout(() => {
                 this._timer = null;
-                this._lose('disconnected');
+                const current = this._readState?.();
+                if (current === 'connected' || current === 'completed' || current === 'closed')
+                    return;
+                this._lose(current === 'failed' ? 'failed' : 'disconnected');
             }, this._graceMs);
         }
     }

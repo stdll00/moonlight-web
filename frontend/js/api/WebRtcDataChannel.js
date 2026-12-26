@@ -1020,12 +1020,16 @@ export class WebRtcDataChannel {
         // --- ICE state ---
         // Once the stream is up, a `disconnected` that comes back by itself
         // within its grace (a Wi-Fi roaming, a mobile handover) loses nothing.
-        this._iceGrace = new IceDisconnectGrace((lost) => {
-            if (this._stopping) return;
-            this._clearIceTimer();
-            this._clearWsCloseTimer();
-            this._onError('ICE ' + lost);
-        });
+        this._iceGrace = new IceDisconnectGrace(
+            (lost) => {
+                if (this._stopping) return;
+                this._clearIceTimer();
+                this._clearWsCloseTimer();
+                this._onError('ICE ' + lost);
+            },
+            undefined,
+            () => this.pc?.iceConnectionState,
+        );
         this.pc.oniceconnectionstatechange = () => {
             const state = this.pc.iceConnectionState;
             console.log('[WebRTC] ICE state:', state);

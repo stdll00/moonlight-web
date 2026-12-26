@@ -727,17 +727,26 @@ export class BackendClient {
     }
     static async _streamState(path) {
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const timer = controller
-            ? setTimeout(() => controller.abort(), STREAM_STATE_TIMEOUT_MS)
-            : 0;
-        try {
+        // Some TV browsers lack AbortController or ignore it while reading
+        // the body. A hung status request must not stop the recovery loop.
+        let timer;
+        const timeout = new Promise((resolve) => {
+            timer = setTimeout(() => {
+                resolve('unknown');
+                controller?.abort();
+            }, STREAM_STATE_TIMEOUT_MS);
+        });
+        const read = async () => {
             const resp = await fetch(path, {
                 cache: 'no-store',
-                signal: controller ? controller.signal : undefined,
+                signal: controller?.signal,
             });
             if (!resp.ok) return 'unknown';
             const body = await resp.json();
             return typeof body.state === 'string' ? body.state : 'unknown';
+        };
+        try {
+            return await Promise.race([read(), timeout]);
         } catch (_) {
             return 'unknown';
         } finally {
