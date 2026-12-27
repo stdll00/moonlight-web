@@ -153,6 +153,15 @@ FrameSize frameForDisplay(FrameSize display, FrameSize frame, FramePolicy policy
 /// Pure.
 int bitrateForFrame(int kbps, FrameSize asked, FrameSize shaped);
 
+/// A separate host mode may have changed the screen since the probe. Apply
+/// Auto once, after the platform knows which frame it can actually encode.
+inline void settleHostModeBitrate(SessionConfig& config, FrameSize frame)
+{
+    if (config.hasHostMode() && config.bitrateFollowsFrame)
+        config.bitrateKbps = bitrateForFrame(
+            config.bitrateKbps, {config.requestedWidth, config.requestedHeight}, frame);
+}
+
 /// The largest frame of whole @p block × @p block blocks that fits inside
 /// @p frame AND keeps its shape — what an encoder that cannot express a
 /// partial block has to be given.
@@ -201,15 +210,8 @@ bool fallBackFromMatch(SessionConfig& config);
 constexpr int kMadeDisplayMin = 480;
 constexpr int kMadeDisplayMax = 4096;
 
-/// "Match my screen" on the portal's virtual monitor (Linux). That display has
-/// no mode to change and no size of its own — the stream makes it
-/// (PortalCapture::setVirtualMonitor) — so the request is honoured by making
-/// it at the client's size: the display @p config names takes that size,
-/// pinned to [kMadeDisplayMin, kMadeDisplayMax] and made even, and the config
-/// stops asking for a mode change. select() then shapes nothing and the frame
-/// is the client's screen to the pixel. Returns false, changing nothing, for
-/// any other display or a config that did not ask — the caller falls back
-/// from the match as before.
+/// Size a Linux virtual desktop before selecting the frame. An explicit
+/// host mode takes precedence over the legacy match-to-frame request.
 bool sizeVirtualMonitorToClient(Capabilities& caps, SessionConfig& config);
 
 } // namespace mw::native

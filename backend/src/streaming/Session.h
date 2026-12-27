@@ -329,6 +329,13 @@ public:
     /// mw::native::SessionConfig::bitrateFollowsFrame. Other engines ignore it.
     void setBitrateFollowsFrame(bool on) { m_BitrateFollowsFrame = on; }
 
+    /// A desktop mode requested independently of the video size.
+    void setHostMode(int width, int height)
+    {
+        m_HostWidth = width;
+        m_HostHeight = height;
+    }
+
     /// The requested size is a box to fit (the display's shape inside it),
     /// and whether a native stream may then be larger than the display — the
     /// browser's "Same as your device" / "Custom" resolutions. See
@@ -734,6 +741,8 @@ private:
     bool m_FitRequestedBox = false;
     bool m_AllowUpscale = false;
     bool m_MatchClientDisplay = false;
+    int m_HostWidth = 0;
+    int m_HostHeight = 0;
     int m_FallbackWidth = 0;
     int m_FallbackHeight = 0;
     int m_MinFrameHeight = 0;

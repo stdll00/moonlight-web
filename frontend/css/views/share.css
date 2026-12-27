@@ -50,6 +50,9 @@
 /* ── Several devices on one stream (multi_session_enabled, issue #68) ───────
    The window on the host list that joins another device's stream, with the
    server's PIN when it asks for one, and what the server refused. */
+.ms-join-resolution {
+    margin-block: var(--space-2) var(--space-3);
+}
 .ms-join-actions {
     display: flex;
     flex-direction: column;

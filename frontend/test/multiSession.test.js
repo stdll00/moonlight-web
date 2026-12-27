@@ -211,6 +211,17 @@ describe('the join window', () => {
         expect(document.querySelector('.ms-join-overlay')).toBeNull();
     });
 
+    it('offers the original frame, Auto and allowed sizes on a native screen join', async () => {
+        open({ screenHeights: [720, 1080] });
+        const size = q('.ms-join-resolution');
+        expect([...size.options].map((o) => o.value)).toEqual(['', '0', '720', '1080']);
+        expect(size.value).toBe('');
+        size.value = '720';
+        joinBtn().click();
+        await flush();
+        expect(onJoin).toHaveBeenCalledWith('', 720);
+    });
+
     it('joins without a PIN where the server asks for none', async () => {
         open();
         expect(joinBtn().disabled).toBe(false);
@@ -294,6 +305,27 @@ describe('the join', () => {
             screen_id: 'screen-a',
             owner_proof: { nonce: 'N', sig: 'SIG' },
         });
+    });
+
+    it('keeps an explicit screen size on a reconnect, including Auto', async () => {
+        const post = vi.spyOn(BackendClient, 'post').mockResolvedValue({});
+        for (const screenHeight of [0, 720, 2160]) {
+            await BackendClient.playerJoin(
+                'seat',
+                'auto',
+                undefined,
+                1,
+                undefined,
+                false,
+                'retry',
+                { screenHeight },
+            );
+            expect(post).toHaveBeenLastCalledWith(
+                '/api/share/player/join',
+                expect.objectContaining({ screen_height: screenHeight, reconnect_of: 'retry' }),
+                expect.anything(),
+            );
+        }
     });
 
     it('sends no PIN and no app it was not given', async () => {

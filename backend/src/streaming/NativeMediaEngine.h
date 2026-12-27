@@ -139,6 +139,8 @@ public:
         /// Put the display in the requested mode for the session — see
         /// SessionConfig::matchClientDisplay.
         bool matchClientDisplay = false;
+        int hostWidth = 0;
+        int hostHeight = 0;
         /// The box fitted instead when that mode cannot be set — see
         /// SessionConfig::fallbackWidth.
         int fallbackWidth = 0;

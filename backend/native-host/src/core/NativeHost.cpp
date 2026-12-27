@@ -177,9 +177,9 @@ std::unique_ptr<Session> NativeHost::createSession(const SessionConfig& config,
     SessionConfig asked = config;
 #if !defined(_WIN32) && !defined(__APPLE__)
     if (sizeVirtualMonitorToClient(caps, asked))
-        log::info("[native] \"Match my screen\" on the virtual display — made at the client's "
-                  "size (" +
-                  std::to_string(asked.width) + "x" + std::to_string(asked.height) + " asked)");
+        log::info("[native] virtual desktop requested at " +
+                  std::to_string(asked.hasHostMode() ? asked.hostWidth : asked.width) + "x" +
+                  std::to_string(asked.hasHostMode() ? asked.hostHeight : asked.height));
     else if (fallBackFromMatch(asked))
         log::info("[native] this platform changes no display mode — \"Match my screen\" "
                   "streams as Auto");

@@ -317,6 +317,8 @@ void NativeMediaEngine::startCapture(const StartParams& params)
     config.fitRequestedBox = params.fitRequestedBox;
     config.allowUpscale = params.allowUpscale;
     config.matchClientDisplay = params.matchClientDisplay;
+    config.hostWidth = params.hostWidth;
+    config.hostHeight = params.hostHeight;
     config.fallbackWidth = params.fallbackWidth;
     config.fallbackHeight = params.fallbackHeight;
     config.minFrameHeight = params.minFrameHeight;

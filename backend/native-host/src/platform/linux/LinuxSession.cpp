@@ -842,6 +842,8 @@ public:
         // gamescope's screen found running is the size it was started at, for
         // the stream that started it: framed the same way.
         if ((m_OnMutter && !m_MadeMonitor) || (m_OnGamescope && !m_GamescopeStarted)) {
+            if (m_Config.requestedWidth > 0 && m_Config.requestedHeight > 0)
+                frame = {m_Config.requestedWidth, m_Config.requestedHeight};
             frame = frameForDisplay({m_Capture->width(), m_Capture->height()}, frame,
                                     policyOf(m_Config));
             if (frame.width != m_Config.width || frame.height != m_Config.height)
@@ -864,6 +866,7 @@ public:
                           ", its shape");
             frame = shaped;
         }
+        settleHostModeBitrate(m_Config, frame);
         if (!buildPipeline(frame.width, frame.height, error)) return false;
 
         // Input: keyboard and mouse through uinput, the gamepad beside them.
@@ -1332,7 +1335,7 @@ private:
             // from a monitor's: the consumer hands the matching token in, and
             // stores what comes back apart.
             if (m_Target.portalVirtual)
-                portal->setVirtualMonitor(m_Config.width, m_Config.height,
+                portal->setVirtualMonitor(desktopWidth(), desktopHeight(),
                                           m_Config.virtualRefreshHz > 0 ? m_Config.virtualRefreshHz
                                                                         : m_Config.fps);
             // KDE Plasma 6: its portal makes no virtual monitor, KWin does
@@ -1538,7 +1541,7 @@ private:
         capture::GamescopeSession session;
         std::unique_ptr<capture::PortalCapture> cast;
         for (;;) {
-            if (!capture::openGamescopeSession(app, m_Config.width, m_Config.height,
+            if (!capture::openGamescopeSession(app, desktopWidth(), desktopHeight(),
                                                m_Config.fps > 0 ? m_Config.fps : 60, session,
                                                error))
                 return false;
@@ -1656,6 +1659,16 @@ private:
         return false;
     }
 
+    // The virtual desktop can have more pixels than the encoded frame.
+    int desktopWidth() const
+    {
+        return m_Config.hasHostMode() ? m_Config.hostWidth : m_Config.width;
+    }
+    int desktopHeight() const
+    {
+        return m_Config.hasHostMode() ? m_Config.hostHeight : m_Config.height;
+    }
+
     /// One of Mutter's screen casts as the capture: a virtual monitor at the
     /// client's size and at the rate a display made for a stream is made at
     /// (240 Hz, as the portal's: chooseCadence keeps the stream's own) — or,
@@ -1666,7 +1679,7 @@ private:
     {
         auto cast = std::make_unique<capture::PortalCapture>();
         if (connector.empty())
-            cast->setVirtualMonitor(m_Config.width, m_Config.height,
+            cast->setVirtualMonitor(desktopWidth(), desktopHeight(),
                                     m_Config.virtualRefreshHz > 0 ? m_Config.virtualRefreshHz
                                                                   : m_Config.fps);
         cast->setMutter(connector, realMonitor);

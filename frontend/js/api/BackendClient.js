@@ -1080,7 +1080,7 @@ export class BackendClient {
      *  codec the backend picked; omitted, the backend picks.
      *  @param {boolean} [udpBlocked] this browser's STUN probe got no answer:
      *  the backend skips the UDP rungs for an internet guest.
-     *  @param {{screen?: string|null, tv?: boolean, degrade?: number, rejoinOf?: string}} [screen]
+     *  @param {{screen?: string|null, tv?: boolean, degrade?: number, rejoinOf?: string, screenHeight?: number}} [screen]
      *  for Auto: this screen's "WxH" in device pixels and whether it is a TV's
      *  (guestScreen); for a step of the guest's congestion ladder
      *  (stream/GuestLadder.js), the step its leg relaunches at, 0 to 8; and
@@ -1118,6 +1118,8 @@ export class BackendClient {
             body.rejoin_of = screen.rejoinOf;
         // A step of the ladder, on any rung: the backend works the picture out.
         if (screen && Number.isInteger(screen.degrade)) body.degrade = screen.degrade;
+        if (screen && Number.isInteger(screen.screenHeight))
+            body.screen_height = screen.screenHeight;
         if (mic === true) body.mic = true;
         // As launchApp's: a guest's browser decodes through a gap too, and a
         // native host then gives their stream the owner's refresh wave.

@@ -1454,6 +1454,7 @@ int runStreamWorker(QCoreApplication& app)
     session->setBitrateFollowsFrame(cfg["bitrateFollowsFrame"].toBool(false));
     // Absent (an older parent) → the height is kept, today's behaviour; no
     // floor either.
+    session->setHostMode(cfg["hostWidth"].toInt(), cfg["hostHeight"].toInt());
     session->setFrameFit(cfg["fitRequestedBox"].toBool(false), cfg["allowUpscale"].toBool(false),
                          cfg["matchClientDisplay"].toBool(false), cfg["fallbackWidth"].toInt(0),
                          cfg["fallbackHeight"].toInt(0), cfg["minFrameHeight"].toInt(0));

@@ -62,6 +62,27 @@ afterEach(() => {
 });
 
 describe('resolution on the live stream header', () => {
+    it('shows both native sizes and only changes the video when fitting a new client screen', () => {
+        const { sv, app, settings } = session();
+        app._lastStreamHost.backendType = 'native';
+        app._lastStreamApp.isMadeForStream = true;
+        sv._hostScreen = { display: { width: 3840, height: 2160 } };
+        Object.assign(settings, { host_width: 3840, host_height: 2160 });
+        sv._mountResolutionButton();
+        expect(sv._resolutionLabel.textContent).toBe('3840×2160 → 1920×1080');
+        sv._resolution = '1280×720';
+        expect(sv._resolutionLabel.textContent).toBe('3840×2160 → 1280×720');
+        sv.onResolutionChange('device');
+        expect(settings).toMatchObject({
+            host_width: 3840,
+            host_height: 2160,
+            stream_match_display: false,
+            stream_allow_upscale: false,
+            stream_height: 1000,
+            stream_aspect: '1600:1000',
+        });
+    });
+
     it('shows the actual size, keeps keys local and switches only this session', () => {
         const { sv, app, settings } = session();
         const saved = localStorage.getItem('mw-streaming-settings');

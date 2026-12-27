@@ -398,10 +398,12 @@ bool select(const Capabilities& caps, const SessionConfig& config, Selection& ou
     // out for the size asked (SessionConfig::bitrateFollowsFrame): a rate set
     // by hand stays the one set. Nor under "Match my screen": that session
     // puts its display in the client's mode and then streams the size asked
-    // (applyClientMode), at the rate set for it.
-    out.bitrateKbps = config.bitrateFollowsFrame && !config.matchClientDisplay
-                          ? bitrateForFrame(config.bitrateKbps, asked, shaped)
-                          : config.bitrateKbps;
+    // (applyClientMode), at the rate set for it. A separate desktop mode
+    // defers this work to settleHostModeBitrate after the mode change.
+    out.bitrateKbps =
+        config.bitrateFollowsFrame && !config.matchClientDisplay && !config.hasHostMode()
+            ? bitrateForFrame(config.bitrateKbps, asked, shaped)
+            : config.bitrateKbps;
     if (out.bitrateKbps != config.bitrateKbps) {
         log::info("[native] " + std::to_string(config.bitrateKbps) + " kbps set for " +
                   std::to_string(asked.width) + "x" + std::to_string(asked.height) +
@@ -439,7 +441,9 @@ bool fallBackFromMatch(SessionConfig& config)
 
 bool sizeVirtualMonitorToClient(Capabilities& caps, SessionConfig& config)
 {
-    if (!config.matchClientDisplay || config.width <= 0 || config.height <= 0) return false;
+    if (!config.hasHostMode() &&
+        (!config.matchClientDisplay || config.width <= 0 || config.height <= 0))
+        return false;
     DisplayInfo* made = nullptr;
     for (DisplayInfo& d : caps.displays)
         if (d.id == config.displayId && isMadeForStreamKey(d.key)) made = &d;
@@ -447,8 +451,13 @@ bool sizeVirtualMonitorToClient(Capabilities& caps, SessionConfig& config)
     const auto pin = [](int v) {
         return std::min(kMadeDisplayMax, std::max(kMadeDisplayMin, v)) & ~1;
     };
-    made->width = pin(config.width);
-    made->height = pin(config.height);
+    const bool independent = config.hasHostMode();
+    made->width = pin(independent ? config.hostWidth : config.width);
+    made->height = pin(independent ? config.hostHeight : config.height);
+    if (independent) {
+        config.hostWidth = made->width;
+        config.hostHeight = made->height;
+    }
     config.matchClientDisplay = false;
     return true;
 }

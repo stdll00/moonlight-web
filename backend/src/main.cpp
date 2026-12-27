@@ -5786,6 +5786,12 @@ int main(int argc, char* argv[])
             return v >= AppSettings::kCustomSizeMin && v <= AppSettings::kCustomSizeMax ? v & ~1
                                                                                         : 0;
         };
+        // Only an owner of a native stream may request a separate desktop mode.
+        // A missing pair keeps the original display policy (including old clients).
+        const bool hostMode = backendType == QStringLiteral("native") && !signInStream &&
+                              !reqMatchDisplay && boxSide("host_width") && boxSide("host_height");
+        const int hostWidth = hostMode ? boxSide("host_width") : 0;
+        const int hostHeight = hostMode ? boxSide("host_height") : 0;
         int reqFallbackW = reqMatchDisplay ? boxSide("stream_fallback_width") : 0;
         int reqFallbackH = reqMatchDisplay ? boxSide("stream_fallback_height") : 0;
 
@@ -6407,6 +6413,7 @@ int main(int argc, char* argv[])
             // The viewer's bitrate is "Auto": it follows a frame streamed
             // smaller than asked. One set by hand stays the one set.
             s->setBitrateFollowsFrame(reqBitrateAuto);
+            s->setHostMode(hostWidth, hostHeight);
             s->setFrameFit(reqFitBox, reqAllowUpscale, reqMatchDisplay, reqFallbackW, reqFallbackH,
                            reqMinFrameH);
             s->setClientKind(clientKind);
@@ -6586,6 +6593,8 @@ int main(int argc, char* argv[])
             cfg["fitRequestedBox"] = reqFitBox;
             cfg["allowUpscale"] = reqAllowUpscale;
             cfg["matchClientDisplay"] = reqMatchDisplay;
+            cfg["hostWidth"] = hostWidth;
+            cfg["hostHeight"] = hostHeight;
             cfg["fallbackWidth"] = reqFallbackW;
             cfg["fallbackHeight"] = reqFallbackH;
             cfg["minFrameHeight"] = reqMinFrameH;
@@ -7537,8 +7546,8 @@ int main(int argc, char* argv[])
             // stream passes 0 and takes the mode that is there.
             const VirtualDisplay::ModeSize vdSize =
                 VirtualDisplay::sizeForStream(reqWidth, reqHeight, reqMatchDisplay);
-            const int vdWidth = vdSize.width;
-            const int vdHeight = vdSize.height;
+            const int vdWidth = hostMode ? hostWidth : vdSize.width;
+            const int vdHeight = hostMode ? hostHeight : vdSize.height;
             // The other displays off while it runs: allowed by the admin, and
             // chosen in this browser's streaming settings ("others_off"). A
             // browser that never chose sends nothing and gets the PC's
@@ -9360,15 +9369,28 @@ int main(int argc, char* argv[])
                                                     ? NativeHostBackend::displayHeightForApp(appId)
                                                     : 0,
                                                 modeHeights);
+        // A selected screen has the actual stream shape, even when another
+        // owner on this PC last reported a different display.
+        if (!screenId.isEmpty()) aspectRatio = double(screenSize.width()) / screenSize.height();
         const int guestAutoHeight = mw::guestprofile::capToHost(
             mw::guestprofile::autoHeight(mw::guestprofile::parseScreen(joinBody), aspectRatio,
                                          mw::guestprofile::requestFromTv(joinBody)),
             hostScreenHeight);
-        if (!screenId.isEmpty()) {
-            // Keep the selected stream's pixels regardless of this viewer's
-            // viewport, settings, transport retries or congestion ladder.
+        // A bound native seat owns its encoder, never the desktop. An older
+        // client or an external host still takes the exact source frame.
+        const int joinedHeight =
+            !screenId.isEmpty() && host->backendType == NativeHostBackend::typeName()
+                ? mw::guestprofile::screenHeight(joinBody, guestAutoHeight)
+                : 0;
+        int joinedWidth = screenSize.width();
+        if (joinedHeight > 0) {
+            const auto limited = AppSettings::limitStreamSize(
+                appSettings.streamLimits(), qRound(joinedHeight * aspectRatio) & ~1, joinedHeight,
+                true, false, true, 0, 0);
+            joinedWidth = limited.width;
+            height = limited.height;
+        } else if (!screenId.isEmpty()) {
             height = screenSize.height();
-            aspectRatio = double(screenSize.width()) / height;
         } else if (height <= 0) {
             height = guestAutoHeight;
             qInfo() << "[Session] Player slot" << slot << "Auto:" << height << "lines";
@@ -9493,8 +9515,8 @@ int main(int argc, char* argv[])
         const QJsonObject guestLadder{
             {QStringLiteral("degrade"), onSharedFeed ? 0 : mw::guestprofile::readDegrade(joinBody)},
             {QStringLiteral("steps"), ladderSteps}};
-        const int width = screenId.isEmpty() ? (static_cast<int>(height * aspectRatio + 0.5) & ~1)
-                                             : screenSize.width();
+        const int width =
+            screenId.isEmpty() ? (static_cast<int>(height * aspectRatio + 0.5) & ~1) : joinedWidth;
         // As the owner's: its line in the connection history.
         ConnectionHistory::Entry historyLine;
         historyLine.address = AuthManager::cleanClientAddress(req.clientAddress);
@@ -9548,6 +9570,7 @@ int main(int argc, char* argv[])
         cfg["stunServer"] = stunServer;
         cfg["height"] = height;
         cfg["width"] = width;
+        cfg["fitRequestedBox"] = joinedHeight > 0;
         cfg["fps"] = 60;
         cfg["bitrateKbps"] = bitrateKbps;
         // A guest's rate is the server's estimate for its height, never a hand's.

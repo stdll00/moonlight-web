@@ -48,7 +48,8 @@ const DIGITS = 4;
  * @param {boolean} [o.pinRequired] the server asks whoever joins for its PIN
  * @param {boolean} [o.joinOffered] false: this caller cannot join (no session
  *   on this PC), so the window says so and offers no Join, no PIN
- * @param {(pin: string) => Promise<void>} o.onJoin  joins; throws what the server refused
+ * @param {number[]} [o.screenHeights] available for a native screen join
+ * @param {(pin: string, screenHeight?: number) => Promise<void>} o.onJoin  joins; throws what the server refused
  * @param {() => void} [o.onCancel]
  * @param {{text: string, lockoutSeconds: number}} [o.initial] a refusal to show at once
  * @returns {{ el: HTMLElement, close: () => void }}
@@ -131,6 +132,18 @@ export function showMultiSessionJoinDialog(o) {
     actions.append(cancelBtn);
 
     dialog.append(title, body);
+    const size = document.createElement('select');
+    if (offered && !starting && o.screenHeights) {
+        const label = document.createElement('label');
+        label.className = 'settings-label';
+        label.textContent = t('settings.resolution');
+        size.className = 'settings-select ms-join-resolution';
+        size.add(new Option(t('settings.sameStreamSize'), ''));
+        size.add(new Option(t('settings.resolutionAuto'), '0'));
+        for (const h of o.screenHeights) size.add(new Option(h + 'p', String(h)));
+        label.append(size);
+        dialog.append(label);
+    }
     if (askPin) dialog.append(form);
     dialog.append(msg, actions);
     overlay.append(dialog);
@@ -144,6 +157,7 @@ export function showMultiSessionJoinDialog(o) {
     const paint = () => {
         const shut = Date.now() < shutUntil;
         input.disabled = busy || shut;
+        size.disabled = busy;
         joinBtn.disabled = !ready();
     };
     const say = (text, isError) => {
@@ -201,7 +215,8 @@ export function showMultiSessionJoinDialog(o) {
         say('', false);
         paint();
         try {
-            await o.onJoin(pin);
+            if (size.value) await o.onJoin(pin, Number(size.value));
+            else await o.onJoin(pin);
             close();
         } catch (err) {
             busy = false;

@@ -428,6 +428,7 @@ public:
             m_Config.height = frame.height;
         }
 
+        settleHostModeBitrate(m_Config, {m_Config.width, m_Config.height});
         if (!openCapture(m_Config.width, m_Config.height, error)) {
             // A dark panel or a screen saver, said so (DisplayAway.h): what the
             // viewer reads instead of ScreenCaptureKit's timeout alone.
@@ -573,8 +574,11 @@ public:
     /// @returns true when the display's mode was changed for this session.
     bool applyClientMode()
     {
-        if (!m_Config.matchClientDisplay || !m_Config.fitRequestedBox) return false;
-        const int wantW = m_Config.requestedWidth, wantH = m_Config.requestedHeight;
+        const bool independent = m_Config.hasHostMode();
+        if (!independent && (!m_Config.matchClientDisplay || !m_Config.fitRequestedBox))
+            return false;
+        const int wantW = independent ? m_Config.hostWidth : m_Config.requestedWidth;
+        const int wantH = independent ? m_Config.hostHeight : m_Config.requestedHeight;
         if (wantW <= 0 || wantH <= 0) return false;
         if (m_Display.pixelWidth == wantW && m_Display.pixelHeight == wantH) return false;
 
@@ -627,7 +631,7 @@ public:
                 exact = true;
                 continue;
             }
-            if (exact || w > wantW || h > wantH) continue;
+            if (independent || exact || w > wantW || h > wantH) continue;
             const double aspect = static_cast<double>(w) / h;
             if (std::abs(aspect - wantAspect) / wantAspect > 0.005) continue;
             const long long area = static_cast<long long>(w) * h;

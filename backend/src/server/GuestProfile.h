@@ -73,6 +73,9 @@ int autoHeight(const std::optional<Screen>& screen, double hostRatio, bool tv);
 /// when it is a rung, else kDefaultHeight.
 int requestedRung(const QJsonObject& body);
 
+/// Explicit native screen joins only. Zero means keep the owner's frame.
+int screenHeight(const QJsonObject& body, int autoLines);
+
 /// Whether a join request says its screen is a TV's ("tv": true).
 bool requestFromTv(const QJsonObject& body);
 

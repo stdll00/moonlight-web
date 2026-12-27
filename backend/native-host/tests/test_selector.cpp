@@ -762,6 +762,32 @@ void run_selector_tests()
         autoAsked.width = 2560;
         CHECK(!sizeVirtualMonitorToClient(made, autoAsked));
         CHECK_EQ(made.displays.back().width, kMadeDisplayMax);
+
+        SessionConfig desktop;
+        desktop.displayId = 7;
+        desktop.clientCodecs = {Codec::H264};
+        desktop.hostWidth = 3840;
+        desktop.hostHeight = 2160;
+        for (int lines : {720, 1080, 1440, 2160}) {
+            desktop.width = lines * 16 / 9;
+            desktop.height = lines;
+            CHECK(sizeVirtualMonitorToClient(made, desktop));
+            CHECK(select(made, desktop, vs, verr));
+            CHECK_EQ(made.displays.back().width, 3840);
+            CHECK_EQ(made.displays.back().height, 2160);
+            CHECK_EQ(vs.width, desktop.width);
+            CHECK_EQ(vs.height, desktop.height);
+        }
+
+        desktop.requestedWidth = 3840;
+        desktop.requestedHeight = 2160;
+        desktop.bitrateKbps = 40000;
+        desktop.bitrateFollowsFrame = false;
+        settleHostModeBitrate(desktop, {1920, 1080});
+        CHECK_EQ(desktop.bitrateKbps, 40000);
+        desktop.bitrateFollowsFrame = true;
+        settleHostModeBitrate(desktop, {1920, 1080});
+        CHECK_EQ(desktop.bitrateKbps, 10000);
     }
 
     SECTION("Selector — default display");

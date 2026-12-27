@@ -157,6 +157,8 @@ import {
     FIXED_HEIGHTS,
     readResolutionChoice,
     resolveStreamSize,
+    hostModeSize,
+    videoFrame,
     fitPixelBudget,
     autoMaxHeightFor,
     streamFootprint,
@@ -394,7 +396,7 @@ const isStartCancelled = (err) => err?.message === START_CANCELLED && err.startC
  * @typedef {object} GuestLeg
  * @property {string} token the seat's invitation token
  * @property {GuestLadder} ladder the congestion ladder, across the relaunches
- * @property {{host: object, app: object|null, settings: object, screen?: object}|null} joined
+ * @property {{host: object, app: object|null, settings: object, screen?: object, screenHeight?: number}|null} joined
  *           the joined device's host, app and own streaming settings
  * @property {boolean} [live] a joined device's stream reached the screen once
  * @property {() => any} info what the host said of the invitation (player/info)
@@ -866,9 +868,14 @@ export const MoonlightApp = {
             // What Auto is worked out from on the host (issue #67), the
             // ladder's step when this is one, and the stream taken back
             // after a cut.
-            rejoin.ladder
-                ? { screen, tv, degrade: rejoin.degrade }
-                : { screen, tv, rejoinOf: rejoin.rejoinOf },
+            {
+                screen,
+                tv,
+                ...(rejoin.ladder ? { degrade: rejoin.degrade } : { rejoinOf: rejoin.rejoinOf }),
+                ...(leg.joined?.screenHeight !== undefined
+                    ? { screenHeight: leg.joined.screenHeight }
+                    : {}),
+            },
             mic,
         );
         // Asked and not taken (a level that only watches, the host's no…):
@@ -2949,6 +2956,7 @@ export const MoonlightApp = {
             this._degradeLevel = 0;
             this._degradeOverrides = {};
             this._sessionResolution = null;
+            this._sessionHostMode = undefined;
             this._lastDegradeTime = 0;
             this._enhancementAutoForced = false;
             // Automatic quality-upgrade state (see _maybeUpgradeQuality).
@@ -3378,6 +3386,12 @@ export const MoonlightApp = {
         if (!codecOverride || !this._autoCeiling) this._startAutoCeiling(host, streamingSettings);
         else this._autoCeiling.reopen();
         const choice = readResolutionChoice(streamingSettings);
+        const virtual = nativeHost && app?.isMadeForStream === true;
+        // Keep the resolved desktop through codec fallbacks and quality changes.
+        const desktop =
+            nativeHost && this._sessionHostMode === undefined
+                ? hostModeSize(streamingSettings.host_resolution)
+                : this._sessionHostMode;
         const sizeAt = (autoMaxHeight) =>
             resolveStreamSize(
                 {
@@ -3391,11 +3405,8 @@ export const MoonlightApp = {
                     touch: IS_HANDHELD,
                     // A TV's Auto stops at 720 lines: latency first.
                     tv: IS_TV,
-                    // "MoonlightWeb Virtual Display" or an app in gamescope: the
-                    // screen is made for this stream, so every choice names an
-                    // exact size instead of a box to fit into (see
-                    // util/StreamResolution.js).
-                    virtualDisplay: app?.isMadeForStream === true,
+                    // Size a new virtual desktop from this initial choice once.
+                    virtualDisplay: virtual && !desktop,
                     autoMaxHeight,
                     // The presets' rules: Performance's ceiling follows where
                     // the host sees this browser, Balanced works at the host's
@@ -3420,13 +3431,17 @@ export const MoonlightApp = {
         const budgeted = this._applyPixelBudget(streamingSettings, size, choice.mode, fpsAuto);
         const bounded = this._capToDecoder(budgeted, decodeLimit);
         if (this._autoCeiling) this._autoCeiling.weigh(askAt, isAutoMode(choice.mode) || fpsAuto);
-        this._applyResolvedSize(streamingSettings, bounded);
+        if (nativeHost) {
+            this._sessionHostMode = desktop || (virtual ? hostModeSize('keep', bounded) : null);
+            streamingSettings.host_width = this._sessionHostMode?.width || 0;
+            streamingSettings.host_height = this._sessionHostMode?.height || 0;
+        }
+        this._applyResolvedSize(streamingSettings, videoFrame(bounded, nativeHost));
         if (IS_TV) this._warnTvOverAsk(streamingSettings, isAutoMode(choice.mode) && fpsAuto);
         // A gamescope session keeps the size it was started at (a new size
         // would only find it again, framed): turning the phone relaunches
         // nothing there.
         this._sizeFollowsScreen = size.followsScreen && app?.isGamescope !== true;
-        this._sizeOnVirtualDisplay = app?.isMadeForStream === true;
         // The ladder's session-only rung and bitrate outrank the choice: a
         // relaunch through here (a codec fallback under congestion) keeps
         // what the ladder brought the stream down to.
@@ -3849,7 +3864,11 @@ export const MoonlightApp = {
             pinRequired: !plainHttpTv && BackendClient.multiSessionPinRequired === true,
             // The server's word: no session on this PC, no Join it would take.
             joinOffered: !(info && info.join_offered === false),
-            onJoin: async (pin) => {
+            screenHeights:
+                info?.screen && host.backendType === 'native'
+                    ? FIXED_HEIGHTS.filter((h) => rungAllowed(h))
+                    : undefined,
+            onJoin: async (pin, screenHeight) => {
                 // This click is the last gesture before the stream, as the
                 // owner's launch click: the sound and the fullscreen are
                 // taken now, before anything is awaited.
@@ -3874,7 +3893,7 @@ export const MoonlightApp = {
                 }
                 // Not awaited: the dialog goes, and the stream opens on this
                 // page as the owner's does.
-                this._openJoinedStream(host, theirs || null, token, info?.screen);
+                this._openJoinedStream(host, theirs || null, token, info?.screen, screenHeight);
             },
             onCancel: () => {
                 if (this.hostListView) {
@@ -3894,7 +3913,7 @@ export const MoonlightApp = {
      * @param {object|null} app their app, when this list knows it
      * @param {string} token
      */
-    async _openJoinedStream(host, app, token, screen = undefined) {
+    async _openJoinedStream(host, app, token, screen = undefined, screenHeight = undefined) {
         const hostName = host.displayName || host.name || '';
         if (app && !screen) Toast.info(t('launch.launching', { name: app.name }));
         /** @type {GuestLeg|null} */
@@ -3920,7 +3939,7 @@ export const MoonlightApp = {
             leg = {
                 token,
                 ladder: new GuestLadder(),
-                joined: { host, app, settings, screen },
+                joined: { host, app, settings, screen, screenHeight },
                 info: () => info || {},
                 onJoin: (args, transportIndex, c, rejoin) =>
                     this._runGuestLeg(
@@ -4872,7 +4891,7 @@ export const MoonlightApp = {
         this._resizeStream(device);
     },
 
-    /** Owner's header choice. A joined screen always keeps the owner's size. */
+    /** Owner's header choice. Joined devices select their own size before joining. */
     _changeStreamResolution(sv, value) {
         if (
             !sv ||
@@ -4948,7 +4967,6 @@ export const MoonlightApp = {
                     device,
                     touch: IS_HANDHELD,
                     tv: IS_TV,
-                    virtualDisplay: this._sizeOnVirtualDisplay === true,
                     autoMaxHeight,
                     lan: this._viewerOnLan === true,
                     hostAspect: host.backendType === 'native' ? loadHostAspect(host.uuid) : null,
@@ -5003,7 +5021,7 @@ export const MoonlightApp = {
                 this._autoCeilingAsk(sizeAt, settings, askedFps, choice.mode, fpsAuto, decodeLimit),
                 isAutoMode(choice.mode) || fpsAuto,
             );
-        this._applyResolvedSize(settings, bounded);
+        this._applyResolvedSize(settings, videoFrame(bounded, host.backendType === 'native'));
         if (manual && IS_TV) this._warnTvOverAsk(settings, isAutoMode(choice.mode) && fpsAuto);
         this._qualityRelaunch(this._transportIndex || 0);
     },

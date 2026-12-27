@@ -449,6 +449,7 @@ public:
                       std::to_string(m_Config.width) + "x" + std::to_string(m_Config.height) +
                       " -> " + std::to_string(frame.width) + "x" + std::to_string(frame.height));
         }
+        settleHostModeBitrate(m_Config, frame);
         if (!buildPipeline(frame.width, frame.height, error)) return false;
 
         m_Info = SessionInfo{};
@@ -1058,8 +1059,11 @@ private:
     /// @returns true when the display's mode was changed for this session.
     bool applyClientMode(const DisplayInfo& display)
     {
-        if (!m_Config.matchClientDisplay || !m_Config.fitRequestedBox) return false;
-        const int wantW = m_Config.requestedWidth, wantH = m_Config.requestedHeight;
+        const bool independent = m_Config.hasHostMode();
+        if (!independent && (!m_Config.matchClientDisplay || !m_Config.fitRequestedBox))
+            return false;
+        const int wantW = independent ? m_Config.hostWidth : m_Config.requestedWidth;
+        const int wantH = independent ? m_Config.hostHeight : m_Config.requestedHeight;
         if (wantW <= 0 || wantH <= 0 || display.osName.empty()) return false;
 
         std::wstring name(display.osName.begin(), display.osName.end()); // ASCII, "\\.\DISPLAYn"
@@ -1097,7 +1101,7 @@ private:
                 exact = true;
                 continue;
             }
-            if (exact || w > wantW || h > wantH) continue;
+            if (independent || exact || w > wantW || h > wantH) continue;
             const double aspect = static_cast<double>(w) / h;
             if (std::abs(aspect - wantAspect) / wantAspect > 0.005) continue;
             const long long area = static_cast<long long>(w) * h;

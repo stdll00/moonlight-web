@@ -773,6 +773,8 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
         nativeParams.fitRequestedBox = m_FitRequestedBox;
         nativeParams.allowUpscale = m_AllowUpscale;
         nativeParams.matchClientDisplay = m_MatchClientDisplay;
+        nativeParams.hostWidth = m_HostWidth;
+        nativeParams.hostHeight = m_HostHeight;
         nativeParams.fallbackWidth = m_FallbackWidth;
         nativeParams.fallbackHeight = m_FallbackHeight;
         nativeParams.minFrameHeight = m_MinFrameHeight;

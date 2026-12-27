@@ -90,6 +90,10 @@ The browser decodes with **WebCodecs + WebGPU/canvas** and plays audio through i
 
 ### Stream settings
 
+**Use a 4K desktop with a smaller stream.** Under **Settings → Video**, choose **4K** for **Host resolution** and **1080p** for **Streamed Resolution**. The native host scales the picture before encoding. The monitor button in the stream header shows the desktop and received video sizes, for example **3840×2160 → 1920×1080**. Changing the video size there can briefly reconnect the stream.
+
+Host resolution defaults to **Keep current resolution**. A new virtual desktop starts at the initial stream size unless you select a host mode. Windows and macOS try the requested physical display mode at launch and keep the existing mode if unavailable. Linux keeps physical displays unchanged. Sunshine and Apollo manage their own display modes.
+
 **Presets, as in a game.** At the top of **Settings → Video**: **Performance** (latency first: at most 1080p on your local network, 768p over the Internet, no video enhancement), **Balanced** (video enhancement upscales a stream a little smaller than your screen, never below 1080p nor above the host's screen) and **Quality** (your screen's size and the host's, with video enhancement). Each one is read again at every launch, at home and away; changing the resolution, the frame rate, the bitrate or the enhancement by hand makes it **Custom**.
 
 From the in‑app overlay: **bitrate** (1–150 Mbps or auto), **resolution** (720p–2160p),\
@@ -187,7 +191,7 @@ Sunshine and Apollo must support simultaneous streams of the same app. If the ho
 
 ### Join the current screen (fork)
 
-Start a game on the TV, then open the same server over HTTPS in a paired browser on your Mac. Choose **Join current screen** at the start of the app grid, check the app and resolution, and enter the join PIN if prompted. The Mac sends keyboard input and shows the received resolution in the lower left. Joining uses the existing stream size and never launches the game. Leaving on the Mac keeps the TV connected.
+Start a game on the TV, then open the same server over HTTPS in a paired browser on your Mac. Choose **Join current screen** at the start of the app grid, check the app and resolution, and enter the join PIN if prompted. The Mac sends keyboard input and shows the received resolution in the lower left. On a native host you can keep the original stream size, select Auto or choose a resolution for the joining device. This leaves the desktop and the TV's stream unchanged. Joining never launches the game. Leaving on the Mac keeps the TV connected.
 
 This requires both `multi_session_enabled` and `allow_multiple_devices` (on by default) and a native host or a GameStream host that supports simultaneous streams. The extra stream uses encoder capacity and bandwidth. Sign-in screens, booths and independent Wolf or MultiSeat sessions are excluded.
 

@@ -41,13 +41,10 @@
  *                moving to another monitor. On every other host, which cannot
  *                say its display's size: 1080p (720p on a TV), the width from
  *                the Auto ratio (measured from Sunshine's bars).
- *   - `device` — "Match my screen": this screen's size, pixel for pixel. The
- *                native host is asked to put its display in that mode for the
- *                session; when its driver lists no such mode the request falls
- *                back to Auto (`fallback`), which is what the host then gets.
- *                Sunshine and Apollo get the explicit size with GameStream's
- *                optimal-settings flag, which lets them switch the host display
- *                to it. The stream follows this screen's changes.
+ *   - `device` — fit the video to this screen. videoFrame() clears the
+ *                legacy mode-switch flags on a native host. The desktop
+ *                mode is chosen once at launch by hostModeSize(). External
+ *                hosts keep their own display switching policy.
  *   - `custom` — a width and a height typed in, each within
  *                [CUSTOM_SIZE_MIN, CUSTOM_SIZE_MAX]: the native host fits its
  *                display's shape inside the box, never upscaled.
@@ -78,9 +75,9 @@
  *
  * ── "MoonlightWeb Virtual Display" ─────────────────────────────────────────
  *
- * A display that exists only for this stream is not something to fit into: it
- * is made to measure, so on that one card every choice names an exact size and
- * the display is created at it (`virtualDisplay` in the context). "Match my
+ * Under "Keep current resolution", a new virtual display is initialized
+ * from the first stream size. Further changes fit this desktop just like a
+ * physical one. For the initial mode ("virtualDisplay" true), "Match my
  * screen" means this screen pixel for pixel, a fullscreen with no bars
  * anywhere; Auto means the same screen under Auto's own ceiling, so a 4K panel
  * gets a 1440p display rather than a 4K one nobody looks at. Custom is the
@@ -145,6 +142,28 @@ export const HOST_FALLBACK_HEIGHT = 1080;
 
 /** The rungs of `fixed` — also the congestion ladder's steps. */
 export const FIXED_HEIGHTS = [720, 1080, 1440, 2160];
+
+export const HOST_MODES = ['keep', '2160', '1440', '1080', 'device'];
+
+/** Resolve once per launch. A new virtual screen has no previous mode, so
+ * it starts at the initial video's size unless the user chose a mode. */
+export function hostModeSize(mode, initial = null, device = devicePixelSize()) {
+    if (mode === 'device' && device) return fitModeBounds(device.width, device.height);
+    if (HOST_MODES.includes(mode) && Number(mode) > 0)
+        return { width: (Number(mode) * 16) / 9, height: Number(mode) };
+    if (!initial) return null;
+    const [w, h] = (initial.aspect || '16:9').split(':').map(Number);
+    const height = initial.height || 1080;
+    return fitModeBounds((height * w) / h, height);
+}
+
+/** Native launch requests carry the host mode separately. The device box
+ * only limits the encoded video, including on subsequent quality changes. */
+export function videoFrame(size, nativeHost) {
+    return nativeHost && size.matchDisplay
+        ? { ...size, matchDisplay: false, allowUpscale: false, fallback: null }
+        : size;
+}
 
 /** The tallest box Auto ever asks for. A choice made FOR the viewer stops at
  *  1440 lines: above that the gain is a detail seen by leaning in, and the

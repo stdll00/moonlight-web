@@ -97,6 +97,16 @@ int requestedRung(const QJsonObject& body)
     return kDefaultHeight;
 }
 
+int screenHeight(const QJsonObject& body, int autoLines)
+{
+    const int height = body.value(QStringLiteral("screen_height")).toInt(-1);
+    if (height == 0) return autoLines;
+    if (height == 2160) return height;
+    for (int rung : kRungs)
+        if (height == rung) return height;
+    return 0;
+}
+
 bool requestFromTv(const QJsonObject& body)
 {
     return body.value(QStringLiteral("tv")).toBool(false);

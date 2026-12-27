@@ -122,6 +122,7 @@ import {
     CUSTOM_SIZE_MAX,
     CUSTOM_SIZE_MIN,
     FIXED_HEIGHTS,
+    HOST_MODES,
     TV_AUTO_MAX_HEIGHT,
     autoBox,
     bitrateReference,
@@ -360,6 +361,7 @@ export class SettingsView {
         // down to this screen), 'device' (this screen), 'custom' (the pair
         // below) or 'fixed' (the rung in _streamHeight) — see
         // util/StreamResolution.js.
+        this._hostResolution = 'keep';
         this._streamResolution = 'auto';
         this._customWidth = 1920;
         this._customHeight = 1080;
@@ -842,6 +844,9 @@ export class SettingsView {
         this._bitrateAuto = data.stream_bitrate_auto !== false;
         this._streamHeight = data.stream_height || 1080;
         const choice = readResolutionChoice(data);
+        this._hostResolution = HOST_MODES.includes(data.host_resolution)
+            ? data.host_resolution
+            : 'keep';
         this._streamResolution = choice.mode;
         this._customWidth = choice.customWidth;
         this._customHeight = choice.customHeight;
@@ -1236,6 +1241,7 @@ export class SettingsView {
             stream_bitrate: this._streamBitrateMbps * 1000,
             stream_bitrate_auto: this._bitrateAuto,
             stream_height: this._streamHeight,
+            host_resolution: this._hostResolution,
             stream_resolution: this._streamResolution,
             stream_custom_width: this._customWidth,
             stream_custom_height: this._customHeight,
@@ -1321,6 +1327,7 @@ export class SettingsView {
             if (shared.video_codec === CODEC_PYROWAVE) delete shared.video_codec;
             // Nor is turning the host's screens off: each browser chooses it.
             delete shared.others_off;
+            delete shared.host_resolution;
             // Nor is hiding the header: it stays on this browser.
             delete shared.hide_header;
             try {
@@ -1940,6 +1947,7 @@ export class SettingsView {
         this._gamingMode = false;
         this._showPerformanceStats = false;
         this._streamHeight = 1080;
+        this._hostResolution = 'keep';
         this._streamResolution = 'auto';
         this._customWidth = 1920;
         this._customHeight = 1080;
@@ -2715,6 +2723,24 @@ export class SettingsView {
                 <div class="settings-section">
                     <h3 class="settings-section-title">${t('settings.video')}</h3>
                     ${this._presetRowHtml()}
+
+                    <div class="settings-field">
+                        <label class="settings-label" for="settings-host-resolution">${t('settings.hostResolution')}</label>
+                        <span class="setting-desc">${this.esc(t('settings.hostResolutionDesc'))}</span>
+                        <select id="settings-host-resolution" class="settings-select">
+                            ${HOST_MODES.map((mode) => {
+                                const label =
+                                    mode === 'keep'
+                                        ? t('settings.hostKeep')
+                                        : mode === 'device'
+                                          ? t('settings.resolutionDevice')
+                                          : mode === '2160'
+                                            ? '4K (3840×2160)'
+                                            : mode + 'p';
+                                return `<option value="${mode}"${mode === this._hostResolution ? ' selected' : ''}>${this.esc(label)}</option>`;
+                            }).join('')}
+                        </select>
+                    </div>
 
                     <div class="settings-field">
                         <label class="settings-label" for="settings-stream-height">
@@ -3501,6 +3527,12 @@ export class SettingsView {
                 this._choosePreset(/** @type {HTMLElement} */ (btn).dataset.preset),
             );
         }
+
+        const hostSelect = this.container.querySelector('#settings-host-resolution');
+        hostSelect?.addEventListener('change', () => {
+            this._hostResolution = hostSelect.value;
+            this._autoSave();
+        });
 
         // Resolution / FPS / HDR changes recompute the recommended bitrate
         // from the 1080p60 SDR reference before saving.

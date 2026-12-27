@@ -324,6 +324,13 @@ struct SessionConfig
     /// back when the session ends. Read only with fitRequestedBox.
     bool matchClientDisplay = false;
 
+    /// Optional desktop mode, independent of the requested encoder frame.
+    /// A zero pair leaves a physical display alone. The older matchClientDisplay
+    /// path still fits the client's own frame when no mode was supplied.
+    int hostWidth = 0;
+    int hostHeight = 0;
+    bool hasHostMode() const { return hostWidth > 0 && hostHeight > 0; }
+
     /// The size as the client asked it, before the Selector shaped `width` ×
     /// `height` to the display: what matchClientDisplay looks a display mode
     /// up for. Set by the engine on the resolved config a platform session

@@ -8946,6 +8946,7 @@ export class StreamView {
             }
             if (this._hostScreen && msg.displayWidth > 0 && msg.displayHeight > 0)
                 this._hostScreen.display = { width: msg.displayWidth, height: msg.displayHeight };
+            this._updateResolutionLabel();
             if (this.onHostDisplayFormat) this.onHostDisplayFormat(msg);
             return;
         }
@@ -14526,9 +14527,16 @@ export class StreamView {
     set _resolution(size) {
         if (size === this._frameResolution) return;
         this._frameResolution = size;
-        if (this._resolutionLabel) this._resolutionLabel.textContent = size;
+        this._updateResolutionLabel();
         if (size && this._screenSizeBadge && this._screenSizeBadge.textContent !== size)
             this._screenSizeBadge.textContent = size;
+    }
+
+    _updateResolutionLabel() {
+        if (!this._resolutionLabel) return;
+        const d = this._hostScreen?.display;
+        const size = this._resolution || '';
+        this._resolutionLabel.textContent = d && size ? `${d.width}×${d.height} → ${size}` : size;
     }
 
     _mountResolutionButton() {
@@ -14550,7 +14558,7 @@ export class StreamView {
             <path d="M9 12v3M5 15h8"/>
         </svg>`;
         this._resolutionLabel = document.createElement('span');
-        this._resolutionLabel.textContent = this._resolution || '';
+        this._updateResolutionLabel();
         btn.appendChild(this._resolutionLabel);
         btn.addEventListener('click', () => this._openStreamPanel('resolution'));
         this._sendKeysBtn.before(btn);
@@ -14652,14 +14660,20 @@ export class StreamView {
         panel.classList.add('stream-resolution-panel');
         const note = document.createElement('p');
         actions.before(note);
+        const current = document.createElement('strong');
+        const d = this._hostScreen?.display;
+        current.textContent =
+            (d ? t('settings.hostResolution') + ' ' + d.width + '×' + d.height + ' → ' : '') +
+            t('stream.statResolution') +
+            ' ' +
+            this._resolutionStat();
+        note.before(current);
+
         if (this._fedLeg || this.hasActiveShare() || this.hasJoinedViewers()) {
             note.textContent = t('stream.resolutionShared');
             return;
         }
         note.textContent = t('stream.resolutionSession');
-        const current = document.createElement('strong');
-        current.textContent = t('stream.statResolution') + ' ' + this._resolutionStat();
-        note.before(current);
 
         const grid = document.createElement('div');
         grid.className = 'stream-resolution-grid';

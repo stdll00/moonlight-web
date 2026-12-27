@@ -52,6 +52,22 @@ describe('SettingsView resolution', () => {
         view = new SettingsView(document.getElementById('settings'), () => {});
     });
 
+    it('stores the host mode separately and keeps it through a stream size change', async () => {
+        view.render();
+        view.bindEvents();
+        const host = view.container.querySelector('#settings-host-resolution');
+        expect(host.value).toBe('keep');
+        host.value = '2160';
+        host.dispatchEvent(new Event('change'));
+        await pick('720');
+        expect(stored()).toMatchObject({
+            host_resolution: '2160',
+            stream_resolution: 'fixed',
+            stream_height: 720,
+        });
+        expect(view.container.querySelector('#settings-host-resolution').value).toBe('2160');
+    });
+
     it('offers Auto, this screen and custom, then the rungs largest first', () => {
         view.render();
         const values = [...select().options].map((o) => o.value);

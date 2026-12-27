@@ -33,6 +33,8 @@ import {
     presetBox,
     readResolutionChoice,
     resolveStreamSize,
+    hostModeSize,
+    videoFrame,
     streamFootprint,
     tvOverAsk,
 } from '../js/util/StreamResolution.js';
@@ -967,5 +969,32 @@ describe('nearlySameStreamSize', () => {
         expect(nearlySameStreamSize({ height: 720 }, { height: 720 })).toBe(true);
         expect(nearlySameStreamSize({ height: 720, aspect: '16:9' }, { height: 720 })).toBe(false);
         expect(nearlySameStreamSize(null, { height: 720 })).toBe(false);
+    });
+});
+
+describe('native desktop and encoded frame', () => {
+    const device = { width: 1920, height: 1200 };
+    const initial = { height: 720, aspect: '16:9' };
+
+    it('keeps physical displays and initializes virtual ones once', () => {
+        expect(hostModeSize('keep')).toBeNull();
+        expect(hostModeSize('keep', initial)).toEqual({ width: 1280, height: 720 });
+        expect(hostModeSize('2160', initial)).toEqual({ width: 3840, height: 2160 });
+        expect(hostModeSize('1440')).toEqual({ width: 2560, height: 1440 });
+        expect(hostModeSize('device', null, device)).toEqual(device);
+        expect(hostModeSize('bad')).toBeNull();
+    });
+
+    it('uses the device size as a video box without changing a native desktop', () => {
+        const size = resolveStreamSize({ mode: 'device' }, { nativeHost: true, device });
+        expect(videoFrame(size, true)).toMatchObject({
+            height: 1200,
+            aspect: '1920:1200',
+            fitBox: true,
+            matchDisplay: false,
+            allowUpscale: false,
+            fallback: null,
+        });
+        expect(videoFrame(size, false)).toBe(size);
     });
 });

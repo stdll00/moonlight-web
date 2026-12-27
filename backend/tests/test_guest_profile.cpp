@@ -95,6 +95,12 @@ void run_guest_profile_tests()
     CHECK_EQ(requestedRung(QJsonObject{{"height", "1440"}}), kDefaultHeight);
     CHECK_EQ(requestedRung(QJsonObject{{"auto", "yes"}}), kDefaultHeight);
     CHECK_EQ(requestedRung(QJsonObject{}), kDefaultHeight);
+    CHECK_EQ(screenHeight(QJsonObject{}, 720), 0);
+    CHECK_EQ(screenHeight(QJsonObject{{"screen_height", 0}}, 720), 720);
+    CHECK_EQ(screenHeight(QJsonObject{{"screen_height", 1080}}, 720), 1080);
+    CHECK_EQ(screenHeight(QJsonObject{{"screen_height", 2160}}, 720), 2160);
+    CHECK_EQ(screenHeight(QJsonObject{{"screen_height", 8192}}, 720), 0);
+    CHECK_EQ(screenHeight(QJsonObject{{"screen_height", "720"}}, 720), 0);
 
     SECTION("GuestProfile — only a screen the page could measure is read");
     CHECK(parseScreen(QJsonObject{{"screen", "1920x1080"}}).has_value());
