@@ -199,20 +199,6 @@ body.streaming-active::after {
     margin-inline-end: 8px;
 }
 
-.stream-help-fs-btn {
-    display: none;
-    position: absolute;
-    top: max(8px, env(safe-area-inset-top));
-    right: max(8px, env(safe-area-inset-right));
-    z-index: 10001;
-    margin: 0;
-}
-
-:fullscreen .stream-overlay:not(.stream-fs-bar) > .stream-help-fs-btn,
-.stream-css-fs:not(.stream-fs-bar) > .stream-help-fs-btn {
-    display: inline-flex;
-}
-
 .stream-panel-box {
     width: min(540px, 100%);
     max-height: min(90vh, 100%);

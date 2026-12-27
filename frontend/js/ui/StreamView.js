@@ -2711,9 +2711,6 @@ export class StreamView {
                     }),
                 )}</button>
             </div>
-            <button type="button" class="btn btn-secondary stream-help-btn stream-help-fs-btn"
-                    aria-haspopup="dialog" aria-label="${escapeHtml(t('stream.controlsHelp'))}"
-                    title="${escapeHtml(t('stream.controlsHelp'))}">?</button>
             <div class="stream-canvas-area">
                 <canvas id="stream-canvas" class="stream-canvas"></canvas>
                 <video id="stream-video" class="stream-video" autoplay muted playsinline poster="${BLANK_POSTER}"></video>
@@ -2904,9 +2901,9 @@ export class StreamView {
         }
         this._sendKeysBtn = /** @type {HTMLButtonElement} */ (el.querySelector('.stream-keys-btn'));
         this._sendKeysBtn.addEventListener('click', () => this._openStreamPanel('keys'));
-        for (const btn of el.querySelectorAll('.stream-help-btn')) {
-            btn.addEventListener('click', () => this._openStreamPanel());
-        }
+        el.querySelector('.stream-help-btn').addEventListener('click', () =>
+            this._openStreamPanel(),
+        );
 
         // ── Share menu (owner only) ────────────────────────────────────────
         // Not mounted here: the Share button — like the keyboard and Wolf
