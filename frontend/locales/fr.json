@@ -1427,7 +1427,7 @@
         "deleteLink": "Supprimer ce lien",
         "seatsTaken": "{{taken}} places invités prises sur {{total}}",
         "seatsFull": "Les {{total}} places invités sont prises : arrête ou supprime un lien pour en libérer une.",
-        "slotTaken": "Quelqu'un vient de prendre cette ligne. Ajoute un autre lien pour partager."
+        "slotTaken": "Cette place a changé sur un autre appareil. Vérifiez la liste mise à jour avant de réessayer."
     },
     "multiSession": {
         "otherDeviceWatching": "1 autre appareil regarde ce PC",

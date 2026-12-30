@@ -1422,7 +1422,12 @@
         "startTarget": "Paylaşılan: {{app}}",
         "noApps": "Bu ana bilgisayarda henüz paylaşılacak uygulama yok.",
         "unavailable": "Oturum paylaşımı bu sunucuda kullanılamıyor.",
-        "openFailed": "Bu davet açılamadı."
+        "openFailed": "Bu davet açılamadı.",
+        "addLink": "Başka bir paylaşım bağlantısı ekle",
+        "deleteLink": "Bu bağlantıyı sil",
+        "seatsTaken": "{{total}} misafir yerinden {{taken}} tanesi kullanımda",
+        "seatsFull": "Tüm misafir yerleri ({{total}}) kullanımda. Yer açmak için bir bağlantıyı durdurun veya silin.",
+        "slotTaken": "Bu yer başka bir cihazda değiştirildi. Güncel listeyi kontrol edin."
     },
     "multiSession": {
         "otherDeviceWatching": "Bu bilgisayarı 1 başka cihaz izliyor",

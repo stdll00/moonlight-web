@@ -957,24 +957,28 @@ export class BackendClient {
      * @param {number} slot
      * @param {number} ttlSecs
      * @param {string|null} [pin] the stream PIN, when the server asks it to share
+     * @param {string} [opening] invitation displayed when the lifetime was selected
      */
-    static async shareTtl(slot, ttlSecs, pin) {
-        return this.post(`/api/share/slots/${slot}/ttl`, withPin({ ttl_secs: ttlSecs }, pin));
+    static async shareTtl(slot, ttlSecs, pin, opening) {
+        return this.post(
+            `/api/share/slots/${slot}/ttl`,
+            withPin({ ttl_secs: ttlSecs, opening }, pin),
+        );
     }
     /** Label a player row. An empty name restores the default "Player N". */
-    static async shareRename(slot, name) {
-        return this.post(`/api/share/slots/${slot}/name`, { name });
+    static async shareRename(slot, name, opening) {
+        return this.post(`/api/share/slots/${slot}/name`, { name, opening });
     }
     /** Revoke a share: link, PIN and any live stream on that slot. */
-    static async shareDeactivate(slot) {
-        return this.post(`/api/share/slots/${slot}/deactivate`);
+    static async shareDeactivate(slot, opening) {
+        return this.post(`/api/share/slots/${slot}/deactivate`, { opening });
     }
     /**
      * Delete a share: what STOP does, and the row forgets its name, rights and
      * lifetime, so the next link made on it starts from the defaults.
      */
-    static async shareDelete(slot) {
-        return this.post(`/api/share/slots/${slot}/deactivate`, { forget: true });
+    static async shareDelete(slot, opening) {
+        return this.post(`/api/share/slots/${slot}/deactivate`, { forget: true, opening });
     }
 
     // Several devices on one stream (multi_session_enabled, issue #68): a join

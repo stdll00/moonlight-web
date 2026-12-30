@@ -146,7 +146,7 @@ describe('ShareBoard', () => {
             await vi.waitFor(() =>
                 expect(BackendClient.sharePermissions).toHaveBeenCalledWith(
                     2,
-                    { gamepad: false, keyboardMouse: true, hid: false },
+                    { gamepad: false, keyboardMouse: true, hid: false, opening: '' },
                     PIN,
                 ),
             );
@@ -278,6 +278,7 @@ describe('ShareBoard', () => {
         await Promise.resolve();
 
         expect(BackendClient.sharePermissions).toHaveBeenCalledWith(2, {
+            opening: '',
             gamepad: false,
             keyboardMouse: true,
             hid: false,
@@ -299,6 +300,7 @@ describe('ShareBoard', () => {
         hid.dispatchEvent(new Event('change'));
         await vi.waitFor(() =>
             expect(BackendClient.sharePermissions).toHaveBeenLastCalledWith(2, {
+                opening: '',
                 gamepad: true,
                 keyboardMouse: false,
                 hid: true,
@@ -312,6 +314,7 @@ describe('ShareBoard', () => {
         expect(hid.disabled).toBe(true);
         await vi.waitFor(() =>
             expect(BackendClient.sharePermissions).toHaveBeenLastCalledWith(2, {
+                opening: '',
                 gamepad: false,
                 keyboardMouse: false,
                 hid: false,
@@ -345,6 +348,7 @@ describe('ShareBoard', () => {
         // server that had never been told, and the tick came back off.
         await vi.waitFor(() =>
             expect(BackendClient.sharePermissions).toHaveBeenCalledWith(2, {
+                opening: '',
                 gamepad: true,
                 keyboardMouse: false,
                 hid: false,
@@ -417,7 +421,9 @@ describe('ShareBoard', () => {
 
         // Closing is what commits it.
         board.close();
-        await vi.waitFor(() => expect(BackendClient.shareTtl).toHaveBeenCalledWith(2, 8 * 3600));
+        await vi.waitFor(() =>
+            expect(BackendClient.shareTtl).toHaveBeenCalledWith(2, 8 * 3600, board._pin, ''),
+        );
         board = null;
     });
 
@@ -610,6 +616,41 @@ describe('ShareBoard', () => {
         });
     });
 
+    it.each(['shareDeactivate', 'shareDelete'])(
+        'binds %s to the displayed invitation even during a poll',
+        async (method) => {
+            const live = slot(2, { state: 'shared', opening: 'first' });
+            await openBoard([live, slot(3)]);
+            board.slots = [{ ...live, opening: 'second' }, slot(3)];
+            BackendClient[method].mockRejectedValueOnce(
+                Object.assign(new Error('conflict'), { responseBody: { error: 'slot_taken' } }),
+            );
+            BackendClient.getShareStatus.mockResolvedValue(status(board.slots));
+            rowFor(2)
+                .querySelector(method === 'shareDelete' ? '.share-delete-btn' : '.share-toggle-btn')
+                .click();
+            await vi.waitFor(() => expect(BackendClient[method]).toHaveBeenCalledWith(2, 'first'));
+            await vi.waitFor(() => expect(board.board.textContent).toContain('sharing.slotTaken'));
+            expect(rowFor(2).dataset.state).toBe('shared');
+        },
+    );
+
+    it('does not send a pending lifetime to a replacement invitation', async () => {
+        const live = slot(2, { state: 'shared', opening: 'first', ttl_secs: 3600 });
+        await openBoard([live, slot(3)]);
+        const slider = document.querySelector('.share-ttl-slider');
+        slider.value = '2';
+        slider.dispatchEvent(new Event('input'));
+        expect(board._chosenTtl(live)).toBe(28800);
+        BackendClient.getShareStatus.mockResolvedValue(
+            status([{ ...live, opening: 'new' }, slot(3)]),
+        );
+        await board.refresh();
+        expect(board._chosenTtl(board.slots[0])).toBe(3600);
+        await board._flushTtl();
+        expect(BackendClient.shareTtl).not.toHaveBeenCalled();
+    });
+
     it('lets a link go once its row was opened again elsewhere', async () => {
         const live = (opening) => slot(2, { state: 'shared', opening, devices: [] });
         BackendClient.shareCredentials.mockResolvedValue({
@@ -681,7 +722,7 @@ describe('ShareBoard', () => {
     it('stops a row through the backend, not just in the view', async () => {
         await openBoard([slot(2, { state: 'binded' }), slot(3), slot(4)]);
         rowFor(2).querySelector('.share-toggle-btn').click();
-        await vi.waitFor(() => expect(BackendClient.shareDeactivate).toHaveBeenCalledWith(2));
+        await vi.waitFor(() => expect(BackendClient.shareDeactivate).toHaveBeenCalledWith(2, ''));
     });
 
     it('shows every row’s half at all times, greyed until it is started', async () => {
@@ -1047,7 +1088,9 @@ describe('ShareBoard', () => {
                 status([slot(2, { state: 'shared' }), slot(3), slot(4)]),
             );
             rowFor(3).querySelector('.share-toggle-btn').click();
-            await vi.waitFor(() => expect(BackendClient.shareDeactivate).toHaveBeenCalledWith(3));
+            await vi.waitFor(() =>
+                expect(BackendClient.shareDeactivate).toHaveBeenCalledWith(3, ''),
+            );
             await vi.waitFor(() => expect(rowFor(3)?.dataset.state).toBe('off'));
             expect(listed()).toEqual([2, 3]);
             expect(BackendClient.shareDelete).not.toHaveBeenCalled();
@@ -1063,7 +1106,7 @@ describe('ShareBoard', () => {
                 status([slot(2, { state: 'shared' }), slot(3), slot(4)]),
             );
             rowFor(3).querySelector('.share-delete-btn').click();
-            await vi.waitFor(() => expect(BackendClient.shareDelete).toHaveBeenCalledWith(3));
+            await vi.waitFor(() => expect(BackendClient.shareDelete).toHaveBeenCalledWith(3, ''));
             await vi.waitFor(() => expect(listed()).toEqual([2]));
             expect(BackendClient.shareDeactivate).not.toHaveBeenCalled();
         });
@@ -1072,7 +1115,7 @@ describe('ShareBoard', () => {
             await openBoard([slot(2, { state: 'shared', name: 'Row A' }), slot(3), slot(4)]);
             BackendClient.getShareStatus.mockResolvedValue(status([slot(2), slot(3), slot(4)]));
             rowFor(2).querySelector('.share-delete-btn').click();
-            await vi.waitFor(() => expect(BackendClient.shareDelete).toHaveBeenCalledWith(2));
+            await vi.waitFor(() => expect(BackendClient.shareDelete).toHaveBeenCalledWith(2, ''));
             await vi.waitFor(() => expect(rowFor(2)?.dataset.state).toBe('off'));
             expect(listed()).toEqual([2]);
             expect(rowFor(2).querySelector('.share-delete-btn')).toBeNull();

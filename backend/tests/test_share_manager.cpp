@@ -1087,6 +1087,8 @@ void test_a_start_never_takes_a_live_link()
     ShareManager* mgr = freshManager();
     const QJsonValue none;
 
+    CHECK(mgr->matchesOpening(kSlot, QString()));
+    CHECK(!mgr->matchesOpening(kSlot, QStringLiteral("expired")));
     // A free row: nothing in the way.
     CHECK(mgr->startRefusal(kSlot, none).isEmpty());
 
@@ -1095,6 +1097,12 @@ void test_a_start_never_takes_a_live_link()
     CHECK(mgr->activate(kSlot, kHost, kApp, kTtl, first, pin, st));
     const QString opening = mgr->opening(kSlot);
     CHECK(!opening.isEmpty());
+
+    // A board that saw an idle row may not delete or edit a new invitation.
+    CHECK(!mgr->matchesOpening(kSlot, QString()));
+    CHECK(!mgr->matchesOpening(kSlot, QJsonValue(1)));
+    CHECK(mgr->matchesOpening(kSlot, QJsonValue(QJsonValue::Undefined)));
+    CHECK(mgr->matchesOpening(kSlot, opening));
 
     // A second board that saw the row free: refused, the first link intact.
     CHECK_EQ(mgr->startRefusal(kSlot, none), QStringLiteral("slot_taken"));
@@ -1109,6 +1117,10 @@ void test_a_start_never_takes_a_live_link()
     QString second;
     CHECK(mgr->activate(kSlot, kHost, kApp, kTtl, second, pin, st));
     CHECK(!mgr->tokenIsLive(first));
+    CHECK(mgr->tokenIsLive(second));
+    // Stop, delete and edits from the old board cannot affect the replacement.
+    CHECK(!mgr->matchesOpening(kSlot, opening));
+    CHECK(mgr->matchesOpening(kSlot, mgr->opening(kSlot)));
     CHECK(mgr->tokenIsLive(second));
     // The old opening names nothing any more.
     CHECK_EQ(mgr->startRefusal(kSlot, QJsonValue(opening)), QStringLiteral("slot_taken"));

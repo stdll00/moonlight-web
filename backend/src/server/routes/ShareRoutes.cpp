@@ -45,6 +45,13 @@ namespace {
 /// only opens this player's own slot.
 const char* const kPlayerCookie = ShareManager::kPlayerCookie;
 
+// Check immediately before writing, including before a worker is stopped.
+std::optional<HttpResponse> staleRow(ShareManager& share, int slot, const QJsonObject& body)
+{
+    if (share.matchesOpening(slot, body.value(QStringLiteral("opening")))) return std::nullopt;
+    return HttpResponse::json(QJsonObject{{"error", "slot_taken"}}, 409);
+}
+
 QString stateName(ShareManager::State s)
 {
     switch (s) {
@@ -582,6 +589,7 @@ void registerShareRoutes(HttpServer& server, ShareManager& share, const ShareRou
             if (auto refused = ownerRefusal(req, body, QStringLiteral("permissions"), slot))
                 return *refused;
             if (auto refused = pinRefusal(req, body, share.hostForSlot(slot))) return *refused;
+            if (auto refused = staleRow(share, slot, body)) return *refused;
             ShareManager::Permissions perms = ShareManager::Permissions::fromJson(body);
             // Accepted whatever the row's state: shared, streaming, or not yet
             // started (where it records what START will be minted with).
@@ -601,6 +609,7 @@ void registerShareRoutes(HttpServer& server, ShareManager& share, const ShareRou
 
         const QJsonObject body = QJsonDocument::fromJson(req.body).object();
         if (auto refused = pinRefusal(req, body, share.hostForSlot(slot))) return *refused;
+        if (auto refused = staleRow(share, slot, body)) return *refused;
         const qint64 ttl = static_cast<qint64>(body.value(QStringLiteral("ttl_secs")).toDouble(-1));
         if (!share.setTtl(slot, ttl)) return HttpResponse::error(400, "Unsupported lifetime");
         return HttpResponse::json(slotJson(share.status().at(slot - ShareManager::kFirstSlot)));
@@ -615,6 +624,7 @@ void registerShareRoutes(HttpServer& server, ShareManager& share, const ShareRou
         if (auto refused = levelRefusal(req, share.hostForSlot(slot))) return *refused;
 
         const QJsonObject body = QJsonDocument::fromJson(req.body).object();
+        if (auto refused = staleRow(share, slot, body)) return *refused;
         if (!share.setName(slot, body.value(QStringLiteral("name")).toString()))
             return HttpResponse::error(400, "Could not rename this slot");
         return HttpResponse::json(slotJson(share.status().at(slot - ShareManager::kFirstSlot)));
@@ -627,6 +637,9 @@ void registerShareRoutes(HttpServer& server, ShareManager& share, const ShareRou
                      if (slot < 0) return HttpResponse::error(404, "Unknown player slot");
                      if (auto refused = joinedRefusal(slot)) return *refused;
                      if (auto refused = levelRefusal(req, share.hostForSlot(slot))) return *refused;
+
+                     const auto body = QJsonDocument::fromJson(req.body).object();
+                     if (auto refused = staleRow(share, slot, body)) return *refused;
 
                      // Kill the worker first, then the credentials: the player
                      // must not be able to rejoin between the two.

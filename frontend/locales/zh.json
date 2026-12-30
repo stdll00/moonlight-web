@@ -1422,7 +1422,12 @@
         "startTarget": "共享内容：{{app}}",
         "noApps": "此主机暂无可共享的应用。",
         "unavailable": "此服务器不支持会话共享。",
-        "openFailed": "无法开启此邀请。"
+        "openFailed": "无法开启此邀请。",
+        "addLink": "添加共享链接",
+        "deleteLink": "删除此链接",
+        "seatsTaken": "已用访客席位 {{taken}} / {{total}}",
+        "seatsFull": "全部 {{total}} 个访客席位均已占用。请停用或删除一个链接以腾出席位。",
+        "slotTaken": "此席位已在其他设备上更改。请查看更新后的列表。"
     },
     "multiSession": {
         "otherDeviceWatching": "还有 1 台其他设备正在观看此电脑",

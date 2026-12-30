@@ -199,7 +199,7 @@ For mouse input, open the header with the handle at the top and click the keyboa
 
 ## Session sharing
 
-The **sharing board** invites up to four people into your session, each with their own stream, resolution and bitrate. Open it from the **Share** button of a running stream, or from a host's ⋯ menu before anything is streaming (the first guest's PIN then starts the app).
+The **sharing board** has seven guest seats. Each invitation or joined device uses one seat. Guests can have their own stream, resolution and bitrate. Open it from the **Share** button of a running stream, or from a host's ⋯ menu before anything is streaming (the first guest's PIN then starts the app).
 
 ![The sharing board — who is invited, and what they may do](docs/screenshots/share.png)
 

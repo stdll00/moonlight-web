@@ -360,6 +360,10 @@ public:
     /// opening they belong to.
     QString opening(int slot);
 
+    /// A board edit must still refer to the row the user saw. Older clients
+    /// omit the field. An empty string explicitly names a row without a link.
+    bool matchesOpening(int slot, const QJsonValue& expected);
+
     /// Whether @p slot carries a live link that @p opening does not name: a
     /// link someone else opened, which a new START must never replace. False
     /// on a slot with nothing live.

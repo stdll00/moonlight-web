@@ -123,7 +123,7 @@ export class ShareBoard {
         /**
          * Lifetimes the owner has dragged to but not committed. They land on
          * the backend at START or when the board closes, never mid-drag.
-         * @type {Map<number, number>}
+         * @type {Map<number, {secs: number, opening: string}>}
          */
         this._pendingTtl = new Map();
         /**
@@ -331,19 +331,19 @@ export class ShareBoard {
      */
     async _flushTtl(only) {
         // Read now: closing drops it before these writes are sent.
-        const pin = this._pinArg();
+        const pin = this._pin;
         const pending = [...this._pendingTtl.entries()].filter(
             ([slot]) => only === undefined || slot === only,
         );
-        for (const [slot, secs] of pending) {
+        for (const [slot, { secs, opening }] of pending) {
             this._pendingTtl.delete(slot);
             const row = this.slots.find((s) => s.slot === slot);
             // An idle row's lifetime rides along with START instead: sending it
             // first would be a second write saying the same thing.
-            if (!row || row.state === 'off') continue;
+            if (!row || row.state === 'off' || (row.opening || '') !== opening) continue;
             if (Number(row.ttl_secs) === secs) continue;
             try {
-                await this._write(() => BackendClient.shareTtl(slot, secs, ...pin));
+                await this._write(() => BackendClient.shareTtl(slot, secs, pin, opening));
             } catch (err) {
                 if (this._lockedOut(err)) return;
                 console.warn('[ShareBoard] ttl refused:', err);
@@ -380,7 +380,7 @@ export class ShareBoard {
         // devices, between two polls): the pair we hold is then a dead one.
         for (const s of this.slots) {
             const held = this._secrets.get(s.slot);
-            if (held && s.opening && held.opening && held.opening !== s.opening) {
+            if (s.joined || (held && held.opening !== s.opening)) {
                 this._secrets.delete(s.slot);
             }
         }
@@ -406,6 +406,7 @@ export class ShareBoard {
     _signature() {
         return JSON.stringify([
             this.appId,
+            this._error,
             this._remoteReachable,
             this._linkAddress,
             this._linkAddressMissing,
@@ -415,6 +416,7 @@ export class ShareBoard {
                 this._added.has(s.slot),
                 s.slot,
                 s.state,
+                s.opening,
                 s.joined === true,
                 s.name,
                 s.permissions?.gamepad,
@@ -483,6 +485,11 @@ export class ShareBoard {
         this._writes++;
         try {
             return await fn();
+        } catch (err) {
+            const code = err?.responseBody?.error;
+            if (code === 'slot_taken' || code === 'joined_seat')
+                this._error = t('sharing.slotTaken');
+            throw err;
         } finally {
             this._writes--;
         }
@@ -1003,8 +1010,9 @@ export class ShareBoard {
      * not touched it.
      */
     _chosenTtl(row) {
-        return this._pendingTtl.has(row.slot)
-            ? this._pendingTtl.get(row.slot)
+        const pending = this._pendingTtl.get(row.slot);
+        return pending && pending.opening === (row.opening || '')
+            ? pending.secs
             : Number(row.ttl_secs ?? 0);
     }
 
@@ -1126,7 +1134,9 @@ export class ShareBoard {
         if (!el) return;
 
         const nameInput = /** @type {HTMLInputElement} */ (el.querySelector('.share-name-input'));
-        this._wireNameInput(nameInput, (value) => BackendClient.shareRename(slot, value));
+        this._wireNameInput(nameInput, (value) =>
+            BackendClient.shareRename(slot, value, row.opening || ''),
+        );
 
         const gamepad = /** @type {HTMLInputElement} */ (el.querySelector('.share-perm-gamepad'));
         const km = /** @type {HTMLInputElement} */ (el.querySelector('.share-perm-km'));
@@ -1166,7 +1176,11 @@ export class ShareBoard {
             // poll repaint the tick away a second after the click.
             try {
                 await this._write(() =>
-                    BackendClient.sharePermissions(slot, perms, ...this._pinArg()),
+                    BackendClient.sharePermissions(
+                        slot,
+                        { ...perms, opening: row.opening || '' },
+                        ...this._pinArg(),
+                    ),
                 );
             } catch (err) {
                 if (this._lockedOut(err)) return;
@@ -1180,10 +1194,10 @@ export class ShareBoard {
 
         el.querySelector('.share-toggle-btn').addEventListener('click', () => {
             if (row.state === 'off') this._openRow(slot);
-            else this._closeRow(slot);
+            else this._closeRow(slot, row.opening || '');
         });
         el.querySelector('.share-delete-btn')?.addEventListener('click', () =>
-            this._deleteRow(slot),
+            this._deleteRow(slot, row.opening || ''),
         );
 
         this._wireDetail(row);
@@ -1254,7 +1268,7 @@ export class ShareBoard {
             const preview = () => {
                 const index = Number(slider.value);
                 const secs = TTL_CHOICES[index];
-                this._pendingTtl.set(row.slot, secs);
+                this._pendingTtl.set(row.slot, { secs, opening: row.opening || '' });
                 detail.querySelectorAll('.share-ttl-tick').forEach((tick, i) => {
                     tick.classList.toggle('is-on', TTL_CHOICES[i] === secs);
                 });
@@ -1275,7 +1289,7 @@ export class ShareBoard {
                 // Minting is destructive by design: the backend revokes the old
                 // activation (link, PIN, bound device and any live stream on it)
                 // before handing back a new pair.
-                await this._openRow(row.slot, true);
+                await this._openRow(row.slot, row.opening);
             });
         }
     }
@@ -1287,7 +1301,10 @@ export class ShareBoard {
             const creds = await BackendClient.shareCredentials(slot, ...this._pinArg());
             // Dropped meanwhile (the board closed, a PIN refused): not kept.
             if (this._pinRequired && !this._pin) return;
-            this._secrets.set(slot, creds);
+            const row = this.slots.find((s) => s.slot === slot);
+            if (!row || row.joined || row.state === 'off') return;
+            if (creds.opening && row.opening && creds.opening !== row.opening) return;
+            this._secrets.set(slot, { ...creds, opening: row.opening });
         } catch (err) {
             if (this._lockedOut(err)) return;
             // Falls through to the "cannot show them again" copy. An owner who
@@ -1302,7 +1319,7 @@ export class ShareBoard {
      * names the opening it replaces; the server never ends a live link that a
      * START does not name, so two boards cannot take the same row.
      */
-    async _openRow(slot, regenerate = false) {
+    async _openRow(slot, opening = undefined) {
         this._busySlots.add(slot);
         this._paint();
         try {
@@ -1316,10 +1333,7 @@ export class ShareBoard {
             // invitation binds to this device's stream of it.
             if (this.ctx.hostUuid) target.host_uuid = this.ctx.hostUuid;
             if (!this.ctx.streaming) target.app_id = this.appId;
-            if (regenerate) {
-                const opening = this._secrets.get(slot)?.opening || local?.opening;
-                if (opening) target.opening = opening;
-            }
+            if (opening) target.opening = opening;
             const data = await this._write(() =>
                 BackendClient.shareActivate(slot, target, ...this._pinArg()),
             );
@@ -1356,13 +1370,14 @@ export class ShareBoard {
     }
 
     /** STOP: revoke the link, the PIN, the bound device and any live stream. */
-    async _closeRow(slot) {
+    async _closeRow(slot, opening) {
         this._busySlots.add(slot);
         this._paint();
         // A stopped row stays listed, ready to start again as it was set.
         this._added.add(slot);
         try {
-            await this._write(() => BackendClient.shareDeactivate(slot));
+            await this._write(() => BackendClient.shareDeactivate(slot, opening));
+            this._error = '';
             this._secrets.delete(slot);
         } catch (err) {
             console.warn('[ShareBoard] stop failed:', err);
@@ -1377,13 +1392,14 @@ export class ShareBoard {
      * lifetime. It then leaves the list, unless it is the first row, which is
      * always there and simply starts again from the defaults.
      */
-    async _deleteRow(slot) {
+    async _deleteRow(slot, opening) {
         this._added.delete(slot);
         this._pendingTtl.delete(slot);
         this._busySlots.add(slot);
         this._paint();
         try {
-            await this._write(() => BackendClient.shareDelete(slot));
+            await this._write(() => BackendClient.shareDelete(slot, opening));
+            this._error = '';
             this._secrets.delete(slot);
             const local = this.slots.find((s) => s.slot === slot);
             if (local) {

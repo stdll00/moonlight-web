@@ -672,6 +672,11 @@ QString ShareManager::opening(int slot)
     return openingOf(s->activation.id);
 }
 
+bool ShareManager::matchesOpening(int slot, const QJsonValue& expected)
+{
+    return expected.isUndefined() || (expected.isString() && expected.toString() == opening(slot));
+}
+
 bool ShareManager::heldByAnother(int slot, const QString& opening)
 {
     pruneExpired();

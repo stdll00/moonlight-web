@@ -1422,7 +1422,12 @@
         "startTarget": "Teilt: {{app}}",
         "noApps": "Dieser Host hat noch keine Apps zum Teilen.",
         "unavailable": "Das Teilen von Sitzungen ist auf diesem Server nicht verfügbar.",
-        "openFailed": "Diese Einladung konnte nicht geöffnet werden."
+        "openFailed": "Diese Einladung konnte nicht geöffnet werden.",
+        "addLink": "Weiteren Freigabelink hinzufügen",
+        "deleteLink": "Diesen Link löschen",
+        "seatsTaken": "{{taken}} von {{total}} Gastplätzen belegt",
+        "seatsFull": "Alle {{total}} Gastplätze sind belegt. Beende oder lösche einen Link, um einen Platz freizugeben.",
+        "slotTaken": "Dieser Platz wurde inzwischen geändert. Bitte prüfe die aktualisierte Liste."
     },
     "multiSession": {
         "otherDeviceWatching": "1 weiteres Gerät schaut diesen PC an",

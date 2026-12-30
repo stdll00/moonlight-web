@@ -1422,7 +1422,12 @@
         "startTarget": "共有対象: {{app}}",
         "noApps": "このホストには共有できるアプリがまだありません。",
         "unavailable": "このサーバーではセッション共有を利用できません。",
-        "openFailed": "この招待を開けませんでした。"
+        "openFailed": "この招待を開けませんでした。",
+        "addLink": "共有リンクを追加",
+        "deleteLink": "このリンクを削除",
+        "seatsTaken": "ゲスト枠の使用状況 {{taken}} / {{total}}",
+        "seatsFull": "ゲスト枠はすべて使用中です（全{{total}}枠）。リンクを停止または削除すると空きができます。",
+        "slotTaken": "この枠は別の端末で変更されました。最新の一覧を確認してください。"
     },
     "multiSession": {
         "otherDeviceWatching": "他の 1 台のデバイスがこの PC を見ています",

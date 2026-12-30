@@ -1427,7 +1427,7 @@
         "deleteLink": "Delete this link",
         "seatsTaken": "{{taken}} of {{total}} guest seats in use",
         "seatsFull": "All {{total}} guest seats are in use: stop or delete a link to free one.",
-        "slotTaken": "Someone else took this row just now. Add another link to share."
+        "slotTaken": "This seat changed on another device. Check the updated list before trying again."
     },
     "multiSession": {
         "otherDeviceWatching": "1 other device is watching this PC",

@@ -507,6 +507,12 @@ const POST_ROUTES = [
         { name: 'Bob' },
     ],
     [
+        'shareDelete',
+        () => BackendClient.shareDelete(2, 'first'),
+        '/api/share/slots/2/deactivate',
+        { forget: true, opening: 'first' },
+    ],
+    [
         'shareDeactivate',
         () => BackendClient.shareDeactivate(1),
         '/api/share/slots/1/deactivate',

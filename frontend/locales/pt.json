@@ -1422,7 +1422,12 @@
         "startTarget": "Compartilha: {{app}}",
         "noApps": "Este host ainda não tem apps para compartilhar.",
         "unavailable": "O compartilhamento de sessão não está disponível neste servidor.",
-        "openFailed": "Não foi possível abrir este convite."
+        "openFailed": "Não foi possível abrir este convite.",
+        "addLink": "Adicionar outro link de compartilhamento",
+        "deleteLink": "Excluir este link",
+        "seatsTaken": "{{taken}} de {{total}} vagas de convidados em uso",
+        "seatsFull": "Todas as {{total}} vagas de convidados estão em uso. Pare ou exclua um link para liberar uma vaga.",
+        "slotTaken": "Esta vaga foi alterada. Confira a lista atualizada."
     },
     "multiSession": {
         "otherDeviceWatching": "1 outro dispositivo está assistindo a este PC",
