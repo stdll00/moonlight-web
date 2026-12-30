@@ -102,6 +102,30 @@ void run_guest_profile_tests()
     CHECK_EQ(screenHeight(QJsonObject{{"screen_height", 8192}}, 720), 0);
     CHECK_EQ(screenHeight(QJsonObject{{"screen_height", "720"}}, 720), 0);
 
+    SECTION("GuestProfile — direct guests keep the desktop shape under the server limits");
+    {
+        constexpr double shape = 16.0 / 9.0;
+        AppSettings::StreamLimits limits;
+        const auto full = streamProfile(3840, 2160, shape, true, limits);
+        CHECK_EQ(full.width, 3840);
+        CHECK_EQ(full.height, 2160);
+        CHECK_EQ(full.fps, 60);
+        CHECK_EQ(full.bitrateKbps, autoBitrateKbps(2160, shape, true));
+        limits.width = 1920;
+        const auto narrow = streamProfile(3840, 2160, shape, true, limits);
+        CHECK_EQ(narrow.width, 1920);
+        CHECK_EQ(narrow.height, 1080);
+        CHECK_EQ(narrow.bitrateKbps, autoBitrateKbps(1080, shape, true));
+        limits.height = 720;
+        limits.fps = 30;
+        limits.bitrateMbps = 3;
+        const auto light = streamProfile(3840, 2160, shape, true, limits);
+        CHECK_EQ(light.width, 1280);
+        CHECK_EQ(light.height, 720);
+        CHECK_EQ(light.fps, 30);
+        CHECK_EQ(light.bitrateKbps, 3000);
+    }
+
     SECTION("GuestProfile — only a screen the page could measure is read");
     CHECK(parseScreen(QJsonObject{{"screen", "1920x1080"}}).has_value());
     CHECK(parseScreen(QJsonObject{{"screen", "320x8192"}}).has_value());

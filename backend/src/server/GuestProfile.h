@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "AppSettings.h"
+
 #include <QJsonObject>
 #include <QList>
 
@@ -82,6 +84,19 @@ bool requestFromTv(const QJsonObject& body);
 /// The owner's Auto bitrate (AutoBitrate.js computeAutoBitrate, SDR), in kbps:
 /// the LAN rule when @p lan, the Internet one otherwise.
 int autoBitrateKbps(int height, double aspectRatio, bool lan);
+
+struct StreamProfile
+{
+    int width;
+    int height;
+    int fps;
+    int bitrateKbps;
+};
+
+/// An independent guest stream starts under the server ceilings. Fit both
+/// sides together before estimating the rate and building the congestion ladder.
+StreamProfile streamProfile(int width, int height, double aspectRatio, bool lan,
+                            const AppSettings::StreamLimits& limits);
 
 /// Auto's height held to the host's own screen (G3 of issue #67's second
 /// step): the tallest rung no taller than @p hostScreenHeight, 720 at the

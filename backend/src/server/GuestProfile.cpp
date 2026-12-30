@@ -123,6 +123,18 @@ int autoBitrateKbps(int height, double aspectRatio, bool lan)
     return static_cast<int>(rounded * 1000.0 + 0.5);
 }
 
+StreamProfile streamProfile(int width, int height, double aspectRatio, bool lan,
+                            const AppSettings::StreamLimits& limits)
+{
+    // The aspect is known here, so request an exact size even on native hosts.
+    const auto size =
+        AppSettings::limitStreamSize(limits, width, height, false, false, false, 0, 0);
+    const int fps = limits.fps > 0 ? std::min(60, limits.fps) : 60;
+    int kbps = autoBitrateKbps(size.height, aspectRatio, lan);
+    if (limits.bitrateMbps > 0) kbps = std::min(kbps, limits.bitrateMbps * 1000);
+    return {size.width, size.height, fps, kbps};
+}
+
 int shownScreenHeight(int capturedHeight, const QList<int>& modeHeights)
 {
     if (capturedHeight > 0) return capturedHeight;

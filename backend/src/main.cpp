@@ -9338,7 +9338,7 @@ int main(int argc, char* argv[])
         if (!previousWorker) previousWorker = g_PlayerRetiring.value(slot).data();
         g_PlayerRetiring.remove(slot);
 
-        // Fixed profile: 60 fps, SDR, 4:2:0, HEVC→H.264 (Auto never resolves
+        // Guest profile: up to 60 fps, SDR, 4:2:0, HEVC→H.264 (Auto never resolves
         // to AV1). The width follows the HOST's screen aspect ("W:H", 16:9
         // fallback), which the owner's session already worked out for this
         // host — a guest has no way to know it, and the stream is the host's
@@ -9382,15 +9382,8 @@ int main(int argc, char* argv[])
             !screenId.isEmpty() && host->backendType == NativeHostBackend::typeName()
                 ? mw::guestprofile::screenHeight(joinBody, guestAutoHeight)
                 : 0;
-        int joinedWidth = screenSize.width();
-        if (joinedHeight > 0) {
-            const auto limited = AppSettings::limitStreamSize(
-                appSettings.streamLimits(), qRound(joinedHeight * aspectRatio) & ~1, joinedHeight,
-                true, false, true, 0, 0);
-            joinedWidth = limited.width;
-            height = limited.height;
-        } else if (!screenId.isEmpty()) {
-            height = screenSize.height();
+        if (!screenId.isEmpty()) {
+            height = joinedHeight > 0 ? joinedHeight : screenSize.height();
         } else if (height <= 0) {
             height = guestAutoHeight;
             qInfo() << "[Session] Player slot" << slot << "Auto:" << height << "lines";
@@ -9488,7 +9481,17 @@ int main(int argc, char* argv[])
             screenId.isEmpty() && !req.lanHttp &&
             sharedfeedrules::opensFor(sharedfeedrules::providerOf(host->backendType),
                                       SharedFeed::enabled(appSettings.sharedFeedEnabled()));
-        int bitrateKbps = mw::guestprofile::autoBitrateKbps(height, aspectRatio, guestOnLan);
+        // Shared feeds negotiate their own profile below. A direct leg, including
+        // a screen join, needs the same ceilings as a normal launch on every retry.
+        const auto directLimits =
+            onSharedFeed ? AppSettings::StreamLimits{} : appSettings.streamLimits();
+        const int requestedWidth = !screenId.isEmpty() && joinedHeight == 0
+                                       ? screenSize.width()
+                                       : (qRound(height * aspectRatio) & ~1);
+        const auto profile = mw::guestprofile::streamProfile(requestedWidth, height, aspectRatio,
+                                                             guestOnLan, directLimits);
+        height = profile.height;
+        int bitrateKbps = profile.bitrateKbps;
         // The guest's congestion ladder (issue #67, step 2): the picture at
         // each step from this one, worked out here and sent to the page, which
         // only ever names a step back. Not on the shared feed: one picture for
@@ -9515,15 +9518,16 @@ int main(int argc, char* argv[])
         const QJsonObject guestLadder{
             {QStringLiteral("degrade"), onSharedFeed ? 0 : mw::guestprofile::readDegrade(joinBody)},
             {QStringLiteral("steps"), ladderSteps}};
-        const int width =
-            screenId.isEmpty() ? (static_cast<int>(height * aspectRatio + 0.5) & ~1) : joinedWidth;
+        const int width = height == profile.height
+                              ? profile.width
+                              : qMin(profile.width, qRound(height * aspectRatio) & ~1);
         // As the owner's: its line in the connection history.
         ConnectionHistory::Entry historyLine;
         historyLine.address = AuthManager::cleanClientAddress(req.clientAddress);
         historyLine.internet = streamFromInternet(req, clientKind);
         auto sessionFacts = std::make_shared<SessionMetrics::Facts>();
         sessionFacts->height = height;
-        sessionFacts->fps = 60;
+        sessionFacts->fps = profile.fps;
         sessionFacts->bitrateKbps = bitrateKbps;
         sessionFacts->backend =
             host->backendType.isEmpty() ? QStringLiteral("gamestream") : host->backendType;
@@ -9570,8 +9574,12 @@ int main(int argc, char* argv[])
         cfg["stunServer"] = stunServer;
         cfg["height"] = height;
         cfg["width"] = width;
-        cfg["fitRequestedBox"] = joinedHeight > 0;
-        cfg["fps"] = 60;
+        cfg["fitRequestedBox"] =
+            joinedHeight > 0 || directLimits.width > 0 || directLimits.height > 0;
+        cfg["fps"] = profile.fps;
+        cfg["fpsCeiling"] = directLimits.fps;
+        cfg["fpsLimit"] = directLimits.fps;
+        cfg["bitrateLimitKbps"] = directLimits.bitrateMbps * 1000;
         cfg["bitrateKbps"] = bitrateKbps;
         // A guest's rate is the server's estimate for its height, never a hand's.
         cfg["bitrateFollowsFrame"] = true;
