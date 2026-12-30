@@ -61,9 +61,14 @@ jobs:
       LIVE: https://stream.moonlightweb.top
       REFERENCE: https://app.moonlightweb.top
     steps:
-      - uses: actions/checkout@v4
+      # Both public domains follow the upstream release tags. Fork builds
+      # publish separate development tags and do not deploy these domains.
+      - uses: actions/checkout@v6
         with:
-          fetch-depth: 0 # the latest release tag is what the live page must match
+          repository: linckosz/moonlight-web
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Compare the live entry page against the published copy
         run: |
